@@ -110,6 +110,10 @@ export interface UICallbacks {
   ) => void;
   onQuickDropHardscape?: (assetId: string) => void;
   onImportCustomModel?: (file: File) => void;
+
+  // Save / Export & Import Aquascape Archive (.aquascape.json)
+  onExportScene?: () => void;
+  onImportScene?: (file: File) => void | Promise<void>;
   onPlantBrushConfigChange?: (config: PlantBrushConfig) => void;
 
   // Fauna
@@ -311,6 +315,7 @@ export class UIManager implements IUIModule {
   // Hidden file inputs
   private backdropFileInput!: HTMLInputElement;
   private gltfFileInput!: HTMLInputElement;
+  private sceneFileInput!: HTMLInputElement;
 
   private boundKeyHandler: (e: KeyboardEvent) => void;
 
@@ -433,6 +438,18 @@ export class UIManager implements IUIModule {
       this.backdropFileInput.value = '';
     });
 
+    this.sceneFileInput = document.createElement('input');
+    this.sceneFileInput.type = 'file';
+    this.sceneFileInput.accept = '.aquascape.json,.json,application/json';
+    this.sceneFileInput.className = 'aq-hidden';
+    this.sceneFileInput.addEventListener('change', () => {
+      const file = this.sceneFileInput.files?.[0];
+      // Reset immediately so the same archive can be re-imported repeatedly
+      this.sceneFileInput.value = '';
+      if (!file) return;
+      this.handleSceneFileImport(file);
+    });
+
     this.gltfFileInput = document.createElement('input');
     this.gltfFileInput.type = 'file';
     this.gltfFileInput.accept = '.glb,.gltf';
@@ -513,6 +530,7 @@ export class UIManager implements IUIModule {
     this.rootEl.append(
       this.backdropFileInput,
       this.gltfFileInput,
+      this.sceneFileInput,
       this.topbarEl,
       this.telemetryEl,
       this.bottomClusterEl,
@@ -621,6 +639,16 @@ export class UIManager implements IUIModule {
           ${UI_ICONS.resetTrash}
           <span>清空重造</span>
         </button>
+        <div class="aq-divider-v"></div>
+        <button type="button" class="aq-btn aqua" id="aq-btn-export-scene" title="导出当前鱼缸造景、灯光与生物为存档文件 (.aquascape.json)">
+          ${UI_ICONS.download}
+          <span>保存存档</span>
+        </button>
+        <button type="button" class="aq-btn" id="aq-btn-import-scene" title="导入本地鱼缸造景与生物存档文件 (.aquascape.json)，也可直接将文件拖入窗口">
+          ${UI_ICONS.folderOpen}
+          <span>导入存档</span>
+        </button>
+        <div class="aq-divider-v"></div>
         <button type="button" class="aq-btn" id="aq-btn-immersive" title="隐藏全部 UI 界面进入纯净全屏沉浸观赏 (Esc 恢复)">
           ${UI_ICONS.fullscreen}
           <span>沉浸观赏</span>
@@ -687,6 +715,60 @@ export class UIManager implements IUIModule {
     this.topbarEl.querySelector('#aq-btn-immersive')?.addEventListener('click', () => {
       this.setImmersive(true);
     });
+
+    this.topbarEl.querySelector('#aq-btn-export-scene')?.addEventListener('click', () => {
+      this.triggerExportScene();
+    });
+
+    this.topbarEl.querySelector('#aq-btn-import-scene')?.addEventListener('click', () => {
+      this.openImportSceneDialog();
+    });
+  }
+
+  /* ==========================================================================
+   * SAVE / EXPORT & IMPORT AQUASCAPE ARCHIVE (.aquascape.json)
+   * ======================================================================== */
+
+  private triggerExportScene(): void {
+    if (!this.cb.onExportScene) {
+      this.showToast('存档导出功能尚未接入', 'warn');
+      return;
+    }
+    try {
+      this.cb.onExportScene();
+    } catch (err) {
+      console.error('[UIManager] onExportScene failed', err);
+      this.showToast('导出存档失败，请重试', 'warn');
+    }
+  }
+
+  /** Open the hidden file picker for `.aquascape.json` archives */
+  public openImportSceneDialog(): void {
+    if (!this.cb.onImportScene) {
+      this.showToast('存档导入功能尚未接入', 'warn');
+      return;
+    }
+    this.sceneFileInput.click();
+  }
+
+  private handleSceneFileImport(file: File): void {
+    if (!this.cb.onImportScene) return;
+    if (!/\.json$/i.test(file.name) && file.type !== 'application/json') {
+      this.showToast(`不支持的文件类型：${file.name}（请选择 .aquascape.json）`, 'warn');
+      return;
+    }
+    try {
+      const result = this.cb.onImportScene(file);
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        (result as Promise<void>).catch((err: unknown) => {
+          console.error('[UIManager] onImportScene failed', err);
+          this.showToast('导入存档失败：文件已损坏或格式不正确', 'warn');
+        });
+      }
+    } catch (err) {
+      console.error('[UIManager] onImportScene failed', err);
+      this.showToast('导入存档失败：文件已损坏或格式不正确', 'warn');
+    }
   }
 
   private updateWaterButtonDOM(): void {
@@ -917,7 +999,7 @@ export class UIManager implements IUIModule {
       this.bottomDockEl.innerHTML = `
         <span style="font-size:11.5px; color:var(--aq-aqua-400); display:inline-flex; align-items:center; gap:5px; padding:0 4px;">
           ${UI_ICONS.viewMode}
-          <span>注水生态观赏中</span>
+          <span class="aq-view-pill-label">注水生态观赏中</span>
         </span>
         <button type="button" class="aq-mini-chip" id="aq-back-to-scape-btn">切回造景工具栏</button>
       `;
@@ -1143,6 +1225,26 @@ export class UIManager implements IUIModule {
           </button>
         </div>
       </div>
+
+      <div class="aq-section">
+        <div class="aq-section-header">
+          <span class="aq-section-title">造景与生态存档 (.aquascape.json)</span>
+        </div>
+        <div class="aq-control-card aq-archive-card">
+          <div class="aq-archive-desc">
+            一键保存缸体规格、背板、底床地形、硬景（含自定义模型）、水草生长状态、全部鱼虾蟹螺与灯光水体参数，下次导入即可完整还原。
+          </div>
+          <div class="aq-preset-grid-2">
+            <button type="button" class="aq-btn aqua" id="aq-tank-export-scene" title="导出当前鱼缸造景、灯光与生物为存档文件 (.aquascape.json)">
+              ${UI_ICONS.download}<span>导出造景与鱼群文件</span>
+            </button>
+            <button type="button" class="aq-btn" id="aq-tank-import-scene" title="选择本地 .aquascape.json 存档文件导入">
+              ${UI_ICONS.folderOpen}<span>导入本地存档文件</span>
+            </button>
+          </div>
+          <div class="aq-archive-tip">提示：也可直接将 .aquascape.json / .json 存档文件拖入浏览器窗口导入</div>
+        </div>
+      </div>
     `;
 
     this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-tank-id]').forEach((btn) => {
@@ -1169,6 +1271,13 @@ export class UIManager implements IUIModule {
         this.cb.onBackdropChange?.(mode);
         this.renderTankTab();
       });
+    });
+
+    this.drawerBodyEl.querySelector('#aq-tank-export-scene')?.addEventListener('click', () => {
+      this.triggerExportScene();
+    });
+    this.drawerBodyEl.querySelector('#aq-tank-import-scene')?.addEventListener('click', () => {
+      this.openImportSceneDialog();
     });
   }
 
@@ -2483,12 +2592,15 @@ export class UIManager implements IUIModule {
     this.renderSubbar();
   }
 
-  public syncStats(stats: AppRuntimeStats): void {
+  public syncStats(stats: AppRuntimeStats & { growthDays?: number }): void {
     const now = performance.now();
     const dtSec = Math.min(0.25, Math.max(0, (now - this.lastGrowthTickMs) / 1000));
     this.lastGrowthTickMs = now;
 
-    if (stats.timeSpeed > 0 && stats.plantCount > 0) {
+    if (typeof stats.growthDays === 'number' && Number.isFinite(stats.growthDays)) {
+      // Authoritative override (e.g. after importing a grown aquascape archive)
+      this.simulatedGrowthDays = Math.max(0, stats.growthDays);
+    } else if (stats.timeSpeed > 0 && stats.plantCount > 0) {
       // Advance simulated ecological growth days smoothly when time acceleration is on
       this.simulatedGrowthDays += dtSec * stats.timeSpeed * 0.08;
     }
@@ -2687,6 +2799,19 @@ export class UIManager implements IUIModule {
 
   public isImmersive(): boolean {
     return this.immersive;
+  }
+
+  /** Restore the displayed 「生长 X.X天」 badge (e.g. after importing an archive) */
+  public syncGrowthDays(days: number): void {
+    this.simulatedGrowthDays = Number.isFinite(days) ? Math.max(0, days) : 0;
+    this.lastGrowthTickMs = performance.now();
+    const growthEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-growth');
+    if (growthEl) growthEl.textContent = `${this.simulatedGrowthDays.toFixed(1)}天`;
+  }
+
+  /** Current displayed simulated growth days (for saving into .aquascape.json) */
+  public getGrowthDays(): number {
+    return this.simulatedGrowthDays;
   }
 
   public selectTab(tab: RightDrawerTabId): void {

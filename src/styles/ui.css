@@ -1943,3 +1943,110 @@ input[type="range"].aq-slider::-webkit-slider-thumb:hover {
 .aq-hidden {
   display: none !important;
 }
+
+/* ==========================================================================
+   SAVE / IMPORT ARCHIVE (.aquascape.json) & TOP-BAR RESPONSIVE TIDINESS
+   ========================================================================== */
+
+.aq-view-pill-label {
+  white-space: nowrap;
+}
+
+.aq-bottom-dock.view-minimized > span {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.aq-archive-card {
+  border-color: rgba(34, 211, 238, 0.26);
+  background: linear-gradient(135deg, rgba(6, 182, 212, 0.08), rgba(16, 185, 129, 0.07));
+}
+
+.aq-archive-desc {
+  font-size: 11px;
+  color: var(--aq-text-secondary);
+  line-height: 1.55;
+}
+
+.aq-archive-card .aq-btn {
+  white-space: normal;
+  line-height: 1.25;
+  padding: 7px 8px;
+}
+
+.aq-archive-tip {
+  font-size: 10.5px;
+  color: var(--aq-text-muted);
+}
+
+/* Keep the header on a single tidy row; progressively collapse labels to icon-only
+   (tooltips via title stay available) as the viewport narrows. */
+.aq-topbar {
+  flex-wrap: nowrap;
+}
+
+.aq-topbar-center {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+
+.aq-topbar-right .aq-divider-v {
+  margin: 0 1px;
+}
+
+@media (max-width: 1760px) {
+  .aq-brand-sub,
+  #aq-btn-reset > span,
+  #aq-btn-immersive > span {
+    display: none;
+  }
+  #aq-btn-reset,
+  #aq-btn-immersive {
+    padding: 5px 8px;
+  }
+}
+
+@media (max-width: 1560px) {
+  #aq-btn-showcase > span,
+  .aq-time-label,
+  .aq-cam-btn > span {
+    display: none;
+  }
+  #aq-btn-showcase {
+    padding: 5px 8px;
+  }
+  .aq-topbar-center {
+    gap: 6px;
+  }
+}
+
+@media (max-width: 1320px) {
+  #aq-btn-export-scene > span,
+  #aq-btn-import-scene > span {
+    display: none;
+  }
+  #aq-btn-export-scene,
+  #aq-btn-import-scene {
+    padding: 5px 8px;
+  }
+  .aq-topbar-right {
+    gap: 4px;
+  }
+}
+
+@media (max-width: 1140px) {
+  .aq-brand-title-wrap {
+    display: none;
+  }
+  .aq-seg-btn {
+    padding: 5px 8px;
+  }
+}
+
+/* Very narrow fallback: allow wrapping rather than clipping */
+@media (max-width: 960px) {
+  .aq-topbar,
+  .aq-topbar-center {
+    flex-wrap: wrap;
+  }
+}

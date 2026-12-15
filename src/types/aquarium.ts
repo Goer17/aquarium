@@ -394,11 +394,95 @@ export interface AppRuntimeStats {
   waterPercent: number;
   waterFilled: boolean;
   timeSpeed: number;
+  growthDays?: number;
   canUndo: boolean;
   canRedo: boolean;
   selectedUid: string | null;
   selectedKind: 'hardscape' | 'plant' | null;
   selectedLabel: string | null;
+}
+
+export type SerializedVec3 = [number, number, number];
+
+export interface SerializedGlueAnchor {
+  parentHardscapeId: string;
+  localPosition: SerializedVec3;
+  localNormal: SerializedVec3;
+}
+
+export interface SerializedCustomModelAsset {
+  fileName: string;
+  mimeType: string;
+  base64: string;
+}
+
+export interface SerializedHardscapeItem {
+  uid: string;
+  assetId: string;
+  name: string;
+  category: HardscapeCategory;
+  position: SerializedVec3;
+  rotation: SerializedVec3;
+  scale: SerializedVec3;
+  glueAnchor?: SerializedGlueAnchor;
+  isCustomModel?: boolean;
+  customModelPayload?: SerializedCustomModelAsset;
+}
+
+export interface SerializedPlantItem {
+  uid: string;
+  speciesId: string;
+  category: PlantCategory;
+  position: SerializedVec3;
+  normal?: SerializedVec3;
+  rotationY: number;
+  scale: number;
+  maturity: number;
+  colorFactor?: number;
+  glueAnchor?: SerializedGlueAnchor;
+  isRunnerChild?: boolean;
+}
+
+export interface SerializedFaunaItem {
+  speciesId: string;
+  category: FaunaCategory;
+  position: SerializedVec3;
+}
+
+export interface AquascapeSaveData {
+  format: 'fish-tank-aquascape';
+  version: 1;
+  exportedAt: string;
+  tank: {
+    presetId: TankPresetId;
+    backdropMode: BackdropMode;
+    customBackdropDataUrl?: string | null;
+  };
+  substrate: {
+    type: SubstrateTypeId;
+    heightSnapshot: number[];
+  };
+  hardscape: SerializedHardscapeItem[];
+  plants: {
+    growthDays: number;
+    items: SerializedPlantItem[];
+  };
+  fauna: SerializedFaunaItem[];
+  water: {
+    filled: boolean;
+    flowStrength: number;
+    causticsIntensity: number;
+    tyndallIntensity: number;
+  };
+  lighting: {
+    mainLight: MainLightConfig;
+    spotlights: SpotlightConfig[];
+  };
+  view: {
+    appMode: AppMode;
+    cameraPosition: SerializedVec3;
+    cameraTarget: SerializedVec3;
+  };
 }
 
 export interface AquariumContext {
@@ -573,6 +657,7 @@ export interface IUIModule {
   setTankPreset?(id: TankPresetId): void;
   setWaterFilled?(filled: boolean, ratio?: number): void;
   setTimeAcceleration?(speed: number): void;
+  syncGrowthDays?(days: number): void;
   syncSpotlights?(spotlights: SpotlightConfig[]): void;
   syncMainLight?(config: MainLightConfig): void;
   showToast?(message: string, kind?: 'info' | 'success' | 'warn'): void;

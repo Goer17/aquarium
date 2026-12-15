@@ -3,6 +3,7 @@ import {
   type AppMode,
   type AppRuntimeStats,
   type AquariumContext,
+  type AquascapeSaveData,
   type BackdropMode,
   type CameraPreset,
   type CatalogItem,
@@ -16,6 +17,7 @@ import {
   type IUIModule,
   type MainLightConfig,
   type PlacedHardscape,
+  type SerializedCustomModelAsset,
   type ShovelBrushConfig,
   type SlopePresetId,
   type SpotlightConfig,
@@ -28,6 +30,16 @@ import {
   type WaterState,
 } from '../types/aquarium';
 import { CameraController } from './CameraController';
+import {
+  base64PayloadToFile,
+  deserializeGlueAnchor,
+  fileToBase64Payload,
+  fileToDataUrl,
+  parseAndValidateAquascapeJson,
+  serializeAquascapeScene,
+  triggerAquascapeDownload,
+  tupleToVec3,
+} from './SceneSerializer';
 import { buildShowcaseAquascape } from './ShowcaseBuilder';
 import { createStudioEnvironment, type StudioEnvironmentHandle } from './StudioEnvironment';
 import { UndoManager } from './UndoManager';
@@ -66,10 +78,14 @@ export class AquariumApp {
   private rafId = 0;
   private lastFrameTime = performance.now();
   private elapsedSeconds = 0;
+  private growthDays = 0;
   private fpsFrameCount = 0;
   private fpsAccumTime = 0;
   private currentFps = 60;
   private statsSyncAccum = 0;
+
+  private customBackdropDataUrl: string | null = null;
+  private readonly customModelCache = new Map<string, SerializedCustomModelAsset>();
 
   constructor(container: HTMLElement, uiRoot: HTMLElement) {
     this.container = container;
@@ -155,6 +171,8 @@ export class AquariumApp {
     };
 
     window.addEventListener('resize', this.handleWindowResize);
+    window.addEventListener('dragover', this.handleWindowDragOver);
+    window.addEventListener('drop', this.handleWindowDrop);
   }
 
   public attachModules(modules: AquariumModules): void {
@@ -249,13 +267,40 @@ export class AquariumApp {
   }
 
   public async setBackdrop(mode: BackdropMode, customFile?: File | string): Promise<void> {
+    if (mode === 'custom' && customFile) {
+      if (typeof customFile === 'string') {
+        this.customBackdropDataUrl = customFile;
+      } else {
+        try {
+          this.customBackdropDataUrl = await fileToDataUrl(customFile);
+        } catch {
+          this.customBackdropDataUrl = null;
+        }
+      }
+    } else if (mode !== 'custom') {
+      this.customBackdropDataUrl = null;
+    }
     await this.tankModule?.setBackdrop(mode, customFile);
     this.pushRuntimeStats();
   }
 
-  public setAppMode(mode: AppMode): void {
+  public setImmersiveMode(immersive: boolean): void {
+    if (immersive) {
+      this.viewport.clearSelection();
+      this.viewport.setActiveCatalogItem(null);
+      this.uiModule?.setActiveCatalogItem?.(null);
+    }
+    this.pushRuntimeStats();
+  }
+
+  public setAppMode(mode: AppMode, autoFillOnView = true): void {
     this.viewport.setAppMode(mode);
-    if (mode === 'view' && this.envModule && !this.envModule.getWaterState().filled) {
+    if (
+      autoFillOnView &&
+      mode === 'view' &&
+      this.envModule &&
+      !this.envModule.getWaterState().filled
+    ) {
       this.envModule.setWaterFilled(true);
       this.uiModule?.setWaterFilled?.(true);
     }
@@ -408,10 +453,19 @@ export class AquariumApp {
 
   public async importCustomModel(file: File): Promise<PlacedHardscape | null> {
     if (!this.hardscapeModule) return null;
+    let cachedPayload: SerializedCustomModelAsset | null = null;
+    try {
+      cachedPayload = await fileToBase64Payload(file);
+    } catch {
+      cachedPayload = null;
+    }
     const spec = this.getTankSpec();
     const dropPos = new THREE.Vector3(0, spec.height * 0.58, 0);
     const placed = await this.hardscapeModule.importCustomGLTF(file, dropPos);
     if (placed) {
+      if (cachedPayload) {
+        this.customModelCache.set(placed.uid, cachedPayload);
+      }
       this.viewport.selectEntity('hardscape', placed.uid, placed.name);
       this.uiModule?.showToast?.(`成功导入自定义 3D 模型「${placed.name}」`, 'success');
       this.pushRuntimeStats();
@@ -549,6 +603,9 @@ export class AquariumApp {
     this.viewport.setActiveCatalogItem(null);
     this.uiModule?.setActiveCatalogItem?.(null);
 
+    this.customModelCache.clear();
+    this.growthDays = 0;
+
     buildShowcaseAquascape({
       spec: this.getTankSpec(),
       environment: this.envModule,
@@ -558,6 +615,7 @@ export class AquariumApp {
     });
 
     this.undoManager.clear();
+    this.uiModule?.syncGrowthDays?.(0);
     this.uiModule?.setWaterFilled?.(true, 1);
     (this.uiModule as { syncSubstrate?: (id: SubstrateTypeId) => void } | null)?.syncSubstrate?.(
       this.hardscapeModule.getSubstrateType()
@@ -574,17 +632,276 @@ export class AquariumApp {
     this.viewport.setActiveCatalogItem(null);
     this.uiModule?.setActiveCatalogItem?.(null);
 
+    this.customModelCache.clear();
+    this.growthDays = 0;
     this.faunaModule?.clearAllFauna();
     this.plantModule?.clearAllPlants();
     this.hardscapeModule?.clearAllHardscape();
     this.hardscapeModule?.applySlopePreset?.('front_low_back_high');
     this.envModule?.setWaterFilled(false);
     this.uiModule?.setWaterFilled?.(false, 0);
+    this.uiModule?.syncGrowthDays?.(0);
 
     this.undoManager.clear();
     this.syncUIFauna();
     this.uiModule?.showToast?.('已清空鱼缸并排空水体，可自由开始全新造景', 'info');
     this.pushRuntimeStats();
+  }
+
+  /* ==========================================================================
+   * Aquascape + Fauna Save / Export & Import (.aquascape.json)
+   * ======================================================================== */
+
+  public serializeScene(): AquascapeSaveData {
+    if (
+      !this.tankModule ||
+      !this.envModule ||
+      !this.hardscapeModule ||
+      !this.plantModule ||
+      !this.faunaModule
+    ) {
+      throw new Error('子系统尚未初始化完成，无法序列化场景');
+    }
+    return serializeAquascapeScene({
+      tank: this.tankModule,
+      environment: this.envModule,
+      hardscape: this.hardscapeModule,
+      plants: this.plantModule,
+      fauna: this.faunaModule,
+      appMode: this.viewport.getAppMode(),
+      growthDays: this.growthDays,
+      cameraPosition: this.camera.position,
+      cameraTarget: this.cameraController.controls.target,
+      customBackdropDataUrl: this.customBackdropDataUrl,
+      customModelCache: this.customModelCache,
+    });
+  }
+
+  public exportAquascapeToFile(customFilename?: string): string {
+    const saveData = this.serializeScene();
+    const filename = triggerAquascapeDownload(saveData, customFilename);
+    this.uiModule?.showToast?.(
+      `已导出存档「${filename}」（硬景 ${saveData.hardscape.length} · 水草 ${saveData.plants.items.length} · 生物 ${saveData.fauna.length}）`,
+      'success'
+    );
+    return filename;
+  }
+
+  public async applyAquascapeSaveData(data: AquascapeSaveData): Promise<void> {
+    if (
+      !this.tankModule ||
+      !this.envModule ||
+      !this.hardscapeModule ||
+      !this.plantModule ||
+      !this.faunaModule
+    ) {
+      throw new Error('子系统尚未就绪');
+    }
+
+    // 1. Pause growth & clear current interaction state
+    this.setTimeAcceleration(0);
+    this.viewport.clearSelection();
+    this.viewport.setActiveCatalogItem(null);
+    this.uiModule?.setActiveCatalogItem?.(null);
+
+    // 2. Clear existing entities before resizing tank so nothing gets auto-clamped unexpectedly
+    this.faunaModule.clearAllFauna();
+    this.plantModule.clearAllPlants();
+    this.hardscapeModule.clearAllHardscape();
+    this.customModelCache.clear();
+
+    // 3. Restore Tank Preset & Backdrop (including custom base64 backdrop image!)
+    const targetSpec = TANK_PRESETS[data.tank.presetId];
+    this.currentSpec = targetSpec;
+    this.studioEnv.updateForTank(targetSpec);
+    this.tankModule.setTankPreset(data.tank.presetId);
+    this.envModule.onTankChange(targetSpec);
+    this.hardscapeModule.onTankChange(targetSpec);
+    this.plantModule.onTankChange(targetSpec);
+    this.faunaModule.onTankChange(targetSpec);
+    this.cameraController.updateBoundsForTank(targetSpec);
+
+    if (data.tank.backdropMode === 'custom' && data.tank.customBackdropDataUrl) {
+      this.customBackdropDataUrl = data.tank.customBackdropDataUrl;
+      await this.tankModule.setBackdrop('custom', data.tank.customBackdropDataUrl);
+    } else {
+      this.customBackdropDataUrl = null;
+      await this.tankModule.setBackdrop(
+        data.tank.backdropMode === 'custom' ? 'transparent' : data.tank.backdropMode
+      );
+    }
+
+    // 4. Restore Substrate Material & Exact Sculpted Heightfield
+    this.hardscapeModule.setSubstrateType(data.substrate.type);
+    if (
+      data.substrate.heightSnapshot.length > 0 &&
+      this.hardscapeModule.importHeightSnapshot
+    ) {
+      this.hardscapeModule.importHeightSnapshot(
+        new Float32Array(data.substrate.heightSnapshot)
+      );
+    }
+
+    // 5. Restore Hardscape (parents first, then glued children, remapping custom GLTF UIDs)
+    const uidRemap = new Map<string, string>();
+    const parents = data.hardscape.filter((h) => !h.glueAnchor);
+    const children = data.hardscape.filter((h) => Boolean(h.glueAnchor));
+
+    const restoreOneHardscape = async (item: AquascapeSaveData['hardscape'][number]) => {
+      const pos = tupleToVec3(item.position);
+      const rot = new THREE.Euler(item.rotation[0], item.rotation[1], item.rotation[2]);
+      const scl = tupleToVec3(item.scale);
+      const glueAnchor = deserializeGlueAnchor(item.glueAnchor, uidRemap);
+
+      if (item.isCustomModel && item.customModelPayload) {
+        const reconstructedFile = base64PayloadToFile(item.customModelPayload);
+        const placed = await this.hardscapeModule!.importCustomGLTF(reconstructedFile, pos);
+        if (placed) {
+          uidRemap.set(item.uid, placed.uid);
+          this.customModelCache.set(placed.uid, item.customModelPayload);
+          if (this.hardscapeModule!.updateHardscapeTransform) {
+            this.hardscapeModule!.updateHardscapeTransform(placed.uid, {
+              position: pos,
+              rotation: rot,
+              scale: scl,
+              glueAnchor,
+            });
+          } else {
+            placed.mesh.position.copy(pos);
+            placed.mesh.rotation.copy(rot);
+            placed.mesh.scale.copy(scl);
+          }
+        }
+        return;
+      }
+
+      const placed = this.hardscapeModule!.addHardscape(item.assetId, pos, {
+        rotation: rot,
+        scale: scl,
+        glueAnchor,
+        skipDropPhysics: true,
+        uid: item.uid,
+      });
+      if (placed) {
+        uidRemap.set(item.uid, placed.uid);
+      }
+    };
+
+    for (const p of parents) {
+      await restoreOneHardscape(p);
+    }
+    for (const c of children) {
+      await restoreOneHardscape(c);
+    }
+
+    // 6. Restore Water State, Atmosphere, Main WRGB Light & Multi-Spotlights
+    this.envModule.setWaterFilled(data.water.filled, true);
+    this.envModule.setAtmosphere?.({
+      flowStrength: data.water.flowStrength,
+      causticsIntensity: data.water.causticsIntensity,
+      tyndallIntensity: data.water.tyndallIntensity,
+    });
+    this.envModule.updateMainLight(data.lighting.mainLight);
+
+    for (const existing of [...this.envModule.getSpotlights()]) {
+      this.envModule.removeSpotlight(existing.id);
+    }
+    for (const sp of data.lighting.spotlights) {
+      this.envModule.addSpotlight(sp);
+    }
+
+    // 7. Restore All Planted & Glued Flora + Maturity / Reddening / Growth Days
+    for (const p of data.plants.items) {
+      const pos = tupleToVec3(p.position);
+      const normal = p.normal ? tupleToVec3(p.normal) : undefined;
+      const glueAnchor = deserializeGlueAnchor(p.glueAnchor, uidRemap);
+      const restored = this.plantModule.addPlant(p.speciesId, pos, {
+        uid: p.uid,
+        rotationY: p.rotationY,
+        scale: p.scale,
+        maturity: p.maturity,
+        normal,
+        glueAnchor,
+      });
+      if (restored) {
+        if (typeof p.colorFactor === 'number') {
+          restored.colorFactor = p.colorFactor;
+        }
+        if (typeof p.isRunnerChild === 'boolean') {
+          restored.isRunnerChild = p.isRunnerChild;
+        }
+      }
+    }
+    this.plantModule.onSubstrateChanged?.();
+    this.growthDays = data.plants.growthDays ?? 0;
+
+    // 8. Restore All 69-Species Fauna at Saved Positions
+    for (const f of data.fauna) {
+      this.faunaModule.spawnFauna(f.speciesId, 1, tupleToVec3(f.position));
+    }
+
+    // 9. Restore App Mode & Camera Pose
+    this.setAppMode(data.view.appMode, false);
+    this.camera.position.set(
+      data.view.cameraPosition[0],
+      data.view.cameraPosition[1],
+      data.view.cameraPosition[2]
+    );
+    this.cameraController.controls.target.set(
+      data.view.cameraTarget[0],
+      data.view.cameraTarget[1],
+      data.view.cameraTarget[2]
+    );
+    this.cameraController.controls.update();
+
+    // 10. Clear Undo Stack & Sync Every UI Control
+    this.undoManager.clear();
+    const uiExt = this.uiModule as (IUIModule & {
+      syncBackdrop?: (mode: BackdropMode, previewUrl?: string) => void;
+      syncSubstrate?: (typeId: SubstrateTypeId) => void;
+      syncAtmosphere?: (opts: {
+        causticsIntensity?: number;
+        tyndallIntensity?: number;
+        flowStrength?: number;
+      }) => void;
+    }) | null;
+
+    uiExt?.setTankPreset?.(data.tank.presetId);
+    uiExt?.syncBackdrop?.(
+      this.tankModule.getBackdropMode(),
+      this.customBackdropDataUrl ?? undefined
+    );
+    uiExt?.syncSubstrate?.(data.substrate.type);
+    uiExt?.setWaterFilled?.(data.water.filled, data.water.filled ? 1 : 0);
+    uiExt?.setTimeAcceleration?.(0);
+    uiExt?.syncGrowthDays?.(this.growthDays);
+    uiExt?.syncMainLight?.(this.envModule.getMainLightConfig());
+    uiExt?.syncSpotlights?.(this.envModule.getSpotlights());
+    uiExt?.syncAtmosphere?.({
+      flowStrength: data.water.flowStrength,
+      causticsIntensity: data.water.causticsIntensity,
+      tyndallIntensity: data.water.tyndallIntensity,
+    });
+    this.syncUIFauna();
+    this.pushRuntimeStats();
+  }
+
+  public async importAquascapeFromFile(file: File): Promise<boolean> {
+    try {
+      const text = await file.text();
+      const validated = parseAndValidateAquascapeJson(text);
+      await this.applyAquascapeSaveData(validated);
+      const stats = this.getRuntimeStats();
+      this.uiModule?.showToast?.(
+        `已成功导入生态鱼缸存档（${TANK_PRESETS[validated.tank.presetId].label} · 硬景 ${stats.hardscapeCount} · 水草 ${stats.plantCount} · 生物 ${stats.faunaCount}）`,
+        'success'
+      );
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '未知存档解析错误';
+      this.uiModule?.showToast?.(`导入存档失败：${msg}`, 'warn');
+      return false;
+    }
   }
 
   /* ==========================================================================
@@ -604,6 +921,7 @@ export class AquariumApp {
       waterPercent: Math.round((water.levelRatio ?? water.fillProgress ?? 0) * 100),
       waterFilled: water.filled,
       timeSpeed: this.plantModule ? this.plantModule.getTimeAcceleration() : 0,
+      growthDays: this.growthDays,
       canUndo: this.undoManager.canUndo(),
       canRedo: this.undoManager.canRedo(),
       selectedUid: sel ? sel.uid : null,
@@ -621,6 +939,27 @@ export class AquariumApp {
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.renderer.setSize(w, h);
     this.cameraController.onViewportResize(w, h);
+  };
+
+  private handleWindowDragOver = (event: DragEvent): void => {
+    if (event.dataTransfer?.types.includes('Files')) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    }
+  };
+
+  private handleWindowDrop = (event: DragEvent): void => {
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith('.json')) {
+      event.preventDefault();
+      void this.importAquascapeFromFile(file);
+    } else if (lowerName.endsWith('.glb') || lowerName.endsWith('.gltf')) {
+      event.preventDefault();
+      void this.importCustomModel(file);
+    }
   };
 
   public start(): void {
@@ -644,6 +983,12 @@ export class AquariumApp {
         );
         this.fpsFrameCount = 0;
         this.fpsAccumTime = 0;
+      }
+
+      const activeSpeed = this.plantModule ? this.plantModule.getTimeAcceleration() : 0;
+      const plantCount = this.plantModule ? this.plantModule.getPlacedPlants().length : 0;
+      if (activeSpeed > 0 && plantCount > 0) {
+        this.growthDays += dt * activeSpeed * 0.08;
       }
 
       this.cameraController.update(dt);
@@ -675,6 +1020,8 @@ export class AquariumApp {
   public dispose(): void {
     this.stop();
     window.removeEventListener('resize', this.handleWindowResize);
+    window.removeEventListener('dragover', this.handleWindowDragOver);
+    window.removeEventListener('drop', this.handleWindowDrop);
     this.viewport.dispose();
     this.cameraController.dispose();
     this.tankModule?.dispose?.();

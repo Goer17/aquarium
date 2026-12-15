@@ -52,6 +52,13 @@ function bootstrap(): void {
     onCameraPresetChange: (preset) => app.setCameraPreset(preset),
     onLoadShowcase: () => app.loadShowcaseAquascape(),
     onResetTank: () => app.clearTank(),
+    onExportScene: () => {
+      app.exportAquascapeToFile();
+    },
+    onImportScene: async (file) => {
+      await app.importAquascapeFromFile(file);
+    },
+    onImmersiveChange: (immersive) => app.setImmersiveMode(immersive),
 
     // Bottom Floating Editing Toolbar
     onToolModeChange: (tool) => app.setToolMode(tool),
