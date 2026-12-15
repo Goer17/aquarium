@@ -1,0 +1,1740 @@
+import * as THREE from 'three';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import type {
+  AppMode,
+  CatalogItem,
+  GlueAnchor,
+  HardscapeAssetDef,
+  IEnvironmentModule,
+  IFaunaModule,
+  IHardscapeModule,
+  IPlantModule,
+  IUIModule,
+  PlacedHardscape,
+  PlacedPlant,
+  PlantSpeciesDef,
+  RaycastHitInfo,
+  ShovelBrushConfig,
+  TankSpec,
+  ToolMode,
+  UndoCommand,
+} from '../types/aquarium';
+import type { CameraController } from './CameraController';
+import type { UndoManager } from './UndoManager';
+
+export interface SelectionState {
+  kind: 'hardscape' | 'plant';
+  uid: string;
+  label: string;
+}
+
+interface GluePulseFx {
+  mesh: THREE.Mesh;
+  age: number;
+  duration: number;
+}
+
+export interface ViewportControllerDeps {
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  domElement: HTMLElement;
+  cameraController: CameraController;
+  undoManager: UndoManager;
+  getTankSpec: () => TankSpec;
+  getHardscape: () => IHardscapeModule | null;
+  getPlants: () => IPlantModule | null;
+  getFauna: () => IFaunaModule | null;
+  getEnvironment: () => IEnvironmentModule | null;
+  getUI: () => IUIModule | null;
+  onStateChanged: () => void;
+}
+
+export class ViewportController {
+  private readonly deps: ViewportControllerDeps;
+  private readonly raycaster = new THREE.Raycaster();
+  private readonly pointerNDC = new THREE.Vector2();
+
+  private appMode: AppMode = 'scape';
+  private toolMode: ToolMode = 'select';
+  private activeCatalogItem: CatalogItem | null = null;
+  private plantBrushMulti = false;
+  private plantBrushCount = 4;
+  private plantBrushRadius = 0.38;
+  private shovelConfig: ShovelBrushConfig = {
+    action: 'raise',
+    radius: 0.75,
+    strength: 0.55,
+  };
+
+  private selection: SelectionState | null = null;
+  private readonly selectionProxy = new THREE.Object3D();
+  private readonly transformControls: TransformControls;
+
+  // Visual helpers in 3D
+  private readonly overlayGroup = new THREE.Group();
+  private readonly shovelRing: THREE.LineLoop;
+  private readonly shovelDisc: THREE.Mesh;
+  private readonly shovelRingSegments = 48;
+  private readonly placementCursor: THREE.Group;
+  private readonly placementRingMat: THREE.MeshBasicMaterial;
+  private readonly selectionHalo: THREE.Mesh;
+  private readonly gluePulses: GluePulseFx[] = [];
+
+  // Pointer & drag state
+  private isPointerDown = false;
+  private pointerDownPos = new THREE.Vector2();
+  private isShovelStroking = false;
+  private shovelBeforeSnapshot: Float32Array | null = null;
+  private lastShovelPoint: THREE.Vector3 | null = null;
+
+  private isDirectDragging = false;
+  private directDragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+  private directDragOffset = new THREE.Vector3();
+
+  // Transform snapshot for Undo
+  private gizmoStartPos = new THREE.Vector3();
+  private gizmoStartRot = new THREE.Euler();
+  private gizmoStartScale = new THREE.Vector3(1, 1, 1);
+
+  // Plant stroke coalescing
+  private isPlantPainting = false;
+  private lastPlantedPos = new THREE.Vector3(999, 999, 999);
+  private strokePlantedItems: Array<{
+    uid: string;
+    speciesId: string;
+    position: THREE.Vector3;
+    rotationY: number;
+    scale: number;
+    maturity: number;
+    glueAnchor?: GlueAnchor;
+    normal?: THREE.Vector3;
+  }> = [];
+
+  constructor(deps: ViewportControllerDeps) {
+    this.deps = deps;
+
+    this.overlayGroup.name = 'ViewportInteractionOverlays';
+    this.deps.scene.add(this.overlayGroup);
+
+    this.selectionProxy.name = 'SelectionTransformProxy';
+    this.deps.scene.add(this.selectionProxy);
+
+    // TransformControls (Three r170 attaches via getHelper())
+    this.transformControls = new TransformControls(this.deps.camera, this.deps.domElement);
+    this.transformControls.setSize(0.75);
+    const tcHelper = this.transformControls.getHelper();
+    tcHelper.renderOrder = 999;
+    this.deps.scene.add(tcHelper);
+
+    this.setupTransformControlsEvents();
+
+    // 1. Shovel terrain-conforming ring + soft fill disc
+    const ringPositions = new Float32Array(this.shovelRingSegments * 3);
+    const ringGeo = new THREE.BufferGeometry();
+    ringGeo.setAttribute('position', new THREE.BufferAttribute(ringPositions, 3));
+    const ringMat = new THREE.LineBasicMaterial({
+      color: 0x2ee59d,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+    });
+    this.shovelRing = new THREE.LineLoop(ringGeo, ringMat);
+    this.shovelRing.visible = false;
+    this.shovelRing.renderOrder = 950;
+    this.overlayGroup.add(this.shovelRing);
+
+    const discGeo = new THREE.RingGeometry(0.05, 1.0, 40);
+    discGeo.rotateX(-Math.PI / 2);
+    const discMat = new THREE.MeshBasicMaterial({
+      color: 0x2ee59d,
+      transparent: true,
+      opacity: 0.14,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.shovelDisc = new THREE.Mesh(discGeo, discMat);
+    this.shovelDisc.visible = false;
+    this.shovelDisc.renderOrder = 949;
+    this.overlayGroup.add(this.shovelDisc);
+
+    // 2. Placement & Glue surface normal cursor
+    this.placementCursor = new THREE.Group();
+    this.placementCursor.visible = false;
+    const cursorRingGeo = new THREE.RingGeometry(0.11, 0.16, 32);
+    cursorRingGeo.rotateX(-Math.PI / 2);
+    this.placementRingMat = new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      depthTest: false,
+    });
+    const cursorRing = new THREE.Mesh(cursorRingGeo, this.placementRingMat);
+    cursorRing.renderOrder = 960;
+    this.placementCursor.add(cursorRing);
+
+    const stemGeo = new THREE.CylinderGeometry(0.012, 0.012, 0.24, 8);
+    stemGeo.translate(0, 0.12, 0);
+    const stemMesh = new THREE.Mesh(stemGeo, this.placementRingMat);
+    stemMesh.renderOrder = 960;
+    this.placementCursor.add(stemMesh);
+    this.overlayGroup.add(this.placementCursor);
+
+    // 3. Selection ground halo
+    const haloGeo = new THREE.RingGeometry(0.32, 0.38, 48);
+    haloGeo.rotateX(-Math.PI / 2);
+    const haloMat = new THREE.MeshBasicMaterial({
+      color: 0x34d399,
+      transparent: true,
+      opacity: 0.85,
+      side: THREE.DoubleSide,
+      depthTest: false,
+    });
+    this.selectionHalo = new THREE.Mesh(haloGeo, haloMat);
+    this.selectionHalo.visible = false;
+    this.selectionHalo.renderOrder = 940;
+    this.overlayGroup.add(this.selectionHalo);
+
+    this.bindDOMEvents();
+  }
+
+  private setupTransformControlsEvents(): void {
+    this.transformControls.addEventListener('dragging-changed', (event) => {
+      const dragging = Boolean(event.value);
+      this.deps.cameraController.setOrbitEnabled(!dragging);
+      if (!this.selection) return;
+
+      const hardscape = this.deps.getHardscape();
+      if (this.selection.kind === 'hardscape') {
+        hardscape?.setDragging?.(this.selection.uid, dragging);
+      }
+
+      if (dragging) {
+        this.gizmoStartPos.copy(this.selectionProxy.position);
+        this.gizmoStartRot.copy(this.selectionProxy.rotation);
+        this.gizmoStartScale.copy(this.selectionProxy.scale);
+      } else {
+        this.commitGizmoTransformUndo();
+      }
+    });
+
+    this.transformControls.addEventListener('objectChange', () => {
+      if (!this.selection) return;
+      this.clampProxyToTank();
+      this.applyProxyToSelectedEntity();
+      this.syncSelectionHalo();
+    });
+  }
+
+  private clampProxyToTank(): void {
+    const spec = this.deps.getTankSpec();
+    const pad = 0.08;
+    const halfW = Math.max(0.2, spec.width / 2 - pad);
+    const halfD = Math.max(0.2, spec.depth / 2 - pad);
+
+    this.selectionProxy.position.x = THREE.MathUtils.clamp(
+      this.selectionProxy.position.x,
+      -halfW,
+      halfW
+    );
+    this.selectionProxy.position.z = THREE.MathUtils.clamp(
+      this.selectionProxy.position.z,
+      -halfD,
+      halfD
+    );
+    this.selectionProxy.position.y = THREE.MathUtils.clamp(
+      this.selectionProxy.position.y,
+      0.03,
+      spec.height * 1.15
+    );
+
+    this.selectionProxy.scale.x = THREE.MathUtils.clamp(this.selectionProxy.scale.x, 0.2, 3.6);
+    this.selectionProxy.scale.y = THREE.MathUtils.clamp(this.selectionProxy.scale.y, 0.2, 3.6);
+    this.selectionProxy.scale.z = THREE.MathUtils.clamp(this.selectionProxy.scale.z, 0.2, 3.6);
+  }
+
+  private applyProxyToSelectedEntity(): void {
+    if (!this.selection) return;
+    if (this.selection.kind === 'hardscape') {
+      const hardscape = this.deps.getHardscape();
+      if (!hardscape) return;
+      if (hardscape.updateHardscapeTransform) {
+        hardscape.updateHardscapeTransform(this.selection.uid, {
+          position: this.selectionProxy.position.clone(),
+          rotation: this.selectionProxy.rotation.clone(),
+          scale: this.selectionProxy.scale.clone(),
+        });
+      } else {
+        const item = this.findHardscapeByUid(this.selection.uid);
+        if (item) {
+          item.mesh.position.copy(this.selectionProxy.position);
+          item.mesh.rotation.copy(this.selectionProxy.rotation);
+          item.mesh.scale.copy(this.selectionProxy.scale);
+          item.position.copy(this.selectionProxy.position);
+          item.rotation.copy(this.selectionProxy.rotation);
+          item.scale.copy(this.selectionProxy.scale);
+        }
+      }
+    } else if (this.selection.kind === 'plant') {
+      const plants = this.deps.getPlants();
+      if (!plants) return;
+      const uniformScale =
+        (this.selectionProxy.scale.x +
+          this.selectionProxy.scale.y +
+          this.selectionProxy.scale.z) /
+        3;
+      plants.updatePlantTransform?.(this.selection.uid, {
+        position: this.selectionProxy.position.clone(),
+        rotationY: this.selectionProxy.rotation.y,
+        scale: uniformScale,
+      });
+    }
+  }
+
+  private commitGizmoTransformUndo(): void {
+    if (!this.selection) return;
+    const endPos = this.selectionProxy.position.clone();
+    const endRot = this.selectionProxy.rotation.clone();
+    const endScale = this.selectionProxy.scale.clone();
+
+    const moved =
+      endPos.distanceToSquared(this.gizmoStartPos) > 1e-6 ||
+      Math.abs(endRot.x - this.gizmoStartRot.x) > 1e-5 ||
+      Math.abs(endRot.y - this.gizmoStartRot.y) > 1e-5 ||
+      Math.abs(endRot.z - this.gizmoStartRot.z) > 1e-5 ||
+      endScale.distanceToSquared(this.gizmoStartScale) > 1e-6;
+
+    if (!moved) return;
+
+    const startPos = this.gizmoStartPos.clone();
+    const startRot = this.gizmoStartRot.clone();
+    const startScale = this.gizmoStartScale.clone();
+    const sel = { ...this.selection };
+
+    const applyTransform = (pos: THREE.Vector3, rot: THREE.Euler, scl: THREE.Vector3) => {
+      if (sel.kind === 'hardscape') {
+        const hardscape = this.deps.getHardscape();
+        if (hardscape?.updateHardscapeTransform) {
+          hardscape.updateHardscapeTransform(sel.uid, {
+            position: pos.clone(),
+            rotation: rot.clone(),
+            scale: scl.clone(),
+          });
+        } else {
+          const item = this.findHardscapeByUid(sel.uid);
+          if (item) {
+            item.mesh.position.copy(pos);
+            item.mesh.rotation.copy(rot);
+            item.mesh.scale.copy(scl);
+          }
+        }
+      } else {
+        const plants = this.deps.getPlants();
+        plants?.updatePlantTransform?.(sel.uid, {
+          position: pos.clone(),
+          rotationY: rot.y,
+          scale: (scl.x + scl.y + scl.z) / 3,
+        });
+      }
+      if (this.selection && this.selection.uid === sel.uid) {
+        this.selectionProxy.position.copy(pos);
+        this.selectionProxy.rotation.copy(rot);
+        this.selectionProxy.scale.copy(scl);
+        this.syncSelectionHalo();
+      }
+    };
+
+    this.deps.undoManager.push({
+      label: `调整 ${sel.label}`,
+      undo: () => applyTransform(startPos, startRot, startScale),
+      redo: () => applyTransform(endPos, endRot, endScale),
+    });
+    this.deps.onStateChanged();
+  }
+
+  /* ==========================================================================
+   * Public State Controls
+   * ======================================================================== */
+
+  public setAppMode(mode: AppMode): void {
+    this.appMode = mode;
+    if (mode === 'view') {
+      this.activeCatalogItem = null;
+      this.shovelRing.visible = false;
+      this.shovelDisc.visible = false;
+      this.placementCursor.visible = false;
+      this.deps.getHardscape()?.setGluePreview?.(null);
+    }
+    this.refreshTransformGizmo();
+    this.deps.onStateChanged();
+  }
+
+  public getAppMode(): AppMode {
+    return this.appMode;
+  }
+
+  public setToolMode(tool: ToolMode): void {
+    if (tool === 'delete') {
+      if (this.selection) {
+        this.deleteSelected();
+        return;
+      }
+    }
+    this.toolMode = tool;
+    if (tool === 'shovel') {
+      this.activeCatalogItem = null;
+      this.deps.getUI()?.setActiveCatalogItem?.(null);
+    }
+    if (tool !== 'glue') {
+      this.deps.getHardscape()?.setGluePreview?.(null);
+    }
+    if (tool !== 'shovel') {
+      this.shovelRing.visible = false;
+      this.shovelDisc.visible = false;
+    }
+    this.refreshTransformGizmo();
+    this.deps.onStateChanged();
+  }
+
+  public getToolMode(): ToolMode {
+    return this.toolMode;
+  }
+
+  public setActiveCatalogItem(item: CatalogItem | null): void {
+    this.activeCatalogItem = item;
+    if (item) {
+      if (this.appMode === 'view' && item.type !== 'fauna') {
+        this.appMode = 'scape';
+        this.deps.getUI()?.setAppMode?.('scape');
+      }
+      if (this.toolMode === 'shovel' || this.toolMode === 'delete') {
+        this.toolMode = item.canGlue ? 'glue' : 'select';
+        this.deps.getUI()?.setToolMode?.(this.toolMode);
+      }
+    } else {
+      this.placementCursor.visible = false;
+      this.deps.getHardscape()?.setGluePreview?.(null);
+    }
+    this.refreshTransformGizmo();
+    this.deps.onStateChanged();
+  }
+
+  public getActiveCatalogItem(): CatalogItem | null {
+    return this.activeCatalogItem;
+  }
+
+  public setPlantBrushMulti(multi: boolean): void {
+    this.plantBrushMulti = multi;
+  }
+
+  public setPlantBrushConfig(cfg: {
+    multiClump: boolean;
+    clumpCount?: number;
+    spreadRadius?: number;
+  }): void {
+    this.plantBrushMulti = cfg.multiClump;
+    if (typeof cfg.clumpCount === 'number' && cfg.clumpCount >= 1) {
+      this.plantBrushCount = Math.round(cfg.clumpCount);
+    }
+    if (typeof cfg.spreadRadius === 'number' && cfg.spreadRadius > 0) {
+      this.plantBrushRadius = cfg.spreadRadius;
+    }
+  }
+
+  public setShovelConfig(patch: Partial<ShovelBrushConfig>): void {
+    this.shovelConfig = { ...this.shovelConfig, ...patch };
+    const colorHex =
+      this.shovelConfig.action === 'raise'
+        ? 0x2ee59d
+        : this.shovelConfig.action === 'lower'
+          ? 0xffb347
+          : 0x38bdf8;
+    (this.shovelRing.material as THREE.LineBasicMaterial).color.setHex(colorHex);
+    (this.shovelDisc.material as THREE.MeshBasicMaterial).color.setHex(colorHex);
+  }
+
+  public getShovelConfig(): ShovelBrushConfig {
+    return { ...this.shovelConfig };
+  }
+
+  public getSelection(): SelectionState | null {
+    return this.selection ? { ...this.selection } : null;
+  }
+
+  public clearSelection(): void {
+    this.selection = null;
+    this.selectionHalo.visible = false;
+    this.refreshTransformGizmo();
+    this.deps.onStateChanged();
+  }
+
+  public selectEntity(kind: 'hardscape' | 'plant', uid: string, label: string): void {
+    this.selection = { kind, uid, label };
+    this.syncProxyFromSelectedEntity();
+    this.refreshTransformGizmo();
+    this.syncSelectionHalo();
+    this.deps.onStateChanged();
+  }
+
+  public deleteSelected(): boolean {
+    if (!this.selection) return false;
+    const sel = { ...this.selection };
+
+    if (sel.kind === 'hardscape') {
+      const hardscape = this.deps.getHardscape();
+      const item = this.findHardscapeByUid(sel.uid);
+      if (!hardscape || !item) {
+        this.clearSelection();
+        return false;
+      }
+      const savedAssetId = item.assetId;
+      const savedPos = item.mesh.position.clone();
+      const savedRot = item.mesh.rotation.clone();
+      const savedScale = item.mesh.scale.clone();
+      const savedGlue = item.glueAnchor
+        ? {
+            parentHardscapeId: item.glueAnchor.parentHardscapeId,
+            localPosition: item.glueAnchor.localPosition.clone(),
+            localNormal: item.glueAnchor.localNormal.clone(),
+          }
+        : undefined;
+      let currentUid = item.uid;
+      const isCustom = Boolean(item.isCustomModel);
+
+      this.clearSelection();
+      hardscape.removeHardscape(currentUid);
+      this.deps.getPlants()?.onHardscapeRemoved?.(currentUid);
+
+      if (!isCustom) {
+        this.deps.undoManager.push({
+          label: `删除 ${sel.label}`,
+          undo: () => {
+            const restored = hardscape.addHardscape(savedAssetId, savedPos.clone(), {
+              rotation: savedRot.clone(),
+              scale: savedScale.clone(),
+              glueAnchor: savedGlue,
+              skipDropPhysics: true,
+              uid: currentUid,
+            });
+            if (restored) currentUid = restored.uid;
+          },
+          redo: () => {
+            hardscape.removeHardscape(currentUid);
+          },
+        });
+      }
+      this.deps.onStateChanged();
+      return true;
+    }
+
+    if (sel.kind === 'plant') {
+      const plants = this.deps.getPlants();
+      const item = this.findPlantByUid(sel.uid);
+      if (!plants || !item) {
+        this.clearSelection();
+        return false;
+      }
+      const savedSpecies = item.speciesId;
+      const savedPos = item.position.clone();
+      const savedRotY = item.rotationY;
+      const savedScale = item.scale;
+      const savedMaturity = item.maturity;
+      const savedNormal = item.normal?.clone();
+      const savedGlue = item.glueAnchor
+        ? {
+            parentHardscapeId: item.glueAnchor.parentHardscapeId,
+            localPosition: item.glueAnchor.localPosition.clone(),
+            localNormal: item.glueAnchor.localNormal.clone(),
+          }
+        : undefined;
+      let currentUid = item.uid;
+
+      this.clearSelection();
+      plants.removePlant(currentUid);
+
+      this.deps.undoManager.push({
+        label: `移除 ${sel.label}`,
+        undo: () => {
+          const restored = plants.addPlant(savedSpecies, savedPos.clone(), {
+            rotationY: savedRotY,
+            scale: savedScale,
+            maturity: savedMaturity,
+            normal: savedNormal,
+            glueAnchor: savedGlue,
+            uid: currentUid,
+          });
+          if (restored) currentUid = restored.uid;
+        },
+        redo: () => {
+          plants.removePlant(currentUid);
+        },
+      });
+      this.deps.onStateChanged();
+      return true;
+    }
+
+    return false;
+  }
+
+  /* ==========================================================================
+   * Helpers & Raycasting
+   * ======================================================================== */
+
+  private findHardscapeByUid(uid: string): PlacedHardscape | undefined {
+    const hardscape = this.deps.getHardscape();
+    if (!hardscape) return undefined;
+    if (hardscape.getHardscapeById) return hardscape.getHardscapeById(uid);
+    return hardscape.getPlacedHardscape().find((h) => h.uid === uid);
+  }
+
+  private findPlantByUid(uid: string): PlacedPlant | undefined {
+    const plants = this.deps.getPlants();
+    if (!plants) return undefined;
+    if (plants.getPlantById) return plants.getPlantById(uid);
+    return plants.getPlacedPlants().find((p) => p.uid === uid);
+  }
+
+  private findPlantDef(speciesId: string): PlantSpeciesDef | undefined {
+    return this.deps.getPlants()?.getCatalog().find((s) => s.id === speciesId);
+  }
+
+  private findHardscapeDef(assetId: string): HardscapeAssetDef | undefined {
+    return this.deps.getHardscape()?.getCatalog().find((a) => a.id === assetId);
+  }
+
+  private syncProxyFromSelectedEntity(): void {
+    if (!this.selection) return;
+    if (this.selection.kind === 'hardscape') {
+      const item = this.findHardscapeByUid(this.selection.uid);
+      if (!item) {
+        this.selection = null;
+        return;
+      }
+      this.selectionProxy.position.copy(item.mesh.position);
+      this.selectionProxy.rotation.copy(item.mesh.rotation);
+      this.selectionProxy.scale.copy(item.mesh.scale);
+    } else {
+      const plant = this.findPlantByUid(this.selection.uid);
+      if (!plant) {
+        this.selection = null;
+        return;
+      }
+      this.selectionProxy.position.copy(plant.position);
+      this.selectionProxy.rotation.set(0, plant.rotationY, 0);
+      this.selectionProxy.scale.setScalar(plant.scale || 1);
+    }
+  }
+
+  private syncSelectionHalo(): void {
+    if (!this.selection || this.appMode === 'view') {
+      this.selectionHalo.visible = false;
+      return;
+    }
+    this.syncProxyFromSelectedEntity();
+    if (!this.selection) {
+      this.selectionHalo.visible = false;
+      return;
+    }
+    this.selectionHalo.visible = true;
+    const hardscape = this.deps.getHardscape();
+    const pos = this.selectionProxy.position;
+    const groundY = hardscape
+      ? hardscape.getSubstrateHeightAt(pos.x, pos.z)
+      : 0.2;
+    this.selectionHalo.position.set(pos.x, Math.max(groundY + 0.02, pos.y - 0.05), pos.z);
+    const radiusScale =
+      this.selection.kind === 'hardscape'
+        ? Math.max(0.85, (this.selectionProxy.scale.x + this.selectionProxy.scale.z) * 0.65)
+        : 0.55;
+    this.selectionHalo.scale.setScalar(radiusScale);
+  }
+
+  private refreshTransformGizmo(): void {
+    const canShowGizmo =
+      this.appMode === 'scape' &&
+      this.selection !== null &&
+      !this.activeCatalogItem &&
+      (this.toolMode === 'select' ||
+        this.toolMode === 'move' ||
+        this.toolMode === 'rotate' ||
+        this.toolMode === 'scale');
+
+    if (!canShowGizmo) {
+      this.transformControls.detach();
+      this.transformControls.enabled = false;
+      this.selectionHalo.visible = this.selection !== null && this.appMode === 'scape';
+      return;
+    }
+
+    this.syncProxyFromSelectedEntity();
+    if (!this.selection) {
+      this.transformControls.detach();
+      this.transformControls.enabled = false;
+      return;
+    }
+
+    this.transformControls.enabled = true;
+    if (this.toolMode === 'rotate') {
+      this.transformControls.setMode('rotate');
+    } else if (this.toolMode === 'scale') {
+      this.transformControls.setMode('scale');
+    } else {
+      this.transformControls.setMode('translate');
+    }
+    this.transformControls.attach(this.selectionProxy);
+    this.syncSelectionHalo();
+  }
+
+  private updatePointerNDC(event: PointerEvent): void {
+    const rect = this.deps.domElement.getBoundingClientRect();
+    this.pointerNDC.x = ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    this.pointerNDC.y = -((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+  }
+
+  /**
+   * Raycasts specifically against interior hardscape meshes and substrate
+   * (bypassing outer glass walls and water surface so interior picking is effortless).
+   */
+  public raycastTankInterior(options?: {
+    includeHardscape?: boolean;
+    excludeHardscapeUid?: string;
+  }): RaycastHitInfo | null {
+    this.raycaster.setFromCamera(this.pointerNDC, this.deps.camera);
+    const hardscape = this.deps.getHardscape();
+    const spec = this.deps.getTankSpec();
+    const includeHardscape = options?.includeHardscape ?? true;
+
+    let bestHit: RaycastHitInfo | null = null;
+    let bestDist = Infinity;
+
+    // 1. Test placed hardscape meshes
+    if (hardscape && includeHardscape) {
+      const placed = hardscape.getPlacedHardscape();
+      for (const item of placed) {
+        if (options?.excludeHardscapeUid && item.uid === options.excludeHardscapeUid) {
+          continue;
+        }
+        const hits = this.raycaster.intersectObject(item.mesh, true);
+        if (hits.length > 0 && hits[0].distance < bestDist) {
+          const h = hits[0];
+          const worldNormal = new THREE.Vector3(0, 1, 0);
+          if (h.face) {
+            worldNormal
+              .copy(h.face.normal)
+              .transformDirection(h.object.matrixWorld)
+              .normalize();
+          }
+          bestDist = h.distance;
+          bestHit = {
+            point: h.point.clone(),
+            normal: worldNormal,
+            surface: 'hardscape',
+            hardscapeUid: item.uid,
+            object: item.mesh,
+          };
+        }
+      }
+    }
+
+    // 2. Test substrate mesh
+    if (hardscape) {
+      const subMesh = hardscape.getSubstrateMesh();
+      if (subMesh) {
+        const subHits = this.raycaster.intersectObject(subMesh, true);
+        for (const h of subHits) {
+          // Prefer top-facing substrate surface inside tank cavity
+          const worldNormal = new THREE.Vector3(0, 1, 0);
+          if (h.face) {
+            worldNormal
+              .copy(h.face.normal)
+              .transformDirection(h.object.matrixWorld)
+              .normalize();
+          }
+          if (worldNormal.y > 0.15 && h.distance < bestDist) {
+            bestDist = h.distance;
+            bestHit = {
+              point: h.point.clone(),
+              normal: worldNormal,
+              surface: 'substrate',
+              object: subMesh,
+            };
+            break;
+          }
+        }
+      }
+    }
+
+    // 3. Fallback analytical plane intersection at average substrate height
+    if (!bestHit) {
+      const fallbackY = hardscape ? hardscape.getSubstrateHeightAt(0, 0) : 0.35;
+      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -fallbackY);
+      const target = new THREE.Vector3();
+      if (this.raycaster.ray.intersectPlane(plane, target)) {
+        const halfW = spec.width / 2;
+        const halfD = spec.depth / 2;
+        if (
+          Math.abs(target.x) <= halfW * 1.05 &&
+          Math.abs(target.z) <= halfD * 1.05
+        ) {
+          const clampedX = THREE.MathUtils.clamp(target.x, -halfW + 0.04, halfW - 0.04);
+          const clampedZ = THREE.MathUtils.clamp(target.z, -halfD + 0.04, halfD - 0.04);
+          const exactY = hardscape
+            ? hardscape.getSubstrateHeightAt(clampedX, clampedZ)
+            : fallbackY;
+          bestHit = {
+            point: new THREE.Vector3(clampedX, exactY, clampedZ),
+            normal: new THREE.Vector3(0, 1, 0),
+            surface: 'floor',
+          };
+        }
+      }
+    }
+
+    return bestHit;
+  }
+
+  /**
+   * Finds closest placed plant clump along the current camera ray (works seamlessly
+   * with InstancedMesh plant architectures).
+   */
+  private pickNearestPlantAlongRay(maxDistToSurface: number): PlacedPlant | null {
+    const plants = this.deps.getPlants();
+    if (!plants) return null;
+
+    this.raycaster.setFromCamera(this.pointerNDC, this.deps.camera);
+    const ray = this.raycaster.ray;
+    const allPlants = plants.getPlacedPlants();
+
+    let bestPlant: PlacedPlant | null = null;
+    let bestRayDist = Infinity;
+    const centerTmp = new THREE.Vector3();
+
+    for (const p of allPlants) {
+      const hitRadius = Math.max(0.18, 0.24 * (p.scale || 1));
+      centerTmp.copy(p.position);
+      centerTmp.y += hitRadius * 0.65;
+      const distSq = ray.distanceSqToPoint(centerTmp);
+      if (distSq <= hitRadius * hitRadius) {
+        const alongRay = centerTmp.distanceTo(ray.origin);
+        if (alongRay <= maxDistToSurface + 0.45 && alongRay < bestRayDist) {
+          bestRayDist = alongRay;
+          bestPlant = p;
+        }
+      }
+    }
+    return bestPlant;
+  }
+
+  private computeGlueAnchor(
+    parentHardscapeUid: string,
+    worldPoint: THREE.Vector3,
+    worldNormal: THREE.Vector3
+  ): GlueAnchor | null {
+    const parent = this.findHardscapeByUid(parentHardscapeUid);
+    if (!parent) return null;
+    parent.mesh.updateMatrixWorld(true);
+    const localPosition = parent.mesh.worldToLocal(worldPoint.clone());
+    const worldQuat = new THREE.Quaternion();
+    parent.mesh.getWorldQuaternion(worldQuat);
+    const localNormal = worldNormal
+      .clone()
+      .normalize()
+      .applyQuaternion(worldQuat.invert())
+      .normalize();
+    return {
+      parentHardscapeId: parentHardscapeUid,
+      localPosition,
+      localNormal,
+    };
+  }
+
+  private spawnGlueBondPulse(point: THREE.Vector3, normal: THREE.Vector3): void {
+    const geo = new THREE.RingGeometry(0.04, 0.09, 28);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      color: 0x38f8d4,
+      transparent: true,
+      opacity: 0.95,
+      side: THREE.DoubleSide,
+      depthTest: false,
+    });
+    const ring = new THREE.Mesh(geo, mat);
+    ring.position.copy(point).addScaledVector(normal, 0.015);
+    const quat = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      normal.clone().normalize()
+    );
+    ring.quaternion.copy(quat);
+    ring.renderOrder = 980;
+    this.overlayGroup.add(ring);
+    this.gluePulses.push({ mesh: ring, age: 0, duration: 0.55 });
+  }
+
+  /* ==========================================================================
+   * DOM Pointer & Keyboard Events
+   * ======================================================================== */
+
+  private bindDOMEvents(): void {
+    const el = this.deps.domElement;
+    el.addEventListener('pointerdown', this.handlePointerDown);
+    window.addEventListener('pointermove', this.handlePointerMove);
+    window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('keydown', this.handleKeyDown);
+  }
+
+  private handlePointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return;
+    // Ignore if TransformControls gizmo axis is currently active
+    if (this.transformControls.axis !== null) return;
+
+    this.updatePointerNDC(event);
+    this.isPointerDown = true;
+    this.pointerDownPos.set(event.clientX, event.clientY);
+
+    // 1. View / Appreciation Mode: ripple water & trigger shrimp startle reflex!
+    if (this.appMode === 'view' && (!this.activeCatalogItem || this.activeCatalogItem.type !== 'fauna')) {
+      const hit = this.raycastTankInterior({ includeHardscape: true });
+      if (hit) {
+        this.deps.getEnvironment()?.triggerSurfaceRipple?.(hit.point.x, hit.point.z, 0.75);
+        this.deps.getFauna()?.triggerStartleNear(hit.point, 1.35);
+      }
+      return;
+    }
+
+    // 2. Shovel Terrain Sculpting Mode
+    if (this.toolMode === 'shovel' && !this.activeCatalogItem) {
+      const hit = this.raycastTankInterior({ includeHardscape: false });
+      const hardscape = this.deps.getHardscape();
+      if (hit && hardscape) {
+        this.isShovelStroking = true;
+        this.deps.cameraController.setOrbitEnabled(false);
+        this.shovelBeforeSnapshot = hardscape.exportHeightSnapshot
+          ? hardscape.exportHeightSnapshot()
+          : null;
+        this.applyShovelAt(hit.point.x, hit.point.z);
+        this.updateShovelOverlay(hit.point.x, hit.point.z);
+      }
+      return;
+    }
+
+    // 3. Active Catalog Item Placement (Hardscape / Plant / Fauna)
+    if (this.activeCatalogItem) {
+      const item = this.activeCatalogItem;
+      if (item.type === 'plant') {
+        const hit = this.raycastTankInterior({ includeHardscape: true });
+        if (hit) {
+          this.isPlantPainting = true;
+          this.strokePlantedItems = [];
+          this.deps.cameraController.setOrbitEnabled(false);
+          this.placePlantAtHit(item.id, hit);
+          this.lastPlantedPos.copy(hit.point);
+        }
+        return;
+      }
+
+      if (item.type === 'hardscape') {
+        const hit = this.raycastTankInterior({ includeHardscape: true });
+        if (hit) {
+          this.placeHardscapeAtHit(item.id, hit, event.shiftKey);
+        }
+        return;
+      }
+
+      if (item.type === 'fauna') {
+        const hit = this.raycastTankInterior({ includeHardscape: false });
+        if (hit) {
+          this.spawnFaunaAtHit(item.id, hit);
+        }
+        return;
+      }
+    }
+
+    // 4. Aquascape Glue Mode (without armed catalog item: re-attach selected plant/rock onto hardscape)
+    if (this.toolMode === 'glue') {
+      const hit = this.raycastTankInterior({
+        includeHardscape: true,
+        excludeHardscapeUid:
+          this.selection?.kind === 'hardscape' ? this.selection.uid : undefined,
+      });
+      const nearPlant = this.pickNearestPlantAlongRay(
+        hit ? hit.point.distanceTo(this.deps.camera.position) : 99
+      );
+
+      // If user clicked a plant first, select it as the epiphyte to glue
+      if (nearPlant && (!hit || hit.surface !== 'hardscape')) {
+        const def = this.findPlantDef(nearPlant.speciesId);
+        this.selectEntity('plant', nearPlant.uid, def?.name ?? '水草');
+        this.deps
+          .getUI()
+          ?.showToast?.(`已蘸取造景胶：点击目标石头或沉木表面即可粘合「${def?.name ?? '水草'}」`, 'info');
+        return;
+      }
+
+      if (hit && hit.surface === 'hardscape' && hit.hardscapeUid) {
+        if (this.selection) {
+          this.glueSelectedOntoHardscape(hit);
+          return;
+        }
+        // Helpful prompt if no plant/small rock was chosen yet
+        this.deps
+          .getUI()
+          ?.showToast?.('请在右侧【水草】栏选择莫斯/水榕/辣椒榕，或先点选一株水草再粘合到硬景表面', 'info');
+        return;
+      }
+    }
+
+    // 5. Select / Move / Rotate / Scale / Delete existing objects in tank
+    const hit = this.raycastTankInterior({ includeHardscape: true });
+    const surfaceDist = hit
+      ? hit.point.distanceTo(this.deps.camera.position)
+      : 100;
+    const pickedPlant = this.pickNearestPlantAlongRay(surfaceDist);
+
+    if (pickedPlant) {
+      const pDef = this.findPlantDef(pickedPlant.speciesId);
+      this.selectEntity('plant', pickedPlant.uid, pDef?.name ?? '水草');
+      if (this.toolMode === 'delete') {
+        this.deleteSelected();
+      }
+      return;
+    }
+
+    if (hit && hit.surface === 'hardscape' && hit.hardscapeUid) {
+      const hItem = this.findHardscapeByUid(hit.hardscapeUid);
+      if (hItem) {
+        this.selectEntity('hardscape', hItem.uid, hItem.name);
+        if (this.toolMode === 'delete') {
+          this.deleteSelected();
+          return;
+        }
+        // Prepare potential direct drag if in select/move mode
+        if (this.toolMode === 'select' || this.toolMode === 'move') {
+          this.directDragPlane.setFromNormalAndCoplanarPoint(
+            new THREE.Vector3(0, 1, 0),
+            hItem.mesh.position
+          );
+          const intersectPt = new THREE.Vector3();
+          this.raycaster.setFromCamera(this.pointerNDC, this.deps.camera);
+          if (this.raycaster.ray.intersectPlane(this.directDragPlane, intersectPt)) {
+            this.directDragOffset.copy(hItem.mesh.position).sub(intersectPt);
+          }
+          this.gizmoStartPos.copy(hItem.mesh.position);
+          this.gizmoStartRot.copy(hItem.mesh.rotation);
+          this.gizmoStartScale.copy(hItem.mesh.scale);
+        }
+        return;
+      }
+    }
+  };
+
+  private handlePointerMove = (event: PointerEvent): void => {
+    this.updatePointerNDC(event);
+
+    // 1. Active Shovel Dragging
+    if (this.isShovelStroking) {
+      const hit = this.raycastTankInterior({ includeHardscape: false });
+      if (hit) {
+        this.applyShovelAt(hit.point.x, hit.point.z);
+        this.updateShovelOverlay(hit.point.x, hit.point.z);
+      }
+      return;
+    }
+
+    // 2. Active Plant Brush Painting
+    if (this.isPlantPainting && this.activeCatalogItem?.type === 'plant') {
+      const hit = this.raycastTankInterior({ includeHardscape: true });
+      if (hit && hit.point.distanceTo(this.lastPlantedPos) >= 0.34) {
+        this.placePlantAtHit(this.activeCatalogItem.id, hit);
+        this.lastPlantedPos.copy(hit.point);
+      }
+      this.updateHoverIndicators();
+      return;
+    }
+
+    // 3. Direct XZ Dragging of selected hardscape in select/move mode
+    if (
+      this.isPointerDown &&
+      this.transformControls.axis === null &&
+      this.selection?.kind === 'hardscape' &&
+      (this.toolMode === 'select' || this.toolMode === 'move') &&
+      !this.activeCatalogItem
+    ) {
+      const movePx = Math.hypot(
+        event.clientX - this.pointerDownPos.x,
+        event.clientY - this.pointerDownPos.y
+      );
+      if (!this.isDirectDragging && movePx > 6) {
+        // Only start direct drag if pointer originally started on that selected hardscape
+        const hit = this.raycastTankInterior({ includeHardscape: true });
+        if (hit?.hardscapeUid === this.selection.uid) {
+          this.isDirectDragging = true;
+          this.deps.cameraController.setOrbitEnabled(false);
+          this.deps.getHardscape()?.setDragging?.(this.selection.uid, true);
+        }
+      }
+      if (this.isDirectDragging) {
+        this.raycaster.setFromCamera(this.pointerNDC, this.deps.camera);
+        const planeHit = new THREE.Vector3();
+        if (this.raycaster.ray.intersectPlane(this.directDragPlane, planeHit)) {
+          const targetPos = planeHit.add(this.directDragOffset);
+          const hardscape = this.deps.getHardscape();
+          if (hardscape) {
+            const subY = hardscape.getSubstrateHeightAt(targetPos.x, targetPos.z);
+            targetPos.y = Math.max(subY + 0.04, this.gizmoStartPos.y);
+          }
+          this.selectionProxy.position.copy(targetPos);
+          this.clampProxyToTank();
+          this.applyProxyToSelectedEntity();
+          this.syncSelectionHalo();
+        }
+        return;
+      }
+    }
+
+    // 4. Hover visual cursors (Shovel ring, Placement cursor, Glue surface normal)
+    this.updateHoverIndicators();
+  };
+
+  private handlePointerUp = (event: PointerEvent): void => {
+    const clickDist = Math.hypot(
+      event.clientX - this.pointerDownPos.x,
+      event.clientY - this.pointerDownPos.y
+    );
+
+    if (this.isShovelStroking) {
+      this.isShovelStroking = false;
+      this.lastShovelPoint = null;
+      this.deps.cameraController.setOrbitEnabled(true);
+      const hardscape = this.deps.getHardscape();
+      const afterSnap = hardscape?.exportHeightSnapshot
+        ? hardscape.exportHeightSnapshot()
+        : null;
+      if (hardscape && this.shovelBeforeSnapshot && afterSnap && hardscape.importHeightSnapshot) {
+        const beforeCopy = new Float32Array(this.shovelBeforeSnapshot);
+        const afterCopy = new Float32Array(afterSnap);
+        this.deps.undoManager.push({
+          label: '铲子塑形底床',
+          undo: () => {
+            hardscape.importHeightSnapshot?.(new Float32Array(beforeCopy));
+            this.deps.getPlants()?.onSubstrateChanged?.();
+          },
+          redo: () => {
+            hardscape.importHeightSnapshot?.(new Float32Array(afterCopy));
+            this.deps.getPlants()?.onSubstrateChanged?.();
+          },
+        });
+      }
+      this.shovelBeforeSnapshot = null;
+      this.deps.onStateChanged();
+    }
+
+    if (this.isPlantPainting) {
+      this.isPlantPainting = false;
+      this.deps.cameraController.setOrbitEnabled(true);
+      this.commitPlantStrokeUndo();
+    }
+
+    if (this.isDirectDragging && this.selection?.kind === 'hardscape') {
+      this.isDirectDragging = false;
+      this.deps.cameraController.setOrbitEnabled(true);
+      this.deps.getHardscape()?.setDragging?.(this.selection.uid, false);
+      this.commitGizmoTransformUndo();
+    } else if (
+      this.isPointerDown &&
+      clickDist < 4 &&
+      !this.activeCatalogItem &&
+      this.toolMode !== 'shovel' &&
+      this.toolMode !== 'glue' &&
+      this.transformControls.axis === null
+    ) {
+      // Deselect when clicking empty substrate / outside objects
+      const rect = this.deps.domElement.getBoundingClientRect();
+      const insideCanvas =
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom &&
+        event.target === this.deps.domElement;
+      if (insideCanvas) {
+        const hit = this.raycastTankInterior({ includeHardscape: true });
+        const surfDist = hit ? hit.point.distanceTo(this.deps.camera.position) : 100;
+        const pickedPlant = this.pickNearestPlantAlongRay(surfDist);
+        if (!pickedPlant && (!hit || hit.surface !== 'hardscape')) {
+          this.clearSelection();
+        }
+      }
+    }
+
+    this.isPointerDown = false;
+  };
+
+  private handleKeyDown = (event: KeyboardEvent): void => {
+    const target = event.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
+    ) {
+      return;
+    }
+
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && event.key.toLowerCase() === 'z') {
+      event.preventDefault();
+      if (event.shiftKey) {
+        this.deps.undoManager.redo();
+      } else {
+        this.deps.undoManager.undo();
+      }
+      this.syncSelectionHalo();
+      this.deps.onStateChanged();
+      return;
+    }
+    if (mod && event.key.toLowerCase() === 'y') {
+      event.preventDefault();
+      this.deps.undoManager.redo();
+      this.syncSelectionHalo();
+      this.deps.onStateChanged();
+      return;
+    }
+
+    if (event.key === 'Escape') {
+      if (this.activeCatalogItem) {
+        this.setActiveCatalogItem(null);
+        this.deps.getUI()?.setActiveCatalogItem?.(null);
+      } else {
+        this.clearSelection();
+      }
+      return;
+    }
+
+    if (event.key === 'Delete' || event.key === 'Backspace') {
+      if (this.selection) {
+        event.preventDefault();
+        this.deleteSelected();
+      }
+      return;
+    }
+
+    if (!mod && this.appMode === 'scape') {
+      const k = event.key.toLowerCase();
+      if (k === 'v' || k === '1') {
+        this.setToolMode('select');
+        this.deps.getUI()?.setToolMode?.('select');
+      } else if (k === 'w' || k === '2') {
+        this.setToolMode('move');
+        this.deps.getUI()?.setToolMode?.('move');
+      } else if (k === 'e' || k === '3') {
+        this.setToolMode('rotate');
+        this.deps.getUI()?.setToolMode?.('rotate');
+      } else if (k === 'r' || k === '4') {
+        this.setToolMode('scale');
+        this.deps.getUI()?.setToolMode?.('scale');
+      } else if (k === 'b' || k === '5') {
+        this.setToolMode('shovel');
+        this.deps.getUI()?.setToolMode?.('shovel');
+      } else if (k === 'g' || k === '6') {
+        this.setToolMode('glue');
+        this.deps.getUI()?.setToolMode?.('glue');
+      }
+    }
+  };
+
+  /* ==========================================================================
+   * Placement, Shovel & Glue Execution
+   * ======================================================================== */
+
+  private applyShovelAt(x: number, z: number): void {
+    const hardscape = this.deps.getHardscape();
+    if (!hardscape) return;
+    if (
+      this.lastShovelPoint &&
+      Math.hypot(x - this.lastShovelPoint.x, z - this.lastShovelPoint.z) < 0.03
+    ) {
+      return;
+    }
+    if (!this.lastShovelPoint) {
+      this.lastShovelPoint = new THREE.Vector3(x, 0, z);
+    } else {
+      this.lastShovelPoint.set(x, 0, z);
+    }
+    hardscape.sculptSubstrate(
+      x,
+      z,
+      this.shovelConfig.action,
+      this.shovelConfig.radius,
+      this.shovelConfig.strength,
+      0.016
+    );
+    this.deps.getPlants()?.onSubstrateChanged?.();
+  }
+
+  private updateShovelOverlay(centerX: number, centerZ: number): void {
+    const hardscape = this.deps.getHardscape();
+    const spec = this.deps.getTankSpec();
+    if (!hardscape) return;
+
+    const r = this.shovelConfig.radius;
+    const posAttr = this.shovelRing.geometry.attributes.position as THREE.BufferAttribute;
+    const halfW = spec.width / 2 - 0.02;
+    const halfD = spec.depth / 2 - 0.02;
+
+    for (let i = 0; i < this.shovelRingSegments; i++) {
+      const angle = (i / this.shovelRingSegments) * Math.PI * 2;
+      const sx = THREE.MathUtils.clamp(centerX + Math.cos(angle) * r, -halfW, halfW);
+      const sz = THREE.MathUtils.clamp(centerZ + Math.sin(angle) * r, -halfD, halfD);
+      const sy = hardscape.getSubstrateHeightAt(sx, sz) + 0.028;
+      posAttr.setXYZ(i, sx, sy, sz);
+    }
+    posAttr.needsUpdate = true;
+    this.shovelRing.visible = true;
+
+    const centerY = hardscape.getSubstrateHeightAt(centerX, centerZ) + 0.022;
+    this.shovelDisc.position.set(centerX, centerY, centerZ);
+    this.shovelDisc.scale.setScalar(r);
+    this.shovelDisc.visible = true;
+  }
+
+  private updateHoverIndicators(): void {
+    const hardscape = this.deps.getHardscape();
+    if (this.appMode === 'view') {
+      this.shovelRing.visible = false;
+      this.shovelDisc.visible = false;
+      this.placementCursor.visible = false;
+      hardscape?.setGluePreview?.(null);
+      return;
+    }
+
+    if (this.toolMode === 'shovel' && !this.activeCatalogItem) {
+      this.placementCursor.visible = false;
+      hardscape?.setGluePreview?.(null);
+      const hit = this.raycastTankInterior({ includeHardscape: false });
+      if (hit) {
+        this.updateShovelOverlay(hit.point.x, hit.point.z);
+      } else {
+        this.shovelRing.visible = false;
+        this.shovelDisc.visible = false;
+      }
+      return;
+    }
+
+    this.shovelRing.visible = false;
+    this.shovelDisc.visible = false;
+
+    const wantsCursor =
+      this.activeCatalogItem !== null || this.toolMode === 'glue';
+    if (!wantsCursor) {
+      this.placementCursor.visible = false;
+      hardscape?.setGluePreview?.(null);
+      return;
+    }
+
+    const hit = this.raycastTankInterior({
+      includeHardscape: true,
+      excludeHardscapeUid:
+        !this.activeCatalogItem && this.selection?.kind === 'hardscape'
+          ? this.selection.uid
+          : undefined,
+    });
+
+    if (!hit) {
+      this.placementCursor.visible = false;
+      hardscape?.setGluePreview?.(null);
+      return;
+    }
+
+    this.placementCursor.visible = true;
+    this.placementCursor.position.copy(hit.point).addScaledVector(hit.normal, 0.012);
+    const upQuat = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      hit.normal.clone().normalize()
+    );
+    this.placementCursor.quaternion.copy(upQuat);
+
+    const isGlueSurface =
+      hit.surface === 'hardscape' &&
+      (this.toolMode === 'glue' || Boolean(this.activeCatalogItem?.canGlue));
+
+    if (isGlueSurface) {
+      this.placementRingMat.color.setHex(0x38f8d4);
+      hardscape?.setGluePreview?.(hit.point, hit.normal);
+    } else {
+      this.placementRingMat.color.setHex(0x38bdf8);
+      hardscape?.setGluePreview?.(null);
+    }
+  }
+
+  private placeHardscapeAtHit(
+    assetId: string,
+    hit: RaycastHitInfo,
+    keepArmed: boolean
+  ): void {
+    const hardscape = this.deps.getHardscape();
+    if (!hardscape) return;
+
+    const assetDef = this.findHardscapeDef(assetId);
+    const shouldGlue =
+      hit.surface === 'hardscape' &&
+      Boolean(hit.hardscapeUid) &&
+      this.toolMode === 'glue';
+
+    let glueAnchor: GlueAnchor | undefined;
+    const spawnPos = hit.point.clone();
+
+    if (shouldGlue && hit.hardscapeUid) {
+      glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, hit.point, hit.normal) ?? undefined;
+      this.spawnGlueBondPulse(hit.point, hit.normal);
+    } else {
+      // Drop slightly above surface so cannon-es settles naturally onto terrain/rocks
+      spawnPos.y += 0.28;
+    }
+
+    const randomRotY = Math.random() * Math.PI * 2;
+    const initialRot = new THREE.Euler(0, randomRotY, 0);
+    const placed = hardscape.addHardscape(assetId, spawnPos, {
+      rotation: initialRot,
+      glueAnchor,
+      skipDropPhysics: Boolean(glueAnchor),
+    });
+
+    if (!placed) return;
+
+    let trackedUid = placed.uid;
+    const savedPos = placed.mesh.position.clone();
+    const savedRot = placed.mesh.rotation.clone();
+    const savedScale = placed.mesh.scale.clone();
+
+    this.deps.undoManager.push({
+      label: `放置 ${placed.name}`,
+      undo: () => {
+        hardscape.removeHardscape(trackedUid);
+        if (this.selection?.uid === trackedUid) {
+          this.clearSelection();
+        }
+      },
+      redo: () => {
+        const re = hardscape.addHardscape(assetId, savedPos.clone(), {
+          rotation: savedRot.clone(),
+          scale: savedScale.clone(),
+          glueAnchor,
+          skipDropPhysics: true,
+          uid: trackedUid,
+        });
+        if (re) trackedUid = re.uid;
+      },
+    });
+
+    this.selectEntity('hardscape', placed.uid, placed.name);
+
+    if (glueAnchor) {
+      this.deps
+        .getUI()
+        ?.showToast?.(`造景胶已将「${placed.name}」牢固粘合至硬景表面`, 'success');
+    }
+
+    if (!keepArmed && this.toolMode !== 'glue') {
+      this.setActiveCatalogItem(null);
+      this.deps.getUI()?.setActiveCatalogItem?.(null);
+    }
+    this.deps.onStateChanged();
+  }
+
+  private placePlantAtHit(speciesId: string, hit: RaycastHitInfo): void {
+    const plants = this.deps.getPlants();
+    const hardscape = this.deps.getHardscape();
+    if (!plants) return;
+
+    const species = this.findPlantDef(speciesId);
+    const canGluePlant = Boolean(species?.canGlue || species?.epiphyte);
+
+    // Epiphyte glued onto rock or driftwood!
+    if (hit.surface === 'hardscape' && hit.hardscapeUid) {
+      if (!canGluePlant && this.toolMode !== 'glue') {
+        this.deps
+          .getUI()
+          ?.showToast?.(
+            `「${species?.name ?? '该水草'}」属于底床扎根水草，请种植在底砂上（或选择莫斯/水榕/辣椒榕粘附硬景）`,
+            'warn'
+          );
+        return;
+      }
+      const glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, hit.point, hit.normal);
+      if (!glueAnchor) return;
+
+      const rotY = Math.random() * Math.PI * 2;
+      const scale = 0.88 + Math.random() * 0.26;
+      const maturity = 0.55 + Math.random() * 0.25;
+      const planted = plants.addPlant(speciesId, hit.point.clone(), {
+        glueAnchor,
+        normal: hit.normal.clone(),
+        rotationY: rotY,
+        scale,
+        maturity,
+      });
+      if (planted) {
+        this.spawnGlueBondPulse(hit.point, hit.normal);
+        this.strokePlantedItems.push({
+          uid: planted.uid,
+          speciesId,
+          position: planted.position.clone(),
+          rotationY: rotY,
+          scale,
+          maturity,
+          glueAnchor,
+          normal: hit.normal.clone(),
+        });
+      }
+      this.deps.onStateChanged();
+      return;
+    }
+
+    // Substrate planting (single clump or multi-clump scatter brush)
+    const spec = this.deps.getTankSpec();
+    const halfW = spec.width / 2 - 0.1;
+    const halfD = spec.depth / 2 - 0.1;
+    const count = this.plantBrushMulti ? Math.max(2, this.plantBrushCount) : 1;
+    const scatterRadius = this.plantBrushMulti ? this.plantBrushRadius : 0;
+
+    for (let i = 0; i < count; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const dist = i === 0 ? 0 : Math.sqrt(Math.random()) * scatterRadius;
+      const px = THREE.MathUtils.clamp(hit.point.x + Math.cos(angle) * dist, -halfW, halfW);
+      const pz = THREE.MathUtils.clamp(hit.point.z + Math.sin(angle) * dist, -halfD, halfD);
+      const py = hardscape ? hardscape.getSubstrateHeightAt(px, pz) : hit.point.y;
+
+      const pos = new THREE.Vector3(px, py, pz);
+      const rotY = Math.random() * Math.PI * 2;
+      const scale = 0.86 + Math.random() * 0.28;
+      const maturity = 0.48 + Math.random() * 0.22;
+
+      const planted = plants.addPlant(speciesId, pos, {
+        rotationY: rotY,
+        scale,
+        maturity,
+      });
+      if (planted) {
+        this.strokePlantedItems.push({
+          uid: planted.uid,
+          speciesId,
+          position: pos.clone(),
+          rotationY: rotY,
+          scale,
+          maturity,
+        });
+      }
+    }
+    this.deps.onStateChanged();
+  }
+
+  private commitPlantStrokeUndo(): void {
+    const plants = this.deps.getPlants();
+    if (!plants || this.strokePlantedItems.length === 0) return;
+
+    const batch = this.strokePlantedItems.map((entry) => ({ ...entry }));
+    this.strokePlantedItems = [];
+    const speciesDef = this.findPlantDef(batch[0].speciesId);
+    const label = `种植 ${speciesDef?.name ?? '水草'} ×${batch.length}`;
+
+    this.deps.undoManager.push({
+      label,
+      undo: () => {
+        for (const item of batch) {
+          plants.removePlant(item.uid);
+        }
+      },
+      redo: () => {
+        for (const item of batch) {
+          const restored = plants.addPlant(item.speciesId, item.position.clone(), {
+            rotationY: item.rotationY,
+            scale: item.scale,
+            maturity: item.maturity,
+            glueAnchor: item.glueAnchor,
+            normal: item.normal?.clone(),
+            uid: item.uid,
+          });
+          if (restored) {
+            item.uid = restored.uid;
+          }
+        }
+      },
+    });
+    this.deps.onStateChanged();
+  }
+
+  private glueSelectedOntoHardscape(hit: RaycastHitInfo): void {
+    if (!this.selection || !hit.hardscapeUid) return;
+    const glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, hit.point, hit.normal);
+    if (!glueAnchor) return;
+
+    if (this.selection.kind === 'plant') {
+      const plants = this.deps.getPlants();
+      const oldPlant = this.findPlantByUid(this.selection.uid);
+      if (!plants || !oldPlant) return;
+
+      const oldPos = oldPlant.position.clone();
+      const oldNormal = oldPlant.normal?.clone();
+      const oldGlue = oldPlant.glueAnchor;
+      const speciesId = oldPlant.speciesId;
+      const rotY = oldPlant.rotationY;
+      const scale = oldPlant.scale;
+      const maturity = oldPlant.maturity;
+      let currentUid = oldPlant.uid;
+
+      plants.removePlant(currentUid);
+      const glued = plants.addPlant(speciesId, hit.point.clone(), {
+        glueAnchor,
+        normal: hit.normal.clone(),
+        rotationY: rotY,
+        scale,
+        maturity,
+        uid: currentUid,
+      });
+      if (glued) {
+        currentUid = glued.uid;
+        this.spawnGlueBondPulse(hit.point, hit.normal);
+        this.selectEntity('plant', currentUid, this.selection.label);
+        this.deps
+          .getUI()
+          ?.showToast?.(`造景胶已将「${this.selection.label}」粘合固定至硬景表面`, 'success');
+
+        const newPt = hit.point.clone();
+        const newNorm = hit.normal.clone();
+        this.deps.undoManager.push({
+          label: `造景胶粘合 ${this.selection.label}`,
+          undo: () => {
+            plants.removePlant(currentUid);
+            const r = plants.addPlant(speciesId, oldPos.clone(), {
+              glueAnchor: oldGlue,
+              normal: oldNormal?.clone(),
+              rotationY: rotY,
+              scale,
+              maturity,
+              uid: currentUid,
+            });
+            if (r) currentUid = r.uid;
+          },
+          redo: () => {
+            plants.removePlant(currentUid);
+            const r = plants.addPlant(speciesId, newPt.clone(), {
+              glueAnchor,
+              normal: newNorm.clone(),
+              rotationY: rotY,
+              scale,
+              maturity,
+              uid: currentUid,
+            });
+            if (r) currentUid = r.uid;
+          },
+        });
+      }
+      this.deps.onStateChanged();
+      return;
+    }
+
+    if (this.selection.kind === 'hardscape' && this.selection.uid !== hit.hardscapeUid) {
+      const hardscape = this.deps.getHardscape();
+      const item = this.findHardscapeByUid(this.selection.uid);
+      if (!hardscape || !item) return;
+
+      const oldPos = item.mesh.position.clone();
+      const newPos = hit.point.clone().addScaledVector(hit.normal, 0.08);
+      hardscape.updateHardscapeTransform?.(item.uid, {
+        position: newPos,
+        glueAnchor,
+      });
+      this.spawnGlueBondPulse(hit.point, hit.normal);
+      this.syncProxyFromSelectedEntity();
+      this.syncSelectionHalo();
+      this.deps
+        .getUI()
+        ?.showToast?.(`造景胶已将「${item.name}」粘合固定至母石/沉木`, 'success');
+
+      const uid = item.uid;
+      this.deps.undoManager.push({
+        label: `造景胶固定 ${item.name}`,
+        undo: () => {
+          hardscape.updateHardscapeTransform?.(uid, { position: oldPos.clone() });
+        },
+        redo: () => {
+          hardscape.updateHardscapeTransform?.(uid, {
+            position: newPos.clone(),
+            glueAnchor,
+          });
+        },
+      });
+      this.deps.onStateChanged();
+    }
+  }
+
+  private spawnFaunaAtHit(speciesId: string, hit: RaycastHitInfo): void {
+    const fauna = this.deps.getFauna();
+    const env = this.deps.getEnvironment();
+    if (!fauna) return;
+
+    // Auto-fill water if user drops fish into dry tank so creatures swim safely!
+    if (env && !env.getWaterState().filled) {
+      env.setWaterFilled(true);
+      this.deps.getUI()?.setWaterFilled?.(true);
+      this.deps.getUI()?.showToast?.('已自动开启注水以供水生生物游弋', 'info');
+    }
+
+    const spec = this.deps.getTankSpec();
+    const spawnPos = new THREE.Vector3(
+      hit.point.x,
+      Math.min(spec.height * 0.65, hit.point.y + spec.height * 0.25),
+      hit.point.z
+    );
+    const spawned = fauna.spawnFauna(speciesId, 1, spawnPos);
+    if (spawned.length > 0) {
+      this.deps.getEnvironment()?.triggerSurfaceRipple?.(spawnPos.x, spawnPos.z, 0.6);
+      const uids = spawned.map((s) => s.uid);
+      this.deps.undoManager.push({
+        label: '投放水生生物',
+        undo: () => {
+          for (const id of uids) fauna.removeFauna(id);
+        },
+        redo: () => {
+          const again = fauna.spawnFauna(speciesId, 1, spawnPos);
+          uids.length = 0;
+          for (const s of again) uids.push(s.uid);
+        },
+      });
+      this.deps.onStateChanged();
+    }
+  }
+
+  public update(dt: number, elapsed: number): void {
+    // Animate glue bond pulses
+    for (let i = this.gluePulses.length - 1; i >= 0; i--) {
+      const fx = this.gluePulses[i];
+      fx.age += dt;
+      const t = Math.min(1, fx.age / fx.duration);
+      const scale = 1 + t * 3.2;
+      fx.mesh.scale.setScalar(scale);
+      (fx.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.9;
+      if (t >= 1) {
+        this.overlayGroup.remove(fx.mesh);
+        fx.mesh.geometry.dispose();
+        (fx.mesh.material as THREE.Material).dispose();
+        this.gluePulses.splice(i, 1);
+      }
+    }
+
+    // Subtle breathing animation on selection halo
+    if (this.selectionHalo.visible) {
+      const mat = this.selectionHalo.material as THREE.MeshBasicMaterial;
+      mat.opacity = 0.58 + 0.28 * Math.sin(elapsed * 4.0);
+    }
+  }
+
+  public dispose(): void {
+    const el = this.deps.domElement;
+    el.removeEventListener('pointerdown', this.handlePointerDown);
+    window.removeEventListener('pointermove', this.handlePointerMove);
+    window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('keydown', this.handleKeyDown);
+    this.transformControls.dispose();
+  }
+}

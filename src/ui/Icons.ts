@@ -1,0 +1,175 @@
+/**
+ * Custom crisp inline SVG icons for the Aquascape Studio UI
+ */
+
+export const UI_ICONS = {
+  brandLogo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 8.5L12 4l9 4.5v8L12 21l-9-4.5v-8z" stroke-opacity="0.75"/>
+    <path d="M12 17c0-4.2 2.4-7.2 5.5-8-0.6 3.5-2.3 6.2-5.5 8z" fill="currentColor" fill-opacity="0.32"/>
+    <path d="M12 17c0-3.6-2-6.1-4.8-6.8 0.5 3 2 5.3 4.8 6.8z" fill="currentColor" fill-opacity="0.22"/>
+    <path d="M12 18v-7"/>
+  </svg>`,
+
+  scapeMode: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14.5 5.5l4 4L8 20H4v-4L14.5 5.5z"/>
+    <path d="M12 8l4 4"/>
+  </svg>`,
+
+  viewMode: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2 12s3.6-6.5 10-6.5 10 6.5 10 6.5-3.6 6.5-10 6.5S2 12 2 12z"/>
+    <circle cx="12" cy="12" r="3"/>
+  </svg>`,
+
+  waterDrop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2.8S5.5 10.2 5.5 14.8a6.5 6.5 0 0 0 13 0C18.5 10.2 12 2.8 12 2.8z" fill="currentColor" fill-opacity="0.2"/>
+    <path d="M9.2 15.5a3.2 3.2 0 0 0 3.2 2.4"/>
+  </svg>`,
+
+  waterDrain: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 8c2.2 1.6 4.5 1.6 6.7 0 2.2-1.6 4.5-1.6 6.7 0 1.2.9 2.1 1.2 2.6 1.2"/>
+    <path d="M12 12v8"/>
+    <path d="M8.5 16.5L12 20l3.5-3.5"/>
+  </svg>`,
+
+  leafPulse: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M19.5 4.5c-7.5.5-13 4.8-13.5 12.5 7.7-.5 12-6 13.5-12.5z" fill="currentColor" fill-opacity="0.26"/>
+    <path d="M6 17c3.5-3.5 7.5-6.5 12.5-11.5"/>
+    <path d="M4.5 20.5L7 16"/>
+  </svg>`,
+
+  camFront: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="6" width="18" height="12" rx="2"/>
+    <path d="M7 14c2.5-2 4.5-2 7 0 1.2 1 2.2 1 3 0"/>
+  </svg>`,
+
+  camTop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="4" y="4" width="16" height="16" rx="2"/>
+    <circle cx="12" cy="12" r="3"/>
+    <path d="M12 4v3M12 17v3M4 12h3M17 12h3"/>
+  </svg>`,
+
+  camIso: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3l8.5 4.8v8.4L12 21l-8.5-4.8V7.8L12 3z"/>
+    <path d="M12 12l8.5-4.2M12 12v9M12 12L3.5 7.8"/>
+  </svg>`,
+
+  sparkles: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/>
+    <path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/>
+  </svg>`,
+
+  resetTrash: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 6h18"/>
+    <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>
+    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>
+    <path d="M10 11v6M14 11v6"/>
+  </svg>`,
+
+  fullscreen: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/>
+  </svg>`,
+
+  exitFullscreen: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/>
+  </svg>`,
+
+  toolMove: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 2v20M2 12h20"/>
+    <path d="M9 5l3-3 3 3M9 19l3 3 3-3M5 9l-3 3 3 3M19 9l3 3-3 3"/>
+  </svg>`,
+
+  toolRotate: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21 12a9 9 0 1 1-2.6-6.4L21 8"/>
+    <path d="M21 3v5h-5"/>
+  </svg>`,
+
+  toolScale: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="11" width="10" height="10" rx="1.5"/>
+    <path d="M14 3h7v7M21 3l-8 8"/>
+  </svg>`,
+
+  toolShovel: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M14.5 4.5l5 5"/>
+    <path d="M17 7l-6.5 6.5"/>
+    <path d="M7.5 11.5l5 5-3.8 3.8a3.5 3.5 0 0 1-5-5l3.8-3.8z" fill="currentColor" fill-opacity="0.2"/>
+  </svg>`,
+
+  toolGlue: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M15 3l6 6-8.5 8.5a3 3 0 0 1-4.2 0l-1.8-1.8a3 3 0 0 1 0-4.2L15 3z"/>
+    <path d="M12.5 5.5l6 6"/>
+    <path d="M5 19.5c0 1.2-.9 2-2 2s-2-.8-2-2c0-1.3 2-3.5 2-3.5s2 2.2 2 3.5z" fill="currentColor" fill-opacity="0.3"/>
+  </svg>`,
+
+  toolDelete: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/>
+  </svg>`,
+
+  undo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 14L4 9l5-5"/>
+    <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
+  </svg>`,
+
+  redo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M15 14l5-5-5-5"/>
+    <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
+  </svg>`,
+
+  chevronRight: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 6l6 6-6 6"/>
+  </svg>`,
+
+  search: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="11" cy="11" r="7"/>
+    <path d="M20 20l-3.8-3.8"/>
+  </svg>`,
+
+  upload3D: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/>
+    <path d="M12 15V8"/>
+    <path d="M9 10.5L12 7.5l3 3"/>
+  </svg>`,
+
+  uploadImage: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="4" width="18" height="16" rx="2"/>
+    <circle cx="8.5" cy="9.5" r="1.5"/>
+    <path d="M21 15l-5-5L5 20"/>
+  </svg>`,
+
+  plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 5v14M5 12h14"/>
+  </svg>`,
+
+  /* 6 Right Drawer Category Tab Icons */
+  tabTank: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 7.5L12 4l9 3.5v9L12 20l-9-3.5v-9z"/>
+    <path d="M3 7.5L12 11l9-3.5M12 11v9"/>
+  </svg>`,
+
+  tabSubstrate: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 17c3.5-3.8 6.5-4.5 10-2.5 3 1.7 5.8.8 8-1.5V19H3v-2z" fill="currentColor" fill-opacity="0.22"/>
+    <circle cx="7.5" cy="10" r="1.2"/>
+    <circle cx="12.5" cy="8.5" r="1.4"/>
+    <circle cx="16.5" cy="11" r="1"/>
+  </svg>`,
+
+  tabHardscape: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 19l5.2-11.5L12.5 13l3.3-5.5L21 19H3z" fill="currentColor" fill-opacity="0.2"/>
+    <path d="M10.5 10.5L8.2 19"/>
+  </svg>`,
+
+  tabPlants: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 21V9"/>
+    <path d="M12 14c-4.2 0-6.8-2.6-7-6.5 3.9.2 6.5 2.8 7 6.5z" fill="currentColor" fill-opacity="0.22"/>
+    <path d="M12 11c3.8 0 6.2-2.3 6.5-6-3.7.3-6 2.5-6.5 6z" fill="currentColor" fill-opacity="0.22"/>
+  </svg>`,
+
+  tabFauna: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2 12c3.5-4.5 8.5-5.5 13.5-2.5L21 6.5l-1.5 5.5L21 17.5l-5.5-3C10.5 17.5 5.5 16.5 2 12z" fill="currentColor" fill-opacity="0.2"/>
+    <circle cx="7.5" cy="11.2" r="0.9" fill="currentColor"/>
+  </svg>`,
+
+  tabLight: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5 5h14l2 4H3l2-4z" fill="currentColor" fill-opacity="0.22"/>
+    <path d="M7 13l-2 6M12 13v7M17 13l2 6"/>
+  </svg>`,
+} as const;

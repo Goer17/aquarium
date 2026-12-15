@@ -1,0 +1,689 @@
+import * as THREE from 'three';
+import {
+  type AppMode,
+  type AppRuntimeStats,
+  type AquariumContext,
+  type BackdropMode,
+  type CameraPreset,
+  type CatalogItem,
+  DEFAULT_TANK_PRESET_ID,
+  type HardscapeObstacle,
+  type IEnvironmentModule,
+  type IFaunaModule,
+  type IHardscapeModule,
+  type IPlantModule,
+  type ITankModule,
+  type IUIModule,
+  type MainLightConfig,
+  type PlacedHardscape,
+  type ShovelBrushConfig,
+  type SlopePresetId,
+  type SpotlightConfig,
+  type SubstrateTypeId,
+  TANK_PRESETS,
+  type TankPresetId,
+  type TankSpec,
+  type ToolMode,
+  type UndoCommand,
+  type WaterState,
+} from '../types/aquarium';
+import { CameraController } from './CameraController';
+import { buildShowcaseAquascape } from './ShowcaseBuilder';
+import { createStudioEnvironment, type StudioEnvironmentHandle } from './StudioEnvironment';
+import { UndoManager } from './UndoManager';
+import { ViewportController } from './ViewportController';
+
+export interface AquariumModules {
+  tank?: ITankModule;
+  environment?: IEnvironmentModule;
+  hardscape?: IHardscapeModule;
+  plants?: IPlantModule;
+  fauna?: IFaunaModule;
+  ui?: IUIModule;
+}
+
+export class AquariumApp {
+  public readonly container: HTMLElement;
+  public readonly uiRoot: HTMLElement;
+  public readonly scene: THREE.Scene;
+  public readonly camera: THREE.PerspectiveCamera;
+  public readonly renderer: THREE.WebGLRenderer;
+  public readonly cameraController: CameraController;
+  public readonly undoManager: UndoManager;
+  public readonly viewport: ViewportController;
+  public readonly context: AquariumContext;
+
+  private studioEnv: StudioEnvironmentHandle;
+  private currentSpec: TankSpec = TANK_PRESETS[DEFAULT_TANK_PRESET_ID];
+
+  private tankModule: ITankModule | null = null;
+  private envModule: IEnvironmentModule | null = null;
+  private hardscapeModule: IHardscapeModule | null = null;
+  private plantModule: IPlantModule | null = null;
+  private faunaModule: IFaunaModule | null = null;
+  private uiModule: IUIModule | null = null;
+
+  private rafId = 0;
+  private lastFrameTime = performance.now();
+  private elapsedSeconds = 0;
+  private fpsFrameCount = 0;
+  private fpsAccumTime = 0;
+  private currentFps = 60;
+  private statsSyncAccum = 0;
+
+  constructor(container: HTMLElement, uiRoot: HTMLElement) {
+    this.container = container;
+    this.uiRoot = uiRoot;
+
+    // 1. Scene & Camera
+    this.scene = new THREE.Scene();
+    const width = Math.max(1, container.clientWidth || window.innerWidth);
+    const height = Math.max(1, container.clientHeight || window.innerHeight);
+
+    this.camera = new THREE.PerspectiveCamera(38, width / height, 0.04, 180);
+
+    // 2. High-DPI Physically-Based WebGLRenderer
+    this.renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      alpha: false,
+      stencil: false,
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.renderer.setSize(width, height);
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.container.appendChild(this.renderer.domElement);
+
+    // 3. Offline Procedural Studio PMREM Environment + Gallery Fill
+    this.studioEnv = createStudioEnvironment(this.renderer, this.scene);
+    this.studioEnv.updateForTank(this.currentSpec);
+
+    // 4. OrbitControls & Smooth Preset Camera Controller
+    this.cameraController = new CameraController(
+      this.camera,
+      this.renderer.domElement,
+      this.currentSpec
+    );
+
+    // 5. Undo/Redo Stack
+    this.undoManager = new UndoManager(80);
+    this.undoManager.onChange(() => this.pushRuntimeStats());
+
+    // 6. Interactive 3D Viewport Controller
+    this.viewport = new ViewportController({
+      scene: this.scene,
+      camera: this.camera,
+      domElement: this.renderer.domElement,
+      cameraController: this.cameraController,
+      undoManager: this.undoManager,
+      getTankSpec: () => this.getTankSpec(),
+      getHardscape: () => this.hardscapeModule,
+      getPlants: () => this.plantModule,
+      getFauna: () => this.faunaModule,
+      getEnvironment: () => this.envModule,
+      getUI: () => this.uiModule,
+      onStateChanged: () => this.pushRuntimeStats(),
+    });
+
+    // 7. Shared AquariumContext passed to all subsystems
+    this.context = {
+      scene: this.scene,
+      camera: this.camera,
+      renderer: this.renderer,
+      getTankDimensions: () => this.getTankSpec(),
+      getWaterState: () => this.getWaterState(),
+      getSubstrateHeightAt: (x: number, z: number) =>
+        this.hardscapeModule ? this.hardscapeModule.getSubstrateHeightAt(x, z) : 0.35,
+      getHardscapeObstacles: (): HardscapeObstacle[] =>
+        this.hardscapeModule ? this.hardscapeModule.getHardscapeObstacles() : [],
+      getHardscapeById: (uid: string): PlacedHardscape | undefined => {
+        if (!this.hardscapeModule) return undefined;
+        if (this.hardscapeModule.getHardscapeById) {
+          return this.hardscapeModule.getHardscapeById(uid);
+        }
+        return this.hardscapeModule.getPlacedHardscape().find((h) => h.uid === uid);
+      },
+      getLightFieldAt: (pos: THREE.Vector3): number =>
+        this.envModule ? this.envModule.getLightFieldAt(pos) : 0.85,
+      getCausticsTexture: (): THREE.Texture | null =>
+        this.envModule?.getCausticsTexture ? this.envModule.getCausticsTexture() : null,
+      registerUndo: (cmd: UndoCommand) => this.undoManager.push(cmd),
+    };
+
+    window.addEventListener('resize', this.handleWindowResize);
+  }
+
+  public attachModules(modules: AquariumModules): void {
+    if (modules.tank) {
+      this.tankModule = modules.tank;
+      if (modules.tank.group && !modules.tank.group.parent) {
+        this.scene.add(modules.tank.group);
+      }
+      this.currentSpec = modules.tank.getSpec();
+    }
+    if (modules.environment) {
+      this.envModule = modules.environment;
+      if (modules.environment.group && !modules.environment.group.parent) {
+        this.scene.add(modules.environment.group);
+      }
+    }
+    if (modules.hardscape) {
+      this.hardscapeModule = modules.hardscape;
+      if (modules.hardscape.group && !modules.hardscape.group.parent) {
+        this.scene.add(modules.hardscape.group);
+      }
+    }
+    if (modules.plants) {
+      this.plantModule = modules.plants;
+      if (modules.plants.group && !modules.plants.group.parent) {
+        this.scene.add(modules.plants.group);
+      }
+    }
+    if (modules.fauna) {
+      this.faunaModule = modules.fauna;
+      if (modules.fauna.group && !modules.fauna.group.parent) {
+        this.scene.add(modules.fauna.group);
+      }
+    }
+    if (modules.ui) {
+      this.uiModule = modules.ui;
+    }
+    this.pushRuntimeStats();
+  }
+
+  /* ==========================================================================
+   * High-Level Actions (Wired to UI Callbacks & Keyboard Shortcuts)
+   * ======================================================================== */
+
+  public getTankSpec(): TankSpec {
+    return this.tankModule ? this.tankModule.getSpec() : this.currentSpec;
+  }
+
+  public getWaterState(): WaterState {
+    if (this.envModule) return this.envModule.getWaterState();
+    const maxY = this.currentSpec.height * 0.88;
+    return {
+      filled: false,
+      levelRatio: 0,
+      fillProgress: 0,
+      waterSurfaceY: 0,
+      maxWaterY: maxY,
+      flowStrength: 1.0,
+      causticsIntensity: 1.0,
+      tyndallIntensity: 1.0,
+    };
+  }
+
+  public setTankPreset(id: TankPresetId, recordUndo = true): void {
+    const prevId = this.currentSpec.id;
+    if (prevId === id && this.tankModule?.getSpec().id === id) return;
+
+    const applyTank = (targetId: TankPresetId) => {
+      const nextSpec = TANK_PRESETS[targetId];
+      this.currentSpec = nextSpec;
+      this.viewport.clearSelection();
+      this.studioEnv.updateForTank(nextSpec);
+      this.tankModule?.setTankPreset(targetId);
+      this.envModule?.onTankChange(nextSpec);
+      this.hardscapeModule?.onTankChange(nextSpec);
+      this.plantModule?.onTankChange(nextSpec);
+      this.faunaModule?.onTankChange(nextSpec);
+      this.cameraController.onTankResize(nextSpec, 'iso45');
+      this.uiModule?.setTankPreset?.(targetId);
+      this.pushRuntimeStats();
+    };
+
+    applyTank(id);
+
+    if (recordUndo && prevId !== id) {
+      this.undoManager.push({
+        label: `切换鱼缸规格至 ${TANK_PRESETS[id].label}`,
+        undo: () => applyTank(prevId),
+        redo: () => applyTank(id),
+      });
+    }
+  }
+
+  public async setBackdrop(mode: BackdropMode, customFile?: File | string): Promise<void> {
+    await this.tankModule?.setBackdrop(mode, customFile);
+    this.pushRuntimeStats();
+  }
+
+  public setAppMode(mode: AppMode): void {
+    this.viewport.setAppMode(mode);
+    if (mode === 'view' && this.envModule && !this.envModule.getWaterState().filled) {
+      this.envModule.setWaterFilled(true);
+      this.uiModule?.setWaterFilled?.(true);
+    }
+    this.uiModule?.setAppMode?.(mode);
+    this.pushRuntimeStats();
+  }
+
+  public setToolMode(tool: ToolMode): void {
+    this.viewport.setToolMode(tool);
+    this.uiModule?.setToolMode?.(this.viewport.getToolMode());
+    this.pushRuntimeStats();
+  }
+
+  public setActiveCatalogItem(item: CatalogItem | null): void {
+    this.viewport.setActiveCatalogItem(item);
+    this.uiModule?.setActiveCatalogItem?.(item);
+  }
+
+  public selectCatalogItem(
+    item: CatalogItem | null,
+    options?: {
+      multiClump?: boolean;
+      clumpCount?: number;
+      spreadRadius?: number;
+      useGlue?: boolean;
+    }
+  ): void {
+    if (options) {
+      if (typeof options.multiClump === 'boolean') {
+        this.viewport.setPlantBrushConfig({
+          multiClump: options.multiClump,
+          clumpCount: options.clumpCount,
+          spreadRadius: options.spreadRadius,
+        });
+      }
+      if (options.useGlue) {
+        this.viewport.setToolMode('glue');
+        this.uiModule?.setToolMode?.('glue');
+      }
+    }
+    this.viewport.setActiveCatalogItem(item);
+  }
+
+  public setPlantBrushMulti(multi: boolean): void {
+    this.viewport.setPlantBrushMulti(multi);
+  }
+
+  public setPlantBrushConfig(cfg: {
+    multiClump: boolean;
+    clumpCount?: number;
+    spreadRadius?: number;
+  }): void {
+    this.viewport.setPlantBrushConfig(cfg);
+  }
+
+  public quickDropHardscape(assetId: string): PlacedHardscape | null {
+    if (!this.hardscapeModule) return null;
+    const spec = this.getTankSpec();
+    const jitterX = (Math.random() - 0.5) * spec.width * 0.28;
+    const jitterZ = (Math.random() - 0.5) * spec.depth * 0.24;
+    const subY = this.hardscapeModule.getSubstrateHeightAt(jitterX, jitterZ);
+    const dropPos = new THREE.Vector3(
+      jitterX,
+      Math.min(spec.height * 0.72, subY + 0.55),
+      jitterZ
+    );
+    const rot = new THREE.Euler(0, Math.random() * Math.PI * 2, 0);
+    const placed = this.hardscapeModule.addHardscape(assetId, dropPos, {
+      rotation: rot,
+    });
+    if (!placed) return null;
+
+    let trackedUid = placed.uid;
+    const savedScale = placed.mesh.scale.clone();
+    this.undoManager.push({
+      label: `投放 ${placed.name}`,
+      undo: () => {
+        this.hardscapeModule?.removeHardscape(trackedUid);
+        if (this.viewport.getSelection()?.uid === trackedUid) {
+          this.viewport.clearSelection();
+        }
+      },
+      redo: () => {
+        const re = this.hardscapeModule?.addHardscape(assetId, dropPos.clone(), {
+          rotation: rot.clone(),
+          scale: savedScale.clone(),
+          uid: trackedUid,
+        });
+        if (re) trackedUid = re.uid;
+      },
+    });
+    this.viewport.selectEntity('hardscape', placed.uid, placed.name);
+    this.pushRuntimeStats();
+    return placed;
+  }
+
+  public deleteSelected(): boolean {
+    const ok = this.viewport.deleteSelected();
+    this.pushRuntimeStats();
+    return ok;
+  }
+
+  public setShovelConfig(patch: Partial<ShovelBrushConfig>): void {
+    this.viewport.setShovelConfig(patch);
+  }
+
+  public setSubstrateType(type: SubstrateTypeId): void {
+    if (!this.hardscapeModule) return;
+    const prev = this.hardscapeModule.getSubstrateType();
+    if (prev === type) return;
+    this.hardscapeModule.setSubstrateType(type);
+    (this.uiModule as { syncSubstrate?: (id: SubstrateTypeId) => void } | null)?.syncSubstrate?.(type);
+    this.undoManager.push({
+      label: '更换底床材质',
+      undo: () => {
+        this.hardscapeModule?.setSubstrateType(prev);
+        (this.uiModule as { syncSubstrate?: (id: SubstrateTypeId) => void } | null)?.syncSubstrate?.(prev);
+      },
+      redo: () => {
+        this.hardscapeModule?.setSubstrateType(type);
+        (this.uiModule as { syncSubstrate?: (id: SubstrateTypeId) => void } | null)?.syncSubstrate?.(type);
+      },
+    });
+    this.pushRuntimeStats();
+  }
+
+  public applySlopePreset(preset: SlopePresetId): void {
+    if (!this.hardscapeModule?.applySlopePreset) return;
+    const before = this.hardscapeModule.exportHeightSnapshot?.();
+    this.hardscapeModule.applySlopePreset(preset);
+    this.plantModule?.onSubstrateChanged?.();
+    const after = this.hardscapeModule.exportHeightSnapshot?.();
+
+    if (before && after && this.hardscapeModule.importHeightSnapshot) {
+      const bCopy = new Float32Array(before);
+      const aCopy = new Float32Array(after);
+      this.undoManager.push({
+        label: '应用底床坡度预设',
+        undo: () => {
+          this.hardscapeModule?.importHeightSnapshot?.(new Float32Array(bCopy));
+          this.plantModule?.onSubstrateChanged?.();
+        },
+        redo: () => {
+          this.hardscapeModule?.importHeightSnapshot?.(new Float32Array(aCopy));
+          this.plantModule?.onSubstrateChanged?.();
+        },
+      });
+    }
+  }
+
+  public async importCustomModel(file: File): Promise<PlacedHardscape | null> {
+    if (!this.hardscapeModule) return null;
+    const spec = this.getTankSpec();
+    const dropPos = new THREE.Vector3(0, spec.height * 0.58, 0);
+    const placed = await this.hardscapeModule.importCustomGLTF(file, dropPos);
+    if (placed) {
+      this.viewport.selectEntity('hardscape', placed.uid, placed.name);
+      this.uiModule?.showToast?.(`成功导入自定义 3D 模型「${placed.name}」`, 'success');
+      this.pushRuntimeStats();
+    }
+    return placed;
+  }
+
+  public toggleWaterFill(): boolean {
+    if (!this.envModule) return false;
+    const targetFilled = this.envModule.toggleWaterFill();
+    this.uiModule?.setWaterFilled?.(targetFilled);
+    this.pushRuntimeStats();
+    return targetFilled;
+  }
+
+  public setWaterFilled(filled: boolean, immediate = false): void {
+    if (!this.envModule) return;
+    this.envModule.setWaterFilled(filled, immediate);
+    this.uiModule?.setWaterFilled?.(filled);
+    this.pushRuntimeStats();
+  }
+
+  public setTimeAcceleration(speed: number): void {
+    this.plantModule?.setTimeAcceleration(speed);
+    this.uiModule?.setTimeAcceleration?.(speed);
+    this.pushRuntimeStats();
+  }
+
+  public spawnFauna(speciesId: string, count = 1): void {
+    if (!this.faunaModule) return;
+    if (this.envModule && !this.envModule.getWaterState().filled) {
+      this.envModule.setWaterFilled(true);
+      this.uiModule?.setWaterFilled?.(true);
+      this.uiModule?.showToast?.('已自动注水，生物即将游入生态水体', 'info');
+    }
+    const spawned = this.faunaModule.spawnFauna(speciesId, count);
+    if (spawned.length > 0) {
+      this.envModule?.triggerSurfaceRipple?.(0, 0, 0.7);
+      const uids = spawned.map((s) => s.uid);
+      this.undoManager.push({
+        label: `投放水生生物 ×${spawned.length}`,
+        undo: () => {
+          for (const id of uids) this.faunaModule?.removeFauna(id);
+          this.syncUIFauna();
+        },
+        redo: () => {
+          const again = this.faunaModule?.spawnFauna(speciesId, count) ?? [];
+          uids.length = 0;
+          for (const s of again) uids.push(s.uid);
+          this.syncUIFauna();
+        },
+      });
+      this.syncUIFauna();
+      this.pushRuntimeStats();
+    }
+  }
+
+  public removeFaunaSpecies(speciesId: string): void {
+    this.faunaModule?.removeBySpecies?.(speciesId);
+    this.syncUIFauna();
+    this.pushRuntimeStats();
+  }
+
+  public clearAllFauna(): void {
+    this.faunaModule?.clearAllFauna();
+    this.syncUIFauna();
+    this.pushRuntimeStats();
+  }
+
+  private syncUIFauna(): void {
+    if (!this.faunaModule || !this.uiModule) return;
+    const uiWithPop = this.uiModule as IUIModule & {
+      syncFaunaPopulation?: (list: ReturnType<IFaunaModule['getSpawnedFauna']>) => void;
+    };
+    uiWithPop.syncFaunaPopulation?.(this.faunaModule.getSpawnedFauna());
+  }
+
+  public setCameraPreset(preset: CameraPreset): void {
+    this.cameraController.applyPreset(preset, false);
+  }
+
+  public updateMainLight(patch: Partial<MainLightConfig>): void {
+    if (!this.envModule) return;
+    this.envModule.updateMainLight(patch);
+    this.uiModule?.syncMainLight?.(this.envModule.getMainLightConfig());
+  }
+
+  public addSpotlight(partial?: Partial<SpotlightConfig>): SpotlightConfig | null {
+    if (!this.envModule) return null;
+    const created = this.envModule.addSpotlight(partial);
+    this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
+    return created;
+  }
+
+  public updateSpotlight(id: string, patch: Partial<SpotlightConfig>): void {
+    if (!this.envModule) return;
+    this.envModule.updateSpotlight(id, patch);
+    this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
+  }
+
+  public removeSpotlight(id: string): void {
+    if (!this.envModule) return;
+    this.envModule.removeSpotlight(id);
+    this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
+  }
+
+  public setAtmosphere(opts: {
+    causticsIntensity?: number;
+    tyndallIntensity?: number;
+    flowStrength?: number;
+  }): void {
+    this.envModule?.setAtmosphere?.(opts);
+  }
+
+  public undo(): void {
+    this.undoManager.undo();
+    this.pushRuntimeStats();
+  }
+
+  public redo(): void {
+    this.undoManager.redo();
+    this.pushRuntimeStats();
+  }
+
+  public loadShowcaseAquascape(): void {
+    if (
+      !this.envModule ||
+      !this.hardscapeModule ||
+      !this.plantModule ||
+      !this.faunaModule
+    ) {
+      return;
+    }
+    this.viewport.clearSelection();
+    this.viewport.setActiveCatalogItem(null);
+    this.uiModule?.setActiveCatalogItem?.(null);
+
+    buildShowcaseAquascape({
+      spec: this.getTankSpec(),
+      environment: this.envModule,
+      hardscape: this.hardscapeModule,
+      plants: this.plantModule,
+      fauna: this.faunaModule,
+    });
+
+    this.undoManager.clear();
+    this.uiModule?.setWaterFilled?.(true, 1);
+    (this.uiModule as { syncSubstrate?: (id: SubstrateTypeId) => void } | null)?.syncSubstrate?.(
+      this.hardscapeModule.getSubstrateType()
+    );
+    this.uiModule?.syncMainLight?.(this.envModule.getMainLightConfig());
+    this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
+    this.syncUIFauna();
+    this.uiModule?.showToast?.('已加载大师级自然风生态示范草缸', 'success');
+    this.pushRuntimeStats();
+  }
+
+  public clearTank(): void {
+    this.viewport.clearSelection();
+    this.viewport.setActiveCatalogItem(null);
+    this.uiModule?.setActiveCatalogItem?.(null);
+
+    this.faunaModule?.clearAllFauna();
+    this.plantModule?.clearAllPlants();
+    this.hardscapeModule?.clearAllHardscape();
+    this.hardscapeModule?.applySlopePreset?.('front_low_back_high');
+    this.envModule?.setWaterFilled(false);
+    this.uiModule?.setWaterFilled?.(false, 0);
+
+    this.undoManager.clear();
+    this.syncUIFauna();
+    this.uiModule?.showToast?.('已清空鱼缸并排空水体，可自由开始全新造景', 'info');
+    this.pushRuntimeStats();
+  }
+
+  /* ==========================================================================
+   * Runtime Loop & Stats Synchronization
+   * ======================================================================== */
+
+  public getRuntimeStats(): AppRuntimeStats {
+    const water = this.getWaterState();
+    const sel = this.viewport.getSelection();
+    return {
+      fps: this.currentFps,
+      hardscapeCount: this.hardscapeModule
+        ? this.hardscapeModule.getPlacedHardscape().length
+        : 0,
+      plantCount: this.plantModule ? this.plantModule.getPlacedPlants().length : 0,
+      faunaCount: this.faunaModule ? this.faunaModule.getSpawnedFauna().length : 0,
+      waterPercent: Math.round((water.levelRatio ?? water.fillProgress ?? 0) * 100),
+      waterFilled: water.filled,
+      timeSpeed: this.plantModule ? this.plantModule.getTimeAcceleration() : 0,
+      canUndo: this.undoManager.canUndo(),
+      canRedo: this.undoManager.canRedo(),
+      selectedUid: sel ? sel.uid : null,
+      selectedKind: sel ? sel.kind : null,
+      selectedLabel: sel ? sel.label : null,
+    };
+  }
+
+  public pushRuntimeStats(): void {
+    this.uiModule?.syncStats?.(this.getRuntimeStats());
+  }
+
+  private handleWindowResize = (): void => {
+    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.renderer.setSize(w, h);
+    this.cameraController.onViewportResize(w, h);
+  };
+
+  public start(): void {
+    if (this.rafId !== 0) return;
+    this.lastFrameTime = performance.now();
+    const tick = (now: number) => {
+      this.rafId = requestAnimationFrame(tick);
+      const rawDt = (now - this.lastFrameTime) / 1000;
+      this.lastFrameTime = now;
+      // Clamp dt safely so tab-backgrounding never explodes physics or boids
+      const dt = Math.min(rawDt, 0.05);
+      this.elapsedSeconds += dt;
+
+      // FPS meter smoothing
+      this.fpsFrameCount++;
+      this.fpsAccumTime += rawDt;
+      if (this.fpsAccumTime >= 0.5) {
+        this.currentFps = Math.min(
+          144,
+          Math.max(1, Math.round(this.fpsFrameCount / this.fpsAccumTime))
+        );
+        this.fpsFrameCount = 0;
+        this.fpsAccumTime = 0;
+      }
+
+      this.cameraController.update(dt);
+      this.tankModule?.update(dt, this.elapsedSeconds);
+      this.envModule?.update(dt, this.elapsedSeconds);
+      this.hardscapeModule?.update(dt, this.elapsedSeconds);
+      this.plantModule?.update(dt, this.elapsedSeconds);
+      this.faunaModule?.update(dt, this.elapsedSeconds);
+      this.viewport.update(dt, this.elapsedSeconds);
+
+      this.statsSyncAccum += rawDt;
+      if (this.statsSyncAccum >= 0.25) {
+        this.statsSyncAccum = 0;
+        this.pushRuntimeStats();
+      }
+
+      this.renderer.render(this.scene, this.camera);
+    };
+    this.rafId = requestAnimationFrame(tick);
+  }
+
+  public stop(): void {
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+  }
+
+  public dispose(): void {
+    this.stop();
+    window.removeEventListener('resize', this.handleWindowResize);
+    this.viewport.dispose();
+    this.cameraController.dispose();
+    this.tankModule?.dispose?.();
+    this.envModule?.dispose?.();
+    this.hardscapeModule?.dispose?.();
+    this.plantModule?.dispose?.();
+    this.faunaModule?.dispose?.();
+    this.uiModule?.dispose?.();
+    this.studioEnv.dispose();
+    this.renderer.dispose();
+  }
+}

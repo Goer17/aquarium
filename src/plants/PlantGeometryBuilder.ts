@@ -1,0 +1,2414 @@
+import * as THREE from 'three';
+import type { PlantBotanicalSpec } from './PlantCatalog';
+
+export type PlantLodLevel = 'high' | 'low';
+
+export interface PlantGeometryPair {
+  high: THREE.BufferGeometry;
+  low: THREE.BufferGeometry;
+  /** Approximate bounding sphere radius in local clump space */
+  boundingRadius: number;
+}
+
+/** Deterministic PRNG (Mulberry32) so High & Low LOD share identical clump silhouettes */
+function createRng(seed: number): () => number {
+  let a = (seed * 2654435761) >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hash2D(ix: number, iy: number, seed: number): number {
+  let h = (ix * 374761393 + iy * 668265263 + seed * 1442695041) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function valueNoise2D(x: number, y: number, seed: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = hash2D(ix, iy, seed);
+  const b = hash2D(ix + 1, iy, seed);
+  const c = hash2D(ix, iy + 1, seed);
+  const d = hash2D(ix + 1, iy + 1, seed);
+  return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+
+function fbm2D(x: number, y: number, seed: number): number {
+  return 0.65 * valueNoise2D(x, y, seed) + 0.35 * valueNoise2D(x * 2.13, y * 2.13, seed + 57);
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+interface ColorTriple {
+  r: number;
+  g: number;
+  b: number;
+}
+
+function mixColor(a: ColorTriple, b: ColorTriple, t: number, out: ColorTriple): ColorTriple {
+  const k = clamp(t, 0, 1);
+  out.r = a.r + (b.r - a.r) * k;
+  out.g = a.g + (b.g - a.g) * k;
+  out.b = a.b + (b.b - a.b) * k;
+  return out;
+}
+
+function scaleColor(c: ColorTriple, factor: number, out: ColorTriple): ColorTriple {
+  out.r = clamp(c.r * factor, 0, 1);
+  out.g = clamp(c.g * factor, 0, 1);
+  out.b = clamp(c.b * factor, 0, 1);
+  return out;
+}
+
+class MeshBuilder {
+  positions: number[] = [];
+  normals: number[] = [];
+  uvs: number[] = [];
+  colors: number[] = [];
+  /** vec4(normHeight, leafThinness, apicalFactor, flexibility) */
+  botany: number[] = [];
+  indices: number[] = [];
+
+  get vertexCount(): number {
+    return this.positions.length / 3;
+  }
+
+  pushVertex(
+    px: number,
+    py: number,
+    pz: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    u: number,
+    v: number,
+    cr: number,
+    cg: number,
+    cb: number,
+    normHeight: number,
+    leafThinness: number,
+    apicalFactor: number,
+    flexibility: number
+  ): number {
+    const idx = this.positions.length / 3;
+    this.positions.push(px, py, pz);
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    this.normals.push(nx / nLen, ny / nLen, nz / nLen);
+    this.uvs.push(u, v);
+    this.colors.push(cr, cg, cb);
+    this.botany.push(
+      clamp(normHeight, 0, 1),
+      clamp(leafThinness, 0, 1),
+      clamp(apicalFactor, 0, 1),
+      clamp(flexibility, 0, 1)
+    );
+    return idx;
+  }
+
+  pushTri(a: number, b: number, c: number): void {
+    this.indices.push(a, b, c);
+  }
+
+  pushQuad(a: number, b: number, c: number, d: number): void {
+    this.indices.push(a, b, d, b, c, d);
+  }
+
+  toBufferGeometry(): THREE.BufferGeometry {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(this.positions, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(this.normals, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(this.uvs, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(this.colors, 3));
+    geo.setAttribute('aBotany', new THREE.Float32BufferAttribute(this.botany, 4));
+    if (this.vertexCount > 65535) {
+      geo.setIndex(new THREE.Uint32BufferAttribute(this.indices, 1));
+    } else {
+      geo.setIndex(new THREE.Uint16BufferAttribute(this.indices, 1));
+    }
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    return geo;
+  }
+}
+
+interface Palette {
+  base: ColorTriple;
+  stem: ColorTriple;
+  underside: ColorTriple;
+  mature: ColorTriple;
+  highLight: ColorTriple;
+}
+
+function buildPalette(spec: PlantBotanicalSpec): Palette {
+  const cBase = new THREE.Color(spec.baseColor);
+  const cStem = new THREE.Color(spec.stemColor);
+  const cUnder = new THREE.Color(spec.undersideColor);
+  const cMature = new THREE.Color(spec.matureColor);
+  const cHigh = new THREE.Color(spec.highLightColor);
+  return {
+    base: { r: cBase.r, g: cBase.g, b: cBase.b },
+    stem: { r: cStem.r, g: cStem.g, b: cStem.b },
+    underside: { r: cUnder.r, g: cUnder.g, b: cUnder.b },
+    mature: { r: cMature.r, g: cMature.g, b: cMature.b },
+    highLight: { r: cHigh.r, g: cHigh.g, b: cHigh.b },
+  };
+}
+
+/**
+ * Adds a smooth tapered cylindrical tube along 3D spline points using parallel-transport frames.
+ */
+function addSplineTube(
+  mb: MeshBuilder,
+  points: THREE.Vector3[],
+  rStart: number,
+  rEnd: number,
+  radialSegs: number,
+  colStart: ColorTriple,
+  colEnd: ColorTriple,
+  hStart: number,
+  hEnd: number,
+  apicalStart: number,
+  apicalEnd: number,
+  flexibility: number,
+  thinness = 0.08
+): void {
+  const n = points.length;
+  if (n < 2) return;
+
+  const tangents: THREE.Vector3[] = [];
+  for (let i = 0; i < n; i++) {
+    const prev = points[Math.max(0, i - 1)];
+    const next = points[Math.min(n - 1, i + 1)];
+    const t = new THREE.Vector3().subVectors(next, prev);
+    if (t.lengthSq() < 1e-10) t.set(0, 1, 0);
+    else t.normalize();
+    tangents.push(t);
+  }
+
+  // Initial normal frame perpendicular to tangents[0]
+  const normal = new THREE.Vector3(1, 0, 0);
+  if (Math.abs(tangents[0].dot(normal)) > 0.9) normal.set(0, 0, 1);
+  const binormal = new THREE.Vector3().crossVectors(tangents[0], normal).normalize();
+  normal.crossVectors(binormal, tangents[0]).normalize();
+
+  const ringStartIdx = mb.vertexCount;
+  const stride = radialSegs + 1;
+  const cTmp: ColorTriple = { r: 0, g: 0, b: 0 };
+  const qRot = new THREE.Quaternion();
+
+  for (let i = 0; i < n; i++) {
+    if (i > 0) {
+      qRot.setFromUnitVectors(tangents[i - 1], tangents[i]);
+      normal.applyQuaternion(qRot).normalize();
+      binormal.crossVectors(tangents[i], normal).normalize();
+    }
+    const t = i / (n - 1);
+    const radius = lerp(rStart, rEnd, t);
+    const nh = lerp(hStart, hEnd, t);
+    const ap = lerp(apicalStart, apicalEnd, t);
+    mixColor(colStart, colEnd, t, cTmp);
+    const p = points[i];
+
+    for (let j = 0; j <= radialSegs; j++) {
+      const u = j / radialSegs;
+      const theta = u * Math.PI * 2;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const nx = normal.x * cosT + binormal.x * sinT;
+      const ny = normal.y * cosT + binormal.y * sinT;
+      const nz = normal.z * cosT + binormal.z * sinT;
+      const shade = 0.92 + 0.08 * ny;
+      mb.pushVertex(
+        p.x + nx * radius,
+        p.y + ny * radius,
+        p.z + nz * radius,
+        nx,
+        ny,
+        nz,
+        u,
+        t,
+        cTmp.r * shade,
+        cTmp.g * shade,
+        cTmp.b * shade,
+        nh,
+        thinness,
+        ap,
+        flexibility
+      );
+    }
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const r0 = ringStartIdx + i * stride;
+    const r1 = ringStartIdx + (i + 1) * stride;
+    for (let j = 0; j < radialSegs; j++) {
+      mb.pushQuad(r0 + j, r0 + j + 1, r1 + j + 1, r1 + j);
+    }
+  }
+}
+
+interface LeafRenderOptions {
+  origin: THREE.Vector3;
+  /** Direction from leaf base toward apex */
+  forward: THREE.Vector3;
+  /** Approximate leaf surface upward normal */
+  up: THREE.Vector3;
+  length: number;
+  width: number;
+  cols: number;
+  rows: number;
+  /** Profile shape controller */
+  profile:
+    | 'ovate'
+    | 'heart'
+    | 'spatulate'
+    | 'lance'
+    | 'narrow_strap'
+    | 'diamond'
+    | 'serrated'
+    | 'obcordate_lobe';
+  curvature: number;
+  cupDepth: number;
+  waveAmp: number;
+  waveFreq: number;
+  twistRad: number;
+  serration: number;
+  bullate: number;
+  baseColor: ColorTriple;
+  tipColor: ColorTriple;
+  veinColor: ColorTriple;
+  variegation: PlantBotanicalSpec['variegation'];
+  leafSeed: number;
+  normHeightBase: number;
+  normHeightSpan: number;
+  apicalFactor: number;
+  flexibility: number;
+  thinness: number;
+}
+
+function leafWidthProfile(profile: LeafRenderOptions['profile'], v: number, serration: number): number {
+  let w = 0;
+  switch (profile) {
+    case 'heart': {
+      // Smooth rounded cordate leaf silhouette (Anubias): soft round base, full oval belly, gentle acuminate tip
+      const base = Math.sin(clamp(v / 0.34, 0, 1) * Math.PI * 0.5);
+      const belly = Math.pow(Math.sin(Math.pow(v, 0.72) * Math.PI), 0.72);
+      w = (0.38 * base * (1 - v) + 0.76 * belly) * 1.08;
+      break;
+    }
+    case 'ovate': {
+      w = Math.sin(Math.pow(v, 0.72) * Math.PI);
+      break;
+    }
+    case 'spatulate': {
+      // Narrow petiole-like base expanding into rounded spoon tip (Glossostigma / Buce)
+      w = Math.pow(v, 0.58) * Math.sin(Math.pow(v, 0.85) * Math.PI) * 1.26;
+      break;
+    }
+    case 'diamond': {
+      w = v < 0.45 ? Math.pow(v / 0.45, 0.75) : Math.pow((1 - v) / 0.55, 0.85);
+      break;
+    }
+    case 'narrow_strap': {
+      const base = Math.min(1, v * 5.5);
+      const tip = Math.pow(clamp((1 - v) * 2.6, 0, 1), 0.65);
+      w = base * tip;
+      break;
+    }
+    case 'obcordate_lobe': {
+      // Clover leaflet: narrow wedge base flaring wide near notched outer edge
+      const flare = Math.pow(v, 0.55);
+      const roundEnd = v > 0.82 ? Math.cos(((v - 0.82) / 0.18) * Math.PI * 0.46) : 1.0;
+      w = flare * roundEnd;
+      break;
+    }
+    case 'serrated': {
+      const env = Math.sin(Math.pow(v, 0.78) * Math.PI);
+      const teeth = Math.abs(((v * 7.5) % 1) * 2 - 1);
+      w = env * (1 - serration * 0.52 * (1 - teeth));
+      break;
+    }
+    case 'lance':
+    default: {
+      w = Math.pow(Math.sin(Math.pow(v, 0.65) * Math.PI), 0.85);
+      break;
+    }
+  }
+  return Math.max(0.002, w);
+}
+
+/**
+ * Procedurally sculpts a 3D curved, veined, cupped, wavy/bullate/variegated leaf blade with analytical grid normals.
+ */
+function addSculptedLeaf(mb: MeshBuilder, opts: LeafRenderOptions): void {
+  const cols = Math.max(1, opts.cols);
+  const rows = Math.max(2, opts.rows);
+
+  const fwd = opts.forward.clone().normalize();
+  const upRef = opts.up.clone().normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, upRef);
+  if (right.lengthSq() < 1e-6) {
+    right.set(1, 0, 0).cross(fwd);
+    if (right.lengthSq() < 1e-6) right.set(0, 0, 1).cross(fwd);
+  }
+  right.normalize();
+  const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+
+  const stride = cols + 1;
+  const gridPos: THREE.Vector3[] = [];
+  const gridCol: ColorTriple[] = [];
+  const gridUV: [number, number][] = [];
+  const gridH: number[] = [];
+
+  const cRow: ColorTriple = { r: 0, g: 0, b: 0 };
+  const cFinal: ColorTriple = { r: 0, g: 0, b: 0 };
+
+  for (let r = 0; r <= rows; r++) {
+    const v = r / rows;
+    const halfW = 0.5 * opts.width * leafWidthProfile(opts.profile, v, opts.serration);
+
+    // Longitudinal parabolic arch along leaf blade
+    const archAngle = opts.curvature * v * v * 1.15;
+    const alongDist = opts.length * (v - 0.14 * opts.curvature * v * v * v);
+    const dropDist = -opts.length * Math.sin(archAngle) * 0.42 * v;
+
+    // Clover apical notch indentation on obcordate lobes
+    const notchPull =
+      opts.profile === 'obcordate_lobe' && v > 0.85
+        ? -opts.length * 0.14 * ((v - 0.85) / 0.15)
+        : 0;
+
+    // Spine center point
+    const spine = new THREE.Vector3()
+      .copy(opts.origin)
+      .addScaledVector(fwd, alongDist)
+      .addScaledVector(up, dropDist);
+
+    // Twist around spine tangent
+    const twist = opts.twistRad * v;
+    const cosTw = Math.cos(twist);
+    const sinTw = Math.sin(twist);
+    const rVec = new THREE.Vector3()
+      .addScaledVector(right, cosTw)
+      .addScaledVector(up, sinTw);
+    const uVec = new THREE.Vector3()
+      .addScaledVector(up, cosTw)
+      .addScaledVector(right, -sinTw);
+
+    mixColor(opts.baseColor, opts.tipColor, v, cRow);
+
+    for (let c = 0; c <= cols; c++) {
+      const uNorm = c / cols; // 0..1
+      const uSigned = uNorm * 2 - 1; // -1..1
+      const absU = Math.abs(uSigned);
+
+      const u2 = uSigned * uSigned;
+      // Smooth C2 parabolic transverse leaf camber + subtle sunken midrib groove (no sharp V-fold!)
+      const cupOffset =
+        opts.cupDepth *
+        opts.width *
+        (0.42 * u2 - 0.14 * u2 * u2 - 0.06 * Math.exp(-u2 * 16));
+
+      // Rounded cordate basal auricles on heart-shaped leaves (Anubias)
+      const heartAuricle =
+        opts.profile === 'heart' && v < 0.2
+          ? -opts.length * 0.085 * (1 - v / 0.2) * Math.sin(absU * Math.PI)
+          : 0;
+
+      // Ruffled margin undulation (strongest at outer margins |u| -> 1)
+      const wave =
+        opts.waveAmp *
+        opts.width *
+        0.24 *
+        absU *
+        absU *
+        Math.sin(v * Math.PI * opts.waveFreq + (uSigned > 0 ? 0 : 0.7) + opts.leafSeed);
+
+      // Bullate blistered puckering between lateral veins (Cryptocoryne bullosa!)
+      let pucker = 0;
+      let puckerShade = 1.0;
+      if (opts.bullate > 0.01) {
+        const blister =
+          Math.sin(v * Math.PI * 8.5) * Math.sin(clamp((absU - 0.08) / 0.85, 0, 1) * Math.PI);
+        const dome = Math.max(0, blister) * (1 - 0.15 * absU);
+        pucker = opts.bullate * opts.width * 0.22 * dome;
+        puckerShade = 0.84 + 0.3 * dome;
+      }
+
+      const centerNotch = notchPull * (1 - absU * absU);
+
+      const pos = new THREE.Vector3()
+        .copy(spine)
+        .addScaledVector(fwd, centerNotch + heartAuricle)
+        .addScaledVector(rVec, uSigned * halfW)
+        .addScaledVector(uVec, cupOffset + wave + pucker);
+
+      // Botanical coloration: midrib + herringbone veins + variegation
+      cFinal.r = cRow.r;
+      cFinal.g = cRow.g;
+      cFinal.b = cRow.b;
+
+      const midribMask = Math.exp(-absU * absU * 38) * (1 - v * 0.65);
+      const herringVein =
+        opts.variegation === 'veined'
+          ? Math.pow(Math.max(0, Math.cos((v * 9 - absU * 3.5) * Math.PI)), 8) *
+            0.35 *
+            (1 - absU * 0.5)
+          : 0;
+      const veinBlend = clamp(midribMask * 0.65 + herringVein, 0, 0.8);
+      if (veinBlend > 0.01) {
+        mixColor(cFinal, opts.veinColor, veinBlend, cFinal);
+      }
+
+      if (opts.variegation === 'pinto') {
+        // Anubias Pinto organic variegated marbling: deep emerald-jade leaf with creamy-ivory patches
+        const nVal = fbm2D(uSigned * 2.8 + opts.leafSeed * 1.7, v * 4.4 + opts.leafSeed * 3.1, 204);
+        const emerald: ColorTriple = { r: 0.035, g: 0.24, b: 0.055 };
+        const jade: ColorTriple = { r: 0.08, g: 0.38, b: 0.11 };
+        const ivory: ColorTriple = { r: 0.72, g: 0.82, b: 0.68 };
+        mixColor(emerald, jade, v * 0.65, cFinal);
+        const patchT = clamp((nVal - 0.49) * 4.4, 0, 0.88);
+        mixColor(cFinal, ivory, patchT * (1 - 0.25 * absU), cFinal);
+        // Emerald midrib & margin veins typical of real Anubias Pinto
+        mixColor(cFinal, emerald, clamp(midribMask * 0.72 + Math.pow(absU, 6) * 0.35, 0, 0.85), cFinal);
+      } else if (opts.variegation === 'tiger_spots') {
+        // Red Tiger Lotus dark burgundy-maroon radial blotches
+        const spotNoise = fbm2D(
+          uSigned * 4.8 + opts.leafSeed * 2.3,
+          v * 5.6 + opts.leafSeed * 1.9,
+          218
+        );
+        if (spotNoise > 0.54) {
+          const spotStrength = clamp((spotNoise - 0.54) * 4.2, 0, 0.85);
+          const darkMaroon: ColorTriple = { r: 0.09, g: 0.012, b: 0.04 };
+          mixColor(cFinal, darkMaroon, spotStrength, cFinal);
+        }
+      } else if (opts.variegation === 'windelov_tips' && v > 0.65) {
+        const tipGlow: ColorTriple = { r: 0.42, g: 0.82, b: 0.22 };
+        mixColor(cFinal, tipGlow, (v - 0.65) / 0.35, cFinal);
+      }
+
+      scaleColor(cFinal, puckerShade * (0.88 + 0.14 * v), cFinal);
+
+      gridPos.push(pos);
+      gridCol.push({ r: cFinal.r, g: cFinal.g, b: cFinal.b });
+      gridUV.push([uNorm, v]);
+      gridH.push(clamp(opts.normHeightBase + opts.normHeightSpan * v, 0, 1));
+    }
+  }
+
+  // Compute smooth vertex normals directly from the 2D parametric grid
+  const baseVertIdx = mb.vertexCount;
+  const dU = new THREE.Vector3();
+  const dV = new THREE.Vector3();
+  const nrm = new THREE.Vector3();
+
+  for (let r = 0; r <= rows; r++) {
+    const rPrev = Math.max(0, r - 1);
+    const rNext = Math.min(rows, r + 1);
+    const v = r / rows;
+    for (let c = 0; c <= cols; c++) {
+      const cPrev = Math.max(0, c - 1);
+      const cNext = Math.min(cols, c + 1);
+
+      dU.subVectors(gridPos[r * stride + cNext], gridPos[r * stride + cPrev]);
+      dV.subVectors(gridPos[rNext * stride + c], gridPos[rPrev * stride + c]);
+      // Front-face quad (a,b,d) = ((r,c),(r,c+1),(r+1,c)) has geometric normal (b-a)x(d-a) = dU x dV (+up)
+      nrm.crossVectors(dU, dV);
+      if (nrm.lengthSq() < 1e-12) nrm.copy(up);
+      else nrm.normalize();
+
+      const idx = r * stride + c;
+      const p = gridPos[idx];
+      const col = gridCol[idx];
+      const uv = gridUV[idx];
+      mb.pushVertex(
+        p.x,
+        p.y,
+        p.z,
+        nrm.x,
+        nrm.y,
+        nrm.z,
+        uv[0],
+        uv[1],
+        col.r,
+        col.g,
+        col.b,
+        gridH[idx],
+        opts.thinness,
+        clamp(opts.apicalFactor * (0.65 + 0.35 * v), 0, 1),
+        opts.flexibility
+      );
+    }
+  }
+
+  for (let r = 0; r < rows; r++) {
+    const row0 = baseVertIdx + r * stride;
+    const row1 = baseVertIdx + (r + 1) * stride;
+    for (let c = 0; c < cols; c++) {
+      mb.pushQuad(row0 + c, row0 + c + 1, row1 + c + 1, row1 + c);
+    }
+  }
+}
+
+/* ============================================================================
+ * 1. CREEPING CARPET BUILDER (HC Cuba, Monte Carlo, Glosso, Hydrocotyle, Marsilea, Staurogyne)
+ * ========================================================================== */
+function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+
+  if (spec.leafShape === 'decussate_carpet') {
+    // Staurogyne repens: compact bush of decussate opposite ovate-lance shoots
+    const shootCount = isHigh ? spec.stemCount : Math.max(4, Math.round(spec.stemCount * 0.55));
+    const nodes = isHigh ? spec.nodesPerStem : Math.max(3, spec.nodesPerStem - 1);
+    const leafCols = isHigh ? 4 : 2;
+    const leafRows = isHigh ? 5 : 3;
+
+    for (let s = 0; s < shootCount; s++) {
+      const angle = (s / shootCount) * Math.PI * 2 + (rng() - 0.5) * 0.45;
+      const dist = (0.15 + 0.85 * Math.sqrt(rng())) * spec.clumpRadius * 0.65;
+      const sx = Math.cos(angle) * dist;
+      const sz = Math.sin(angle) * dist;
+      const shootH = spec.maxHeight * (0.68 + 0.32 * rng());
+      const lean = 0.16 + 0.22 * (dist / Math.max(0.05, spec.clumpRadius));
+
+      const pts: THREE.Vector3[] = [];
+      for (let k = 0; k <= nodes; k++) {
+        const t = k / nodes;
+        pts.push(
+          new THREE.Vector3(
+            sx + Math.cos(angle) * lean * shootH * t * t,
+            shootH * t,
+            sz + Math.sin(angle) * lean * shootH * t * t
+          )
+        );
+      }
+      addSplineTube(
+        mb,
+        pts,
+        0.015,
+        0.008,
+        isHigh ? 5 : 3,
+        pal.stem,
+        pal.base,
+        0,
+        0.85,
+        0.1,
+        0.8,
+        spec.flexibility
+      );
+
+      const baseYaw = rng() * Math.PI;
+      for (let k = 1; k <= nodes; k++) {
+        const t = k / nodes;
+        const nodePos = pts[k];
+        // Decussate 90-degree alternation per node
+        const pairYaw = baseYaw + k * (Math.PI * 0.5) + (rng() - 0.5) * 0.18;
+        const sizeScale = 0.72 + 0.36 * Math.sin(t * Math.PI * 0.85);
+
+        for (let side = 0; side < 2; side++) {
+          const yaw = pairYaw + side * Math.PI;
+          const pitch = lerp(0.22, 0.58, t);
+          const fwd = new THREE.Vector3(
+            Math.cos(yaw) * Math.cos(pitch),
+            Math.sin(pitch),
+            Math.sin(yaw) * Math.cos(pitch)
+          );
+          addSculptedLeaf(mb, {
+            origin: nodePos,
+            forward: fwd,
+            up: new THREE.Vector3(0, 1, 0),
+            length: spec.leafLength * sizeScale,
+            width: spec.leafWidth * sizeScale,
+            cols: leafCols,
+            rows: leafRows,
+            profile: 'lance',
+            curvature: spec.leafCurvature,
+            cupDepth: 0.12,
+            waveAmp: spec.leafWave,
+            waveFreq: 3,
+            twistRad: (rng() - 0.5) * 0.16,
+            serration: 0,
+            bullate: 0,
+            baseColor: pal.mature,
+            tipColor: pal.base,
+            veinColor: pal.stem,
+            variegation: spec.variegation,
+            leafSeed: rng() * 10,
+            normHeightBase: t * 0.8,
+            normHeightSpan: 0.2,
+            apicalFactor: t,
+            flexibility: spec.flexibility,
+            thinness: 0.78,
+          });
+        }
+      }
+    }
+    return;
+  }
+
+  // Creeping stolon/runner tuft (HC Cuba, Monte Carlo, Glosso, Hydrocotyle tripartita, Marsilea)
+  const runnerCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.5));
+  const nodesPerRunner = isHigh ? spec.nodesPerStem : Math.max(2, spec.nodesPerStem - 1);
+
+  for (let r = 0; r < runnerCount; r++) {
+    const baseAngle = (r / runnerCount) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+    const runnerLen = spec.clumpRadius * (0.55 + 0.5 * rng());
+    const runnerPts: THREE.Vector3[] = [];
+    const curveDrift = (rng() - 0.5) * 0.6;
+
+    for (let n = 0; n <= nodesPerRunner; n++) {
+      const t = n / nodesPerRunner;
+      const a = baseAngle + curveDrift * t;
+      const rad = runnerLen * t;
+      const archY = 0.012 + Math.sin(t * Math.PI) * 0.025;
+      runnerPts.push(new THREE.Vector3(Math.cos(a) * rad, archY, Math.sin(a) * rad));
+    }
+
+    if (isHigh || r % 2 === 0) {
+      addSplineTube(
+        mb,
+        runnerPts,
+        0.008,
+        0.005,
+        isHigh ? 4 : 3,
+        pal.stem,
+        pal.stem,
+        0.0,
+        0.12,
+        0.05,
+        0.2,
+        spec.flexibility * 0.4
+      );
+    }
+
+    for (let n = 0; n <= nodesPerRunner; n++) {
+      if (n === 0 && r % 2 === 1) continue;
+      const nodeBase = runnerPts[n];
+      const petioleH = spec.maxHeight * (0.48 + 0.52 * rng()) * (1 - 0.22 * (n / nodesPerRunner));
+      const tiltX = (rng() - 0.5) * 0.28;
+      const tiltZ = (rng() - 0.5) * 0.28;
+      const crown = new THREE.Vector3(
+        nodeBase.x + tiltX * petioleH,
+        nodeBase.y + petioleH,
+        nodeBase.z + tiltZ * petioleH
+      );
+
+      if (isHigh && (n + r) % 2 === 0) {
+        addSplineTube(
+          mb,
+          [
+            nodeBase,
+            new THREE.Vector3(
+              lerp(nodeBase.x, crown.x, 0.5),
+              lerp(nodeBase.y, crown.y, 0.55),
+              lerp(nodeBase.z, crown.z, 0.5)
+            ),
+            crown,
+          ],
+          0.006,
+          0.004,
+          3,
+          pal.stem,
+          pal.base,
+          0.05,
+          0.75,
+          0.2,
+          0.7,
+          spec.flexibility
+        );
+      }
+
+      const yawBase = rng() * Math.PI * 2;
+      const leafScale = 0.78 + 0.4 * rng();
+
+      if (spec.leafShape === 'clover_3') {
+        // 天胡荽 (Hydrocotyle tripartita): 3 notched palmate clover lobes radiating at 115°
+        const lobeAngles = [-1.98, 0, 1.98];
+        for (let l = 0; l < 3; l++) {
+          const a = yawBase + lobeAngles[l];
+          const pitch = 0.08 + (rng() - 0.5) * 0.16;
+          const fwd = new THREE.Vector3(Math.cos(a), pitch, Math.sin(a)).normalize();
+          addSculptedLeaf(mb, {
+            origin: crown,
+            forward: fwd,
+            up: new THREE.Vector3(0, 1, 0),
+            length: spec.leafLength * 0.58 * leafScale,
+            width: spec.leafWidth * 0.52 * leafScale,
+            cols: isHigh ? 3 : 2,
+            rows: isHigh ? 3 : 2,
+            profile: 'obcordate_lobe',
+            curvature: 0.28,
+            cupDepth: 0.08,
+            waveAmp: 0.15,
+            waveFreq: 2,
+            twistRad: (rng() - 0.5) * 0.15,
+            serration: 0,
+            bullate: 0,
+            baseColor: pal.stem,
+            tipColor: pal.base,
+            veinColor: pal.mature,
+            variegation: 'none',
+            leafSeed: rng() * 10,
+            normHeightBase: 0.7,
+            normHeightSpan: 0.3,
+            apicalFactor: 0.75,
+            flexibility: spec.flexibility,
+            thinness: 0.92,
+          });
+        }
+      } else if (spec.leafShape === 'clover_4') {
+        // 四叶萍 (Marsilea hirsuta): 4 cruciform clover leaflets
+        for (let l = 0; l < 4; l++) {
+          const a = yawBase + l * (Math.PI * 0.5) + (rng() - 0.5) * 0.08;
+          const fwd = new THREE.Vector3(Math.cos(a), 0.1, Math.sin(a)).normalize();
+          addSculptedLeaf(mb, {
+            origin: crown,
+            forward: fwd,
+            up: new THREE.Vector3(0, 1, 0),
+            length: spec.leafLength * 0.54 * leafScale,
+            width: spec.leafWidth * 0.46 * leafScale,
+            cols: isHigh ? 3 : 2,
+            rows: isHigh ? 4 : 2,
+            profile: 'obcordate_lobe',
+            curvature: 0.22,
+            cupDepth: 0.06,
+            waveAmp: 0.05,
+            waveFreq: 2,
+            twistRad: 0,
+            serration: 0,
+            bullate: 0,
+            baseColor: pal.mature,
+            tipColor: pal.base,
+            veinColor: pal.stem,
+            variegation: 'none',
+            leafSeed: rng() * 10,
+            normHeightBase: 0.7,
+            normHeightSpan: 0.3,
+            apicalFactor: 0.7,
+            flexibility: spec.flexibility,
+            thinness: 0.85,
+          });
+        }
+      } else {
+        // HC Cuba, Monte Carlo, Glossostigma: paired opposite cupped ovate or spatulate leaves
+        const profile = spec.leafShape === 'spatulate' ? 'spatulate' : 'ovate';
+        for (let side = 0; side < 2; side++) {
+          const a = yawBase + side * Math.PI + (rng() - 0.5) * 0.25;
+          const pitch = 0.18 + rng() * 0.25;
+          const fwd = new THREE.Vector3(Math.cos(a), pitch, Math.sin(a)).normalize();
+          addSculptedLeaf(mb, {
+            origin: crown,
+            forward: fwd,
+            up: new THREE.Vector3(0, 1, 0),
+            length: spec.leafLength * leafScale,
+            width: spec.leafWidth * leafScale,
+            cols: 2,
+            rows: isHigh ? 3 : 2,
+            profile,
+            curvature: spec.leafCurvature,
+            cupDepth: 0.18,
+            waveAmp: spec.leafWave,
+            waveFreq: 2,
+            twistRad: (rng() - 0.5) * 0.2,
+            serration: 0,
+            bullate: 0,
+            baseColor: pal.mature,
+            tipColor: pal.base,
+            veinColor: pal.stem,
+            variegation: 'none',
+            leafSeed: rng() * 10,
+            normHeightBase: 0.6,
+            normHeightSpan: 0.4,
+            apicalFactor: 0.8,
+            flexibility: spec.flexibility,
+            thinness: 0.88,
+          });
+        }
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * 2. GRASS / RUSH CLUSTER BUILDER (Eleocharis parvula, mini, Utricularia, Lilaeopsis)
+ * ========================================================================== */
+function buildGrassTuft(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+
+  const bladeCount = isHigh ? spec.stemCount : Math.max(9, Math.round(spec.stemCount * 0.42));
+  const segs = isHigh ? spec.nodesPerStem + 1 : 3;
+  const cols = isHigh && spec.leafWidth > 0.025 ? 2 : 1;
+
+  for (let b = 0; b < bladeCount; b++) {
+    const azimuth = (b / bladeCount) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    const radialFrac = Math.sqrt(rng());
+    const baseR = radialFrac * spec.clumpRadius * 0.48;
+    const bx = Math.cos(azimuth) * baseR;
+    const bz = Math.sin(azimuth) * baseR;
+
+    const len = spec.leafLength * (0.68 + 0.42 * rng());
+    const arch = spec.leafCurvature * (0.45 + 0.75 * radialFrac);
+    const yaw = azimuth + (rng() - 0.5) * 0.55;
+    const dirX = Math.cos(yaw);
+    const dirZ = Math.sin(yaw);
+    const perpX = -dirZ;
+    const perpZ = dirX;
+
+    const baseVert = mb.vertexCount;
+    const stride = cols + 1;
+    const cTmp: ColorTriple = { r: 0, g: 0, b: 0 };
+
+    for (let s = 0; s <= segs; s++) {
+      const v = s / segs;
+      // Smooth cantilever arch from vertical root to gracefully curved tip
+      const theta = arch * v * v * 1.35;
+      const reach = len * Math.sin(Math.min(1.45, theta + 0.18 * v)) * (0.55 + 0.45 * v);
+      const height = Math.max(0.004, len * v * Math.cos(Math.min(1.32, theta * 0.72)));
+
+      // Subtle wavy wiggle for Utricularia graminifolia
+      const wiggle =
+        spec.leafWave * 0.04 * Math.sin(v * Math.PI * 3.2 + b * 1.7) * v;
+
+      const cx = bx + dirX * reach + perpX * wiggle;
+      const cy = height;
+      const cz = bz + dirZ * reach + perpZ * wiggle;
+
+      const halfW = 0.5 * spec.leafWidth * Math.pow(1 - v * 0.94, 0.58);
+      mixColor(pal.stem, pal.base, Math.pow(v, 0.7), cTmp);
+      if (v > 0.7) {
+        mixColor(cTmp, pal.highLight, (v - 0.7) * 0.5, cTmp);
+      }
+
+      // Outward blade normal
+      const nxBase = -dirX * Math.cos(theta) * 0.5;
+      const nyBase = Math.sin(theta) * 0.7 + 0.45;
+      const nzBase = -dirZ * Math.cos(theta) * 0.5;
+
+      for (let c = 0; c <= cols; c++) {
+        const u = c / cols;
+        const uSign = u * 2 - 1;
+        const vFold = cols === 2 ? (1 - Math.abs(uSign)) * halfW * 0.35 : 0;
+        mb.pushVertex(
+          cx + perpX * uSign * halfW - dirX * vFold,
+          cy + vFold * 0.3,
+          cz + perpZ * uSign * halfW - dirZ * vFold,
+          nxBase + perpX * uSign * 0.35,
+          nyBase,
+          nzBase + perpZ * uSign * 0.35,
+          u,
+          v,
+          cTmp.r,
+          cTmp.g,
+          cTmp.b,
+          v,
+          0.9,
+          v,
+          spec.flexibility
+        );
+      }
+    }
+
+    for (let s = 0; s < segs; s++) {
+      const r0 = baseVert + s * stride;
+      const r1 = baseVert + (s + 1) * stride;
+      for (let c = 0; c < cols; c++) {
+        mb.pushQuad(r0 + c, r0 + c + 1, r1 + c + 1, r1 + c);
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * 3. MOSS CUSHION BUILDER (Christmas, Weeping, Flame, Fissidens, Riccia, Coral)
+ * ========================================================================== */
+function addDichotomousThallus(
+  mb: MeshBuilder,
+  pos: THREE.Vector3,
+  dir: THREE.Vector3,
+  up: THREE.Vector3,
+  len: number,
+  width: number,
+  depth: number,
+  maxDepth: number,
+  colBase: ColorTriple,
+  colTip: ColorTriple,
+  flexibility: number,
+  rng: () => number
+): void {
+  const right = new THREE.Vector3().crossVectors(dir, up);
+  if (right.lengthSq() < 1e-6) right.set(1, 0, 0);
+  else right.normalize();
+  const realUp = new THREE.Vector3().crossVectors(right, dir).normalize();
+
+  const end = pos.clone().addScaledVector(dir, len);
+  const t0 = 1 - depth / maxDepth;
+  const t1 = 1 - (depth - 1) / maxDepth;
+
+  const c0: ColorTriple = { r: 0, g: 0, b: 0 };
+  const c1: ColorTriple = { r: 0, g: 0, b: 0 };
+  mixColor(colBase, colTip, t0, c0);
+  mixColor(colBase, colTip, t1, c1);
+
+  const w0 = width * 0.5;
+  const w1 = width * 0.44;
+  const v0 = mb.pushVertex(
+    pos.x - right.x * w0,
+    pos.y - right.y * w0,
+    pos.z - right.z * w0,
+    realUp.x,
+    realUp.y,
+    realUp.z,
+    0,
+    t0,
+    c0.r,
+    c0.g,
+    c0.b,
+    t0,
+    0.92,
+    t0,
+    flexibility
+  );
+  const v1 = mb.pushVertex(
+    pos.x + right.x * w0,
+    pos.y + right.y * w0,
+    pos.z + right.z * w0,
+    realUp.x,
+    realUp.y,
+    realUp.z,
+    1,
+    t0,
+    c0.r,
+    c0.g,
+    c0.b,
+    t0,
+    0.92,
+    t0,
+    flexibility
+  );
+  const v2 = mb.pushVertex(
+    end.x + right.x * w1,
+    end.y + right.y * w1,
+    end.z + right.z * w1,
+    realUp.x,
+    realUp.y,
+    realUp.z,
+    1,
+    t1,
+    c1.r,
+    c1.g,
+    c1.b,
+    t1,
+    0.95,
+    t1,
+    flexibility
+  );
+  const v3 = mb.pushVertex(
+    end.x - right.x * w1,
+    end.y - right.y * w1,
+    end.z - right.z * w1,
+    realUp.x,
+    realUp.y,
+    realUp.z,
+    0,
+    t1,
+    c1.r,
+    c1.g,
+    c1.b,
+    t1,
+    0.95,
+    t1,
+    flexibility
+  );
+  mb.pushQuad(v0, v1, v2, v3);
+
+  if (depth <= 1) return;
+
+  // Y-fork bifurcation into 2 diverging pads
+  const spread = 0.44 + (rng() - 0.5) * 0.14;
+  const lift = (rng() - 0.42) * 0.22;
+  const dLeft = dir
+    .clone()
+    .addScaledVector(right, -spread)
+    .addScaledVector(realUp, lift)
+    .normalize();
+  const dRight = dir
+    .clone()
+    .addScaledVector(right, spread)
+    .addScaledVector(realUp, -lift * 0.6)
+    .normalize();
+
+  addDichotomousThallus(
+    mb,
+    end,
+    dLeft,
+    realUp,
+    len * 0.82,
+    width * 0.84,
+    depth - 1,
+    maxDepth,
+    colBase,
+    colTip,
+    flexibility,
+    rng
+  );
+  addDichotomousThallus(
+    mb,
+    end,
+    dRight,
+    realUp,
+    len * 0.82,
+    width * 0.84,
+    depth - 1,
+    maxDepth,
+    colBase,
+    colTip,
+    flexibility,
+    rng
+  );
+}
+
+function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+
+  if (spec.leafShape === 'moss_riccia' || spec.leafShape === 'moss_coral') {
+    // Riccia fluitans & Riccardia coral moss: hemispherical Y-forking dichotomous thallus cushion
+    const sprigCount = isHigh ? spec.stemCount : Math.max(8, Math.round(spec.stemCount * 0.45));
+    const maxDepth = isHigh ? 3 : 2;
+    for (let i = 0; i < sprigCount; i++) {
+      const az = (i / sprigCount) * Math.PI * 2 + (rng() - 0.5) * 0.4;
+      const elev = 0.25 + rng() * 1.15;
+      const r0 = rng() * spec.clumpRadius * 0.38;
+      const start = new THREE.Vector3(Math.cos(az) * r0, 0.015 + rng() * 0.03, Math.sin(az) * r0);
+      const dir = new THREE.Vector3(
+        Math.cos(az) * Math.cos(elev),
+        Math.sin(elev),
+        Math.sin(az) * Math.cos(elev)
+      ).normalize();
+      const up = new THREE.Vector3(-Math.sin(az) * 0.25, 1, Math.cos(az) * 0.25).normalize();
+      addDichotomousThallus(
+        mb,
+        start,
+        dir,
+        up,
+        spec.leafLength * (0.8 + 0.35 * rng()),
+        spec.leafWidth,
+        maxDepth,
+        maxDepth,
+        pal.underside,
+        pal.base,
+        spec.flexibility,
+        rng
+      );
+    }
+    return;
+  }
+
+  if (spec.leafShape === 'moss_flame') {
+    // 火焰莫斯 (Flame Moss): upward spiraling twisted flame ribbons
+    const shootCount = isHigh ? spec.stemCount : Math.max(10, Math.round(spec.stemCount * 0.48));
+    const segs = isHigh ? spec.nodesPerStem : 4;
+    const cTmp: ColorTriple = { r: 0, g: 0, b: 0 };
+
+    for (let s = 0; s < shootCount; s++) {
+      const az = (s / shootCount) * Math.PI * 2 + rng() * 0.4;
+      const rad = Math.sqrt(rng()) * spec.clumpRadius * 0.78;
+      const bx = Math.cos(az) * rad;
+      const bz = Math.sin(az) * rad;
+      const hMax = spec.leafLength * (0.62 + 0.55 * rng()) * (1 - 0.22 * (rad / spec.clumpRadius));
+      const phase = rng() * Math.PI * 2;
+      const spiralAmp = 0.022 + 0.016 * rng();
+      const turns = spec.leafTwist * (0.8 + 0.4 * rng());
+
+      const baseVert = mb.vertexCount;
+      for (let k = 0; k <= segs; k++) {
+        const v = k / segs;
+        const angle = phase + v * Math.PI * 2 * turns;
+        const cx = bx + Math.cos(angle) * spiralAmp * v;
+        const cy = hMax * v;
+        const cz = bz + Math.sin(angle) * spiralAmp * v;
+        const halfW = spec.leafWidth * (0.6 + 0.5 * Math.sin(v * Math.PI)) * (1 - 0.55 * v * v);
+        const rx = Math.cos(angle + Math.PI * 0.5);
+        const rz = Math.sin(angle + Math.PI * 0.5);
+        const nx = Math.cos(angle);
+        const nz = Math.sin(angle);
+
+        mixColor(pal.underside, pal.base, v, cTmp);
+        if (v > 0.75) mixColor(cTmp, pal.highLight, (v - 0.75) * 2.2, cTmp);
+
+        mb.pushVertex(
+          cx - rx * halfW,
+          cy,
+          cz - rz * halfW,
+          nx,
+          0.35,
+          nz,
+          0,
+          v,
+          cTmp.r,
+          cTmp.g,
+          cTmp.b,
+          v,
+          0.88,
+          v,
+          spec.flexibility
+        );
+        mb.pushVertex(
+          cx + rx * halfW,
+          cy,
+          cz + rz * halfW,
+          nx,
+          0.35,
+          nz,
+          1,
+          v,
+          cTmp.r,
+          cTmp.g,
+          cTmp.b,
+          v,
+          0.88,
+          v,
+          spec.flexibility
+        );
+      }
+      for (let k = 0; k < segs; k++) {
+        const r0 = baseVert + k * 2;
+        mb.pushQuad(r0, r0 + 1, r0 + 3, r0 + 2);
+      }
+    }
+    return;
+  }
+
+  // Pinnate frond mosses: Christmas Moss (fir-branch), Weeping Moss (cascading), Fissidens (feather)
+  const frondCount = isHigh ? spec.stemCount : Math.max(8, Math.round(spec.stemCount * 0.48));
+  const pinnaPairs = isHigh ? spec.nodesPerStem : Math.max(3, Math.round(spec.nodesPerStem * 0.55));
+  const isWeeping = spec.leafShape === 'moss_weeping';
+  const isFeather = spec.leafShape === 'moss_feather';
+
+  for (let f = 0; f < frondCount; f++) {
+    const az = (f / frondCount) * Math.PI * 2 + (rng() - 0.5) * 0.4;
+    const layer = (f % 3) / 2; // 0=outer low, 1=crown high
+    const baseR = (0.15 + 0.65 * (1 - layer * 0.55)) * spec.clumpRadius * 0.5;
+    const origin = new THREE.Vector3(
+      Math.cos(az) * baseR,
+      0.02 + layer * spec.maxHeight * 0.35,
+      Math.sin(az) * baseR
+    );
+
+    const elevAngle = isWeeping
+      ? lerp(0.15, 0.55, layer)
+      : isFeather
+        ? lerp(0.32, 1.15, (f * 0.618) % 1)
+        : lerp(0.18, 0.85, layer);
+
+    const frondLen = spec.leafLength * (0.85 + 0.4 * rng());
+    const dirHoriz = new THREE.Vector3(Math.cos(az), 0, Math.sin(az));
+    const sideAxis = new THREE.Vector3(-Math.sin(az), 0, Math.cos(az));
+
+    // Spine ribbon along frond rachis
+    const spinePts: THREE.Vector3[] = [];
+    for (let p = 0; p <= pinnaPairs; p++) {
+      const t = p / pinnaPairs;
+      const droop = isWeeping ? -frondLen * 0.72 * t * t : -frondLen * spec.leafCurvature * 0.36 * t * t;
+      const pt = origin
+        .clone()
+        .addScaledVector(dirHoriz, frondLen * Math.cos(elevAngle) * t)
+        .add(new THREE.Vector3(0, frondLen * Math.sin(elevAngle) * t + droop, 0));
+      // Keep above local -0.06 so cascading moss on driftwood hangs slightly while substrate moss stays clean
+      if (!isWeeping && pt.y < 0.01) pt.y = 0.01;
+      spinePts.push(pt);
+    }
+
+    addSplineTube(
+      mb,
+      spinePts,
+      0.007,
+      0.003,
+      3,
+      pal.stem,
+      pal.base,
+      0.05,
+      0.9,
+      0.1,
+      0.85,
+      spec.flexibility,
+      0.6
+    );
+
+    // Opposite lateral pinnae forming fir-tree triangle (Christmas) or symmetrical feather (Fissidens)
+    for (let p = 1; p <= pinnaPairs; p++) {
+      const t = p / pinnaPairs;
+      const node = spinePts[p];
+      const prev = spinePts[p - 1];
+      const tang = new THREE.Vector3().subVectors(node, prev).normalize();
+
+      const pinnaEnvelope = isFeather
+        ? Math.sin(Math.pow(t, 0.65) * Math.PI)
+        : 1.05 - 0.82 * t; // Triangular Christmas fir silhouette!
+
+      const pinnaLen = spec.leafWidth * (isFeather ? 0.75 : 0.92) * Math.max(0.18, pinnaEnvelope);
+      const pinnaW = isFeather ? 0.024 : 0.032;
+
+      for (let side = -1; side <= 1; side += 2) {
+        const pinnaDir = tang
+          .clone()
+          .multiplyScalar(0.52)
+          .addScaledVector(sideAxis, side * 0.85)
+          .add(new THREE.Vector3(0, isWeeping ? -0.22 : 0.08, 0))
+          .normalize();
+
+        addSculptedLeaf(mb, {
+          origin: node,
+          forward: pinnaDir,
+          up: new THREE.Vector3(0, 1, 0),
+          length: pinnaLen,
+          width: pinnaW,
+          cols: 2,
+          rows: isHigh ? 3 : 2,
+          profile: isFeather ? 'serrated' : 'lance',
+          curvature: isWeeping ? 0.65 : 0.25,
+          cupDepth: 0.08,
+          waveAmp: 0.06,
+          waveFreq: 2,
+          twistRad: side * 0.12,
+          serration: spec.leafSerration,
+          bullate: 0,
+          baseColor: pal.stem,
+          tipColor: t > 0.75 ? pal.highLight : pal.base,
+          veinColor: pal.underside,
+          variegation: 'none',
+          leafSeed: f * 3.1 + p,
+          normHeightBase: 0.2 + 0.6 * t,
+          normHeightSpan: 0.18,
+          apicalFactor: t,
+          flexibility: spec.flexibility,
+          thinness: 0.94,
+        });
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * 4. RHIZOME EPIPHYTE BUILDER (Anubias, Bucephalandra, Java Fern, Windelov, Bolbitis)
+ * ========================================================================== */
+function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+
+  // Creeping horizontal fleshy/scaly rhizome along local X/Z with small gripping rootlets
+  const rhizomeLen = spec.clumpRadius * 0.85;
+  const rhizomePts: THREE.Vector3[] = [];
+  const rSegs = 5;
+  for (let i = 0; i <= rSegs; i++) {
+    const t = i / rSegs - 0.5;
+    rhizomePts.push(
+      new THREE.Vector3(
+        t * rhizomeLen,
+        0.022 + Math.sin((t + 0.5) * Math.PI) * 0.018,
+        Math.sin(t * 4.2) * rhizomeLen * 0.16
+      )
+    );
+  }
+  addSplineTube(
+    mb,
+    rhizomePts,
+    0.032,
+    0.022,
+    isHigh ? 6 : 4,
+    pal.underside,
+    pal.stem,
+    0.0,
+    0.06,
+    0.0,
+    0.1,
+    0.12,
+    0.05
+  );
+
+  // Small dark gripping aerial rootlets on High LOD
+  if (isHigh) {
+    const darkRoot: ColorTriple = { r: 0.06, g: 0.045, b: 0.03 };
+    for (let i = 0; i < 6; i++) {
+      const t = (i + 0.5) / 6;
+      const idx = Math.min(rSegs - 1, Math.floor(t * rSegs));
+      const base = rhizomePts[idx];
+      const side = i % 2 === 0 ? 1 : -1;
+      const tip = new THREE.Vector3(
+        base.x + (rng() - 0.5) * 0.06,
+        0.0,
+        base.z + side * (0.05 + rng() * 0.05)
+      );
+      addSplineTube(mb, [base, tip], 0.007, 0.003, 3, pal.stem, darkRoot, 0, 0.02, 0, 0, 0.05);
+    }
+  }
+
+  const leafCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.55));
+  const goldenAngle = 2.39996323;
+
+  for (let i = 0; i < leafCount; i++) {
+    const frac = i / Math.max(1, leafCount - 1);
+    // Attach spirally along creeping rhizome
+    const rPosT = frac;
+    const rIdx = Math.min(rSegs - 1, Math.floor(rPosT * rSegs));
+    const rFrac = rPosT * rSegs - rIdx;
+    const attach = new THREE.Vector3().lerpVectors(rhizomePts[rIdx], rhizomePts[rIdx + 1], rFrac);
+
+    const az = i * goldenAngle + (rng() - 0.5) * 0.35;
+    const sizeScale = 0.72 + 0.38 * Math.sin(frac * Math.PI * 0.75 + 0.35);
+
+    if (spec.leafShape === 'anubias_heart' || spec.leafShape === 'buce_ruffled') {
+      const isBuce = spec.leafShape === 'buce_ruffled';
+      const petioleLen = spec.maxHeight * (isBuce ? 0.32 : 0.52) * (0.7 + 0.45 * rng());
+      const spread = (0.28 + 0.52 * (1 - frac * 0.55)) * (isBuce ? 0.85 : 1.0);
+      const bladeBase = new THREE.Vector3(
+        attach.x + Math.cos(az) * petioleLen * spread,
+        attach.y + petioleLen * (1 - 0.25 * spread),
+        attach.z + Math.sin(az) * petioleLen * spread
+      );
+      const midPt = new THREE.Vector3(
+        lerp(attach.x, bladeBase.x, 0.45),
+        lerp(attach.y, bladeBase.y, 0.62),
+        lerp(attach.z, bladeBase.z, 0.45)
+      );
+
+      addSplineTube(
+        mb,
+        [attach, midPt, bladeBase],
+        isBuce ? 0.012 : 0.016,
+        isBuce ? 0.008 : 0.011,
+        isHigh ? 5 : 3,
+        pal.stem,
+        pal.stem,
+        0.04,
+        0.48,
+        0.1,
+        0.4,
+        spec.flexibility
+      );
+
+      const pitch = isBuce ? lerp(0.18, 0.62, frac) : lerp(0.05, 0.42, frac);
+      const fwd = new THREE.Vector3(
+        Math.cos(az) * Math.cos(pitch),
+        Math.sin(pitch),
+        Math.sin(az) * Math.cos(pitch)
+      ).normalize();
+
+      addSculptedLeaf(mb, {
+        origin: bladeBase,
+        forward: fwd,
+        up: new THREE.Vector3(0, 1, 0),
+        length: spec.leafLength * sizeScale,
+        width: spec.leafWidth * sizeScale,
+        cols: isHigh ? 8 : 6,
+        rows: isHigh ? 14 : 9,
+        profile: isBuce ? 'spatulate' : 'heart',
+        curvature: spec.leafCurvature,
+        cupDepth: isBuce ? 0.14 : 0.16,
+        waveAmp: spec.leafWave,
+        waveFreq: isBuce ? 7.5 : 2.5,
+        twistRad: (rng() - 0.5) * 0.22,
+        serration: spec.leafSerration,
+        bullate: spec.bullatePucker,
+        baseColor: frac > 0.72 ? pal.highLight : pal.mature,
+        tipColor: pal.base,
+        veinColor: isBuce ? pal.stem : pal.underside,
+        variegation: spec.variegation,
+        leafSeed: i * 2.37 + spec.seed * 0.1,
+        normHeightBase: 0.45,
+        normHeightSpan: 0.55,
+        apicalFactor: frac,
+        flexibility: spec.flexibility,
+        thinness: isBuce ? 0.62 : 0.52,
+      });
+    } else if (spec.leafShape === 'fern_bolbitis') {
+      // 黑木蕨 (Bolbitis heudelotii): arching dark rachis with alternating translucent pinnate lobes
+      const frondLen = spec.leafLength * (0.75 + 0.35 * rng());
+      const elev = lerp(0.45, 1.08, frac);
+      const dirH = new THREE.Vector3(Math.cos(az), 0, Math.sin(az));
+      const sideH = new THREE.Vector3(-Math.sin(az), 0, Math.cos(az));
+      const segs = isHigh ? 6 : 4;
+      const rachisPts: THREE.Vector3[] = [];
+
+      for (let s = 0; s <= segs; s++) {
+        const t = s / segs;
+        rachisPts.push(
+          attach
+            .clone()
+            .addScaledVector(dirH, frondLen * Math.cos(elev) * t + frondLen * 0.22 * t * t)
+            .add(new THREE.Vector3(0, frondLen * Math.sin(elev) * t - frondLen * 0.26 * t * t, 0))
+        );
+      }
+      addSplineTube(
+        mb,
+        rachisPts,
+        0.013,
+        0.005,
+        isHigh ? 4 : 3,
+        pal.stem,
+        pal.base,
+        0.04,
+        0.9,
+        0.1,
+        0.8,
+        spec.flexibility
+      );
+
+      for (let s = 1; s <= segs; s++) {
+        const t = s / segs;
+        const node = rachisPts[s];
+        const prev = rachisPts[s - 1];
+        const tang = new THREE.Vector3().subVectors(node, prev).normalize();
+        const pinnaL = spec.leafWidth * 0.62 * Math.sin(Math.pow(t, 0.6) * Math.PI);
+        if (pinnaL < 0.03) continue;
+
+        for (let side = -1; side <= 1; side += 2) {
+          const pDir = tang
+            .clone()
+            .multiplyScalar(0.58)
+            .addScaledVector(sideH, side * 0.82)
+            .normalize();
+          addSculptedLeaf(mb, {
+            origin: node,
+            forward: pDir,
+            up: new THREE.Vector3(0, 1, 0),
+            length: pinnaL,
+            width: pinnaL * 0.42,
+            cols: 2,
+            rows: isHigh ? 4 : 2,
+            profile: 'serrated',
+            curvature: 0.35,
+            cupDepth: 0.1,
+            waveAmp: 0.22,
+            waveFreq: 3,
+            twistRad: side * 0.18,
+            serration: 0.55,
+            bullate: 0,
+            baseColor: pal.mature,
+            tipColor: pal.base,
+            veinColor: pal.underside,
+            variegation: 'none',
+            leafSeed: i * 4.1 + s,
+            normHeightBase: t * 0.8,
+            normHeightSpan: 0.2,
+            apicalFactor: t,
+            flexibility: spec.flexibility,
+            thinness: 0.94,
+          });
+        }
+      }
+    } else {
+      // Java Fern, Narrow Leaf Java Fern, and Windelov (branched antler tips!)
+      const isWindelov = spec.leafShape === 'fern_windelov';
+      const stipeLen = spec.leafLength * 0.18;
+      const elev = lerp(0.55, 1.25, (i * 0.37 + 0.2) % 1);
+      const bladeStart = new THREE.Vector3(
+        attach.x + Math.cos(az) * stipeLen * Math.cos(elev),
+        attach.y + stipeLen * Math.sin(elev),
+        attach.z + Math.sin(az) * stipeLen * Math.cos(elev)
+      );
+      addSplineTube(
+        mb,
+        [attach, bladeStart],
+        0.014,
+        0.01,
+        isHigh ? 4 : 3,
+        pal.stem,
+        pal.underside,
+        0.03,
+        0.18,
+        0,
+        0.15,
+        spec.flexibility * 0.5
+      );
+
+      const fwd = new THREE.Vector3(
+        Math.cos(az) * Math.cos(elev),
+        Math.sin(elev),
+        Math.sin(az) * Math.cos(elev)
+      ).normalize();
+
+      const mainBladeLen = spec.leafLength * (isWindelov ? 0.68 : 0.86) * sizeScale;
+      addSculptedLeaf(mb, {
+        origin: bladeStart,
+        forward: fwd,
+        up: new THREE.Vector3(0, 1, 0),
+        length: mainBladeLen,
+        width: spec.leafWidth * sizeScale,
+        cols: isHigh ? 6 : 4,
+        rows: isHigh ? 12 : 8,
+        profile: 'lance',
+        curvature: spec.leafCurvature * (isWindelov ? 0.55 : 1.0),
+        cupDepth: 0.14,
+        waveAmp: spec.leafWave,
+        waveFreq: 5.5,
+        twistRad: (rng() - 0.5) * 0.25,
+        serration: 0,
+        bullate: spec.bullatePucker,
+        baseColor: pal.mature,
+        tipColor: pal.base,
+        veinColor: pal.stem,
+        variegation: spec.variegation,
+        leafSeed: i * 1.9,
+        normHeightBase: 0.18,
+        normHeightSpan: isWindelov ? 0.54 : 0.82,
+        apicalFactor: 0.7,
+        flexibility: spec.flexibility,
+        thinness: 0.85,
+      });
+
+      if (isWindelov) {
+        // Dichotomous antler-forked leaf tips characteristic of Windeløv Java Fern!
+        const archDrop = -mainBladeLen * Math.sin(spec.leafCurvature * 0.55 * 1.15) * 0.42;
+        const forkBase = bladeStart
+          .clone()
+          .addScaledVector(fwd, mainBladeLen * 0.92)
+          .add(new THREE.Vector3(0, archDrop * 0.6, 0));
+        const rightAxis = new THREE.Vector3(-Math.sin(az), 0, Math.cos(az));
+        const forkCount = isHigh ? 4 : 3;
+
+        for (let fk = 0; fk < forkCount; fk++) {
+          const spreadT = (fk / (forkCount - 1)) * 2 - 1; // -1..1
+          const forkDir = fwd
+            .clone()
+            .addScaledVector(rightAxis, spreadT * 0.52)
+            .add(new THREE.Vector3(0, -0.18, 0))
+            .normalize();
+          addSculptedLeaf(mb, {
+            origin: forkBase.clone().addScaledVector(rightAxis, spreadT * spec.leafWidth * 0.22),
+            forward: forkDir,
+            up: new THREE.Vector3(0, 1, 0),
+            length: spec.leafLength * 0.28 * sizeScale,
+            width: spec.leafWidth * 0.26 * sizeScale,
+            cols: 2,
+            rows: isHigh ? 4 : 2,
+            profile: 'narrow_strap',
+            curvature: 0.45,
+            cupDepth: 0.06,
+            waveAmp: 0.2,
+            waveFreq: 2.5,
+            twistRad: spreadT * 0.3,
+            serration: 0,
+            bullate: 0,
+            baseColor: pal.base,
+            tipColor: pal.highLight,
+            veinColor: pal.base,
+            variegation: 'windelov_tips',
+            leafSeed: i * 7 + fk,
+            normHeightBase: 0.72,
+            normHeightSpan: 0.28,
+            apicalFactor: 1.0,
+            flexibility: spec.flexibility * 1.15,
+            thinness: 0.96,
+          });
+        }
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * 5. ROSETTE CROWN BUILDER (Cryptocoryne, Bullosa, Amazon Sword, Tiger Lotus)
+ * ========================================================================== */
+function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+  const leafCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.55));
+  const goldenAngle = 2.39996323;
+
+  if (spec.leafShape === 'lotus_pad') {
+    // 荷根 / 红虎斑睡莲 (Red Tiger Lotus): slender petioles + broad cleft cordate lily pads
+    for (let i = 0; i < leafCount; i++) {
+      const frac = i / Math.max(1, leafCount - 1);
+      const az = i * goldenAngle + (rng() - 0.5) * 0.3;
+      const petioleH = lerp(spec.minHeight * 0.55, spec.maxHeight * 0.96, Math.pow(frac, 0.8));
+      const reach = spec.clumpRadius * (0.28 + 0.65 * (1 - frac * 0.42));
+
+      const p0 = new THREE.Vector3(Math.cos(az) * 0.03, 0.01, Math.sin(az) * 0.03);
+      const p1 = new THREE.Vector3(
+        Math.cos(az) * reach * 0.45,
+        petioleH * 0.58,
+        Math.sin(az) * reach * 0.45
+      );
+      const p2 = new THREE.Vector3(Math.cos(az) * reach, petioleH, Math.sin(az) * reach);
+
+      addSplineTube(
+        mb,
+        [p0, p1, p2],
+        0.016,
+        0.01,
+        isHigh ? 5 : 3,
+        pal.stem,
+        pal.base,
+        0.0,
+        0.82,
+        0.1,
+        0.75,
+        spec.flexibility
+      );
+
+      // Build high-subdivision organic 3D arched cordate lily pad with rounded basal cleft lobes!
+      const padRadius = spec.leafLength * 0.54 * (0.74 + 0.34 * Math.sin(frac * Math.PI * 0.7 + 0.4));
+      const radialSegs = isHigh ? 30 : 20;
+      const rings = isHigh ? 7 : 5;
+      const padTiltX = Math.cos(az) * 0.22 + (rng() - 0.5) * 0.12;
+      const padTiltZ = Math.sin(az) * 0.22 + (rng() - 0.5) * 0.12;
+      const padUp = new THREE.Vector3(-padTiltX, 1, -padTiltZ).normalize();
+      const padFwd = new THREE.Vector3(Math.cos(az), 0, Math.sin(az))
+        .projectOnPlane(padUp)
+        .normalize();
+      const padRight = new THREE.Vector3().crossVectors(padFwd, padUp).normalize();
+
+      const cleftHalfAngle = 0.2;
+      const stride = radialSegs + 1;
+      const padPosGrid: THREE.Vector3[] = [];
+      const padColGrid: ColorTriple[] = [];
+      const padUvGrid: [number, number][] = [];
+      const padHGrid: number[] = [];
+
+      const cPad: ColorTriple = { r: 0, g: 0, b: 0 };
+      const veinTint: ColorTriple = { r: pal.stem.r * 1.15, g: pal.stem.g * 0.9, b: pal.stem.b };
+      const darkSpot: ColorTriple = { r: 0.065, g: 0.008, b: 0.028 };
+
+      for (let rg = 0; rg <= rings; rg++) {
+        const rFrac = rg === 0 ? 0.025 : rg / rings;
+        for (let s = 0; s <= radialSegs; s++) {
+          const sFrac = s / radialSegs;
+          // Smooth angular sweep around petiole with rounded cordate basal auricle lobes
+          const theta = Math.PI + cleftHalfAngle + sFrac * (Math.PI * 2 - cleftHalfAngle * 2);
+          const cosT = Math.cos(theta);
+          const sinT = Math.sin(theta);
+
+          // Soft heart-cleft rounding near sFrac=0 and sFrac=1 so basal lobes curve smoothly inward
+          const lobeRound = Math.pow(Math.sin(sFrac * Math.PI), 0.32);
+          const heartOval = 0.94 + 0.18 * cosT + 0.08 * Math.cos(theta * 2);
+          const rDist = padRadius * rFrac * heartOval * (0.28 + 0.72 * lobeRound);
+
+          // Natural 3D umbrella dome arch + gentle V-cupping + organic wavy margin
+          const domeArch =
+            padRadius * (0.14 * Math.sin(rFrac * Math.PI * 0.82) - 0.09 * Math.pow(rFrac, 2.3));
+          const waveY =
+            domeArch +
+            spec.leafWave *
+              0.03 *
+              rFrac *
+              rFrac *
+              (Math.sin(theta * 5 + i * 1.9) + 0.45 * Math.cos(theta * 8 - i));
+
+          const lx = cosT * rDist;
+          const lz = sinT * rDist;
+          const vPos = new THREE.Vector3(
+            p2.x + padFwd.x * lx + padRight.x * lz + padUp.x * waveY,
+            p2.y + padFwd.y * lx + padRight.y * lz + padUp.y * waveY,
+            p2.z + padFwd.z * lx + padRight.z * lz + padUp.z * waveY
+          );
+
+          mixColor(pal.mature, frac > 0.58 ? pal.highLight : pal.base, rFrac * 0.7, cPad);
+          // Subtle radial venation from petiole attachment
+          const radialVein = Math.pow(Math.max(0, Math.cos(theta * 7)), 10) * (1 - rFrac * 0.55) * 0.32;
+          if (radialVein > 0.01) {
+            mixColor(cPad, veinTint, radialVein, cPad);
+          }
+          // Signature dark maroon-purple Tiger Lotus mottling
+          const spotN = fbm2D(lx * 13 + i * 3.7, lz * 13 + i * 2.1, 218);
+          if (spotN > 0.5) {
+            mixColor(cPad, darkSpot, clamp((spotN - 0.5) * 4.2, 0, 0.88), cPad);
+          }
+
+          padPosGrid.push(vPos);
+          padColGrid.push({ r: cPad.r, g: cPad.g, b: cPad.b });
+          padUvGrid.push([0.5 + 0.5 * cosT * rFrac, 0.5 + 0.5 * sinT * rFrac]);
+          padHGrid.push(clamp((petioleH + 0.06 * rFrac) / spec.maxHeight, 0.3, 1.0));
+        }
+      }
+
+      const ringStart = mb.vertexCount;
+      const dTheta = new THREE.Vector3();
+      const dRad = new THREE.Vector3();
+      const padNrm = new THREE.Vector3();
+
+      for (let rg = 0; rg <= rings; rg++) {
+        const rgPrev = Math.max(0, rg - 1);
+        const rgNext = Math.min(rings, rg + 1);
+        for (let s = 0; s <= radialSegs; s++) {
+          const sPrev = Math.max(0, s - 1);
+          const sNext = Math.min(radialSegs, s + 1);
+          dTheta.subVectors(padPosGrid[rg * stride + sNext], padPosGrid[rg * stride + sPrev]);
+          dRad.subVectors(padPosGrid[rgNext * stride + s], padPosGrid[rgPrev * stride + s]);
+          padNrm.crossVectors(dTheta, dRad);
+          if (padNrm.lengthSq() < 1e-12) padNrm.copy(padUp);
+          else {
+            padNrm.normalize();
+            if (padNrm.dot(padUp) < 0) padNrm.negate();
+          }
+
+          const idx = rg * stride + s;
+          const vp = padPosGrid[idx];
+          const vc = padColGrid[idx];
+          const vuv = padUvGrid[idx];
+          mb.pushVertex(
+            vp.x,
+            vp.y,
+            vp.z,
+            padNrm.x,
+            padNrm.y,
+            padNrm.z,
+            vuv[0],
+            vuv[1],
+            vc.r,
+            vc.g,
+            vc.b,
+            padHGrid[idx],
+            0.88,
+            0.65 + 0.35 * frac,
+            spec.flexibility
+          );
+        }
+      }
+
+      for (let rg = 0; rg < rings; rg++) {
+        const r0 = ringStart + rg * stride;
+        const r1 = ringStart + (rg + 1) * stride;
+        for (let s = 0; s < radialSegs; s++) {
+          mb.pushQuad(r0 + s, r0 + s + 1, r1 + s + 1, r1 + s);
+        }
+      }
+    }
+    return;
+  }
+
+  // Cryptocoryne (parva, wendtii red/green, bullosa) & Echinodorus / Helanthium sword rosettes
+  const isSword = spec.leafShape === 'sword_rosette';
+  const isBullosa = spec.leafShape === 'crypt_bullosa';
+  const isStrap = spec.leafWidth < 0.09;
+
+  for (let i = 0; i < leafCount; i++) {
+    const frac = i / Math.max(1, leafCount - 1); // 0 = outer older ring, 1 = inner young crown
+    const az = i * goldenAngle + (rng() - 0.5) * 0.25;
+    const elev = lerp(0.32, 1.24, frac);
+    const sizeScale = 0.72 + 0.36 * Math.sin(frac * Math.PI * 0.78 + 0.35);
+
+    const petioleLen = spec.maxHeight * (isStrap ? 0.08 : 0.24) * sizeScale;
+    const rootPt = new THREE.Vector3(Math.cos(az) * 0.025, 0.008, Math.sin(az) * 0.025);
+    const bladeStart = new THREE.Vector3(
+      rootPt.x + Math.cos(az) * petioleLen * Math.cos(elev),
+      rootPt.y + petioleLen * Math.sin(elev),
+      rootPt.z + Math.sin(az) * petioleLen * Math.cos(elev)
+    );
+
+    if (!isStrap) {
+      addSplineTube(
+        mb,
+        [rootPt, bladeStart],
+        0.015,
+        0.011,
+        isHigh ? 4 : 3,
+        pal.stem,
+        pal.underside,
+        0.0,
+        0.22,
+        0.05,
+        0.25,
+        spec.flexibility * 0.5
+      );
+    }
+
+    const fwd = new THREE.Vector3(
+      Math.cos(az) * Math.cos(elev),
+      Math.sin(elev),
+      Math.sin(az) * Math.cos(elev)
+    ).normalize();
+
+    addSculptedLeaf(mb, {
+      origin: isStrap ? rootPt : bladeStart,
+      forward: fwd,
+      up: new THREE.Vector3(0, 1, 0),
+      length: spec.leafLength * sizeScale,
+      width: spec.leafWidth * sizeScale,
+      cols: isHigh ? (isStrap ? 2 : 8) : isStrap ? 2 : 6,
+      rows: isHigh ? (isBullosa ? 14 : 12) : 8,
+      profile: isStrap ? 'narrow_strap' : isSword ? 'lance' : 'ovate',
+      curvature: spec.leafCurvature * (1.15 - 0.45 * frac),
+      cupDepth: isBullosa ? 0.16 : 0.14,
+      waveAmp: spec.leafWave,
+      waveFreq: isBullosa ? 7 : 5,
+      twistRad: (rng() - 0.5) * 0.2,
+      serration: 0,
+      bullate: spec.bullatePucker,
+      baseColor: frac > 0.65 ? pal.mature : pal.underside,
+      tipColor: frac > 0.72 ? pal.highLight : pal.base,
+      veinColor: pal.stem,
+      variegation: spec.variegation,
+      leafSeed: i * 3.13 + spec.seed * 0.05,
+      normHeightBase: isStrap ? 0.02 : 0.2,
+      normHeightSpan: isStrap ? 0.98 : 0.8,
+      apicalFactor: 0.35 + 0.65 * frac,
+      flexibility: spec.flexibility,
+      thinness: isBullosa ? 0.72 : 0.84,
+    });
+  }
+}
+
+/* ============================================================================
+ * 6. WHORLED / OPPOSITE STEM PLANT BUILDER (Rotala, Alternanthera, Ludwigia, Wallichii, Pantanal, Proserpinaca)
+ * ========================================================================== */
+function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+
+  const stemCount = isHigh ? spec.stemCount : Math.max(3, Math.round(spec.stemCount * 0.6));
+  const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.55));
+  const isNeedle = spec.leafShape === 'stem_needle';
+  const isSerrated = spec.leafShape === 'stem_serrated';
+  const isBroad = spec.leafShape === 'stem_broad';
+
+  for (let s = 0; s < stemCount; s++) {
+    const az = (s / stemCount) * Math.PI * 2 + (rng() - 0.5) * 0.5;
+    const baseDist = (s === 0 ? 0.1 : 0.45 + 0.55 * rng()) * spec.clumpRadius * 0.48;
+    const bx = Math.cos(az) * baseDist;
+    const bz = Math.sin(az) * baseDist;
+
+    // Varied stem heights within the bush for organic planted clump depth
+    const stemH = lerp(spec.minHeight * 0.85, spec.maxHeight * 0.72, 0.45 + 0.55 * ((s * 0.618 + rng() * 0.25) % 1));
+    const swayCurveX = Math.cos(az) * spec.clumpRadius * 0.38 + (rng() - 0.5) * 0.14;
+    const swayCurveZ = Math.sin(az) * spec.clumpRadius * 0.38 + (rng() - 0.5) * 0.14;
+
+    const stemPts: THREE.Vector3[] = [];
+    for (let n = 0; n <= nodes; n++) {
+      const t = n / nodes;
+      // Gentle S-curve ascending toward light
+      const sCurve = Math.sin(t * Math.PI * 1.15) * 0.65 + t * t * 0.35;
+      stemPts.push(
+        new THREE.Vector3(bx + swayCurveX * sCurve, stemH * t, bz + swayCurveZ * sCurve)
+      );
+    }
+
+    const stemRadiusBase = isBroad ? 0.021 : isNeedle ? 0.012 : 0.015;
+    addSplineTube(
+      mb,
+      stemPts,
+      stemRadiusBase,
+      stemRadiusBase * 0.52,
+      isHigh ? 5 : 3,
+      pal.underside,
+      pal.stem,
+      0.0,
+      0.96,
+      0.05,
+      0.95,
+      spec.flexibility
+    );
+
+    const whorlN = isHigh ? spec.whorlCount : Math.max(2, Math.ceil(spec.whorlCount * 0.6));
+    const stemPhaseYaw = rng() * Math.PI * 2;
+    const leafColBase: ColorTriple = { r: 0, g: 0, b: 0 };
+    const leafColTip: ColorTriple = { r: 0, g: 0, b: 0 };
+
+    // Populate leaf whorls from lower node 2 up to dense apical rosette crown!
+    for (let n = 2; n <= nodes; n++) {
+      const t = n / nodes; // 0..1 along stem
+      const nodePos = stemPts[n];
+      const tang = new THREE.Vector3().subVectors(stemPts[n], stemPts[n - 1]).normalize();
+
+      // Decussate / spiral offset per node
+      const nodeYawOffset =
+        whorlN === 2
+          ? n * (Math.PI * 0.5)
+          : n * (Math.PI / whorlN + 0.37);
+
+      // Internode leaf sizing: lush middle-upper foliage, compact rosettes right at the apical bud
+      const sizeScale =
+        n === nodes
+          ? 0.68
+          : 0.72 + 0.38 * Math.sin(Math.pow(t, 0.75) * Math.PI * 0.88);
+
+      // Natural vertical gradient from baseColor (lower shaded nodes) -> matureColor -> subtle highLight tint at crown
+      mixColor(pal.base, pal.mature, Math.pow(t, 1.25), leafColBase);
+      mixColor(leafColBase, pal.highLight, Math.pow(t, 2.4) * 0.35, leafColTip);
+
+      const crownCount = n === nodes && !isNeedle ? whorlN * 2 : whorlN;
+
+      for (let w = 0; w < crownCount; w++) {
+        const yaw = stemPhaseYaw + nodeYawOffset + (w / crownCount) * Math.PI * 2;
+        const radialDir = new THREE.Vector3(Math.cos(yaw), 0, Math.sin(yaw));
+        // Leaves angle upward more tightly near the apical bud, open outward along mid-stem
+        const pitch = isNeedle
+          ? lerp(0.32, 0.88, t)
+          : n === nodes
+            ? 0.62 + (w % 2) * 0.28
+            : lerp(0.12, 0.48, t);
+
+        const fwd = radialDir
+          .clone()
+          .multiplyScalar(Math.cos(pitch))
+          .addScaledVector(tang, Math.sin(pitch))
+          .normalize();
+
+        addSculptedLeaf(mb, {
+          origin: nodePos,
+          forward: fwd,
+          up: tang,
+          length: spec.leafLength * sizeScale,
+          width: spec.leafWidth * sizeScale,
+          cols: isHigh ? (isNeedle ? 1 : isBroad ? 6 : 2) : isNeedle ? 1 : isBroad ? 4 : 2,
+          rows: isHigh ? (isSerrated ? 10 : isBroad ? 8 : 3) : isSerrated ? 6 : isBroad ? 5 : 2,
+          profile: isSerrated
+            ? 'serrated'
+            : isNeedle
+              ? 'narrow_strap'
+              : isBroad
+                ? spec.id === 'ludwigia_repens_rubin'
+                  ? 'diamond'
+                  : 'lance'
+                : 'ovate',
+          curvature: spec.leafCurvature * (isNeedle ? -0.45 : 1.0), // Pine needles curve gently upward!
+          cupDepth: isNeedle ? 0.02 : 0.13,
+          waveAmp: spec.leafWave,
+          waveFreq: 4.5,
+          twistRad: (rng() - 0.5) * 0.16,
+          serration: spec.leafSerration,
+          bullate: spec.bullatePucker,
+          baseColor: n % 2 === 0 && isBroad ? pal.underside : leafColBase,
+          tipColor: leafColTip,
+          veinColor: pal.stem,
+          variegation: spec.variegation,
+          leafSeed: s * 11 + n * 1.7 + w,
+          normHeightBase: t * 0.92,
+          normHeightSpan: 0.08,
+          apicalFactor: Math.pow(t, 1.35),
+          flexibility: spec.flexibility,
+          thinness: isNeedle ? 0.96 : 0.88,
+        });
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * 7. FEATHERY WHORL & LACY FROND BUILDER (Limnophila, Cabomba, Myriophyllum, Water Sprite)
+ * ========================================================================== */
+function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+
+  if (spec.leafShape === 'frond_lacy') {
+    // 水芹 (Ceratopteris thalictroides / Water Sprite): rosette of tall lacy bi-pinnate antler fronds
+    const frondCount = isHigh ? spec.stemCount : Math.max(5, Math.round(spec.stemCount * 0.6));
+    const pinnaNodes = isHigh ? spec.nodesPerStem : 4;
+    const goldenAngle = 2.39996323;
+
+    for (let f = 0; f < frondCount; f++) {
+      const frac = f / Math.max(1, frondCount - 1);
+      const az = f * goldenAngle + (rng() - 0.5) * 0.3;
+      const elev = lerp(0.62, 1.28, frac);
+      const frondH = lerp(spec.minHeight * 0.78, spec.maxHeight * 0.72, 0.4 + 0.6 * frac);
+      const dirH = new THREE.Vector3(Math.cos(az), 0, Math.sin(az));
+      const sideH = new THREE.Vector3(-Math.sin(az), 0, Math.cos(az));
+
+      const rachisPts: THREE.Vector3[] = [];
+      for (let k = 0; k <= pinnaNodes; k++) {
+        const t = k / pinnaNodes;
+        const reach = frondH * Math.cos(elev) * t + frondH * 0.25 * t * t;
+        const y = frondH * Math.sin(elev) * t - frondH * 0.16 * t * t;
+        rachisPts.push(new THREE.Vector3(dirH.x * reach, Math.max(0.01, y), dirH.z * reach));
+      }
+
+      addSplineTube(
+        mb,
+        rachisPts,
+        0.02,
+        0.007,
+        isHigh ? 4 : 3,
+        pal.stem,
+        pal.base,
+        0.0,
+        0.92,
+        0.05,
+        0.85,
+        spec.flexibility
+      );
+
+      for (let k = 2; k <= pinnaNodes; k++) {
+        const t = k / pinnaNodes;
+        const node = rachisPts[k];
+        const tang = new THREE.Vector3().subVectors(rachisPts[k], rachisPts[k - 1]).normalize();
+        const pinnaLen = spec.leafWidth * 0.72 * Math.sin(Math.pow(t, 0.65) * Math.PI);
+
+        for (let side = -1; side <= 1; side += 2) {
+          const pDir = tang
+            .clone()
+            .multiplyScalar(0.55)
+            .addScaledVector(sideH, side * 0.84)
+            .normalize();
+          addDichotomousThallus(
+            mb,
+            node,
+            pDir,
+            new THREE.Vector3(0, 1, 0),
+            pinnaLen * 0.58,
+            0.036,
+            isHigh ? 2 : 1,
+            isHigh ? 2 : 1,
+            pal.mature,
+            pal.base,
+            spec.flexibility,
+            rng
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  // Pagoda Whorl (宝塔草 Limnophila), Fan Whorl (绿菊花草 Cabomba), Plumose Whorl (羽毛草 Myriophyllum)
+  const stemCount = isHigh ? spec.stemCount : Math.max(3, Math.round(spec.stemCount * 0.65));
+  const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.6));
+
+  for (let s = 0; s < stemCount; s++) {
+    const az = (s / stemCount) * Math.PI * 2 + (rng() - 0.5) * 0.45;
+    const baseDist = (s === 0 ? 0.08 : 0.45 + 0.55 * rng()) * spec.clumpRadius * 0.48;
+    const bx = Math.cos(az) * baseDist;
+    const bz = Math.sin(az) * baseDist;
+    const stemH = lerp(spec.minHeight * 0.85, spec.maxHeight * 0.72, 0.45 + 0.55 * ((s * 0.618 + 0.2) % 1));
+    const driftX = Math.cos(az) * spec.clumpRadius * 0.32;
+    const driftZ = Math.sin(az) * spec.clumpRadius * 0.32;
+
+    const stemPts: THREE.Vector3[] = [];
+    for (let n = 0; n <= nodes; n++) {
+      const t = n / nodes;
+      stemPts.push(new THREE.Vector3(bx + driftX * t * t, stemH * t, bz + driftZ * t * t));
+    }
+
+    addSplineTube(
+      mb,
+      stemPts,
+      0.015,
+      0.008,
+      isHigh ? 4 : 3,
+      pal.underside,
+      pal.stem,
+      0.0,
+      0.95,
+      0.05,
+      0.9,
+      spec.flexibility
+    );
+
+    for (let n = 2; n <= nodes; n++) {
+      const t = n / nodes;
+      const node = stemPts[n];
+      const tang = new THREE.Vector3().subVectors(stemPts[n], stemPts[n - 1]).normalize();
+      const tierScale = 0.72 + 0.35 * Math.sin(Math.pow(t, 0.7) * Math.PI * 0.9);
+      const baseYaw = n * 0.95 + s * 1.3;
+
+      if (spec.leafShape === 'whorl_fan') {
+        // 绿菊花草 (Cabomba aquatica): opposite semicircular fan-dissected thread whorls
+        const rays = isHigh ? 6 : 3;
+        for (let side = 0; side < 2; side++) {
+          const fanCenterYaw = baseYaw + side * Math.PI;
+          const petioleTip = node
+            .clone()
+            .add(new THREE.Vector3(Math.cos(fanCenterYaw) * 0.03, 0.008, Math.sin(fanCenterYaw) * 0.03));
+
+          for (let ray = 0; ray < rays; ray++) {
+            const fanSpread = ((ray / (rays - 1)) * 2 - 1) * 1.12; // Semicircular 130° fan!
+            const rayYaw = fanCenterYaw + fanSpread;
+            const rayDir = new THREE.Vector3(
+              Math.cos(rayYaw),
+              0.16 + 0.14 * Math.cos(fanSpread),
+              Math.sin(rayYaw)
+            ).normalize();
+
+            addDichotomousThallus(
+              mb,
+              petioleTip,
+              rayDir,
+              tang,
+              spec.leafLength * 0.56 * tierScale,
+              0.018,
+              isHigh ? 2 : 1,
+              isHigh ? 2 : 1,
+              pal.mature,
+              t > 0.8 ? pal.highLight : pal.base,
+              spec.flexibility,
+              rng
+            );
+          }
+        }
+      } else if (spec.leafShape === 'whorl_pagoda') {
+        // 宝塔草 (Limnophila sessiliflora): horizontal tiered pagoda rings of Y-forked feathery segments
+        const whorlSegs = isHigh ? spec.whorlCount : 5;
+        for (let w = 0; w < whorlSegs; w++) {
+          const yaw = baseYaw + (w / whorlSegs) * Math.PI * 2;
+          const dir = new THREE.Vector3(
+            Math.cos(yaw),
+            n === nodes ? 0.55 : 0.12,
+            Math.sin(yaw)
+          ).normalize();
+          addDichotomousThallus(
+            mb,
+            node,
+            dir,
+            tang,
+            spec.leafLength * 0.56 * tierScale,
+            0.024,
+            isHigh ? 2 : 1,
+            isHigh ? 2 : 1,
+            pal.mature,
+            t > 0.82 ? pal.highLight : pal.base,
+            spec.flexibility,
+            rng
+          );
+        }
+      } else {
+        // 羽毛草 (Myriophyllum): whorls of 4-5 gracefully drooping herringbone feather leaves
+        const whorlSegs = isHigh ? spec.whorlCount : 3;
+        for (let w = 0; w < whorlSegs; w++) {
+          const yaw = baseYaw + (w / whorlSegs) * Math.PI * 2;
+          const fwd = new THREE.Vector3(
+            Math.cos(yaw),
+            n === nodes ? 0.48 : 0.18,
+            Math.sin(yaw)
+          ).normalize();
+          addSculptedLeaf(mb, {
+            origin: node,
+            forward: fwd,
+            up: tang,
+            length: spec.leafLength * tierScale,
+            width: spec.leafWidth * tierScale,
+            cols: 2,
+            rows: isHigh ? 6 : 3,
+            profile: 'serrated',
+            curvature: spec.leafCurvature,
+            cupDepth: 0.06,
+            waveAmp: 0.1,
+            waveFreq: 3,
+            twistRad: (rng() - 0.5) * 0.2,
+            serration: 0.92,
+            bullate: 0,
+            baseColor: pal.mature,
+            tipColor: t > 0.82 ? pal.highLight : pal.base,
+            veinColor: pal.stem,
+            variegation: 'none',
+            leafSeed: s * 9 + n + w,
+            normHeightBase: t * 0.9,
+            normHeightSpan: 0.1,
+            apicalFactor: Math.pow(t, 1.4),
+            flexibility: spec.flexibility,
+            thinness: 0.95,
+          });
+        }
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * 8. RIBBON & HELICAL CORKSCREW BLADE BUILDER (Vallisneria spiralis & Corkscrew)
+ * ========================================================================== */
+function buildRibbonBlade(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLodLevel): void {
+  const rng = createRng(spec.seed);
+  const pal = buildPalette(spec);
+  const isHigh = lod === 'high';
+  const isCorkscrew = spec.leafShape === 'ribbon_corkscrew';
+
+  const bladeCount = isHigh ? spec.stemCount : Math.max(5, Math.round(spec.stemCount * 0.55));
+  const segs = isHigh ? (isCorkscrew ? 24 : 13) : isCorkscrew ? 12 : 6;
+  const cols = isHigh ? 2 : 1;
+  const stride = cols + 1;
+
+  for (let b = 0; b < bladeCount; b++) {
+    const az = (b / bladeCount) * Math.PI * 2 + (rng() - 0.5) * 0.35;
+    const r0 = Math.sqrt(rng()) * spec.clumpRadius * 0.34;
+    const bx = Math.cos(az) * r0;
+    const bz = Math.sin(az) * r0;
+
+    const bladeH = spec.leafLength * (0.72 + 0.4 * ((b * 0.618 + rng() * 0.2) % 1));
+    const leanAmt = spec.leafCurvature * (0.28 + 0.55 * (b / bladeCount));
+    const dirX = Math.cos(az);
+    const dirZ = Math.sin(az);
+    const perpX = -dirZ;
+    const perpZ = dirX;
+
+    const twistTurns = isCorkscrew ? spec.leafTwist * (0.85 + 0.3 * rng()) : spec.leafTwist * 0.25;
+    const twistSign = b % 2 === 0 ? 1 : -1;
+    const initYaw = rng() * Math.PI;
+
+    const gridPos: THREE.Vector3[] = [];
+    const cTmp: ColorTriple = { r: 0, g: 0, b: 0 };
+    const gridCol: ColorTriple[] = [];
+
+    for (let s = 0; s <= segs; s++) {
+      const v = s / segs;
+      const reach = bladeH * leanAmt * v * v * 0.55 + Math.sin(v * Math.PI * 2.2 + b) * 0.03 * v;
+      const cy = bladeH * v * (1 - 0.1 * leanAmt * v * v);
+      const cx = bx + dirX * reach;
+      const cz = bz + dirZ * reach;
+
+      // Helical rotation angle around ascending blade spine
+      const phi = initYaw + twistSign * twistTurns * Math.PI * 2 * v;
+      const cosP = Math.cos(phi);
+      const sinP = Math.sin(phi);
+      const wx = perpX * cosP + dirX * sinP;
+      const wz = perpZ * cosP + dirZ * sinP;
+
+      const taper = v < 0.85 ? 0.82 + 0.18 * Math.sin((v / 0.85) * Math.PI * 0.5) : 1 - ((v - 0.85) / 0.15) * 0.88;
+      const halfW = 0.5 * spec.leafWidth * taper;
+
+      mixColor(pal.stem, pal.base, Math.min(1, v * 1.4), cTmp);
+      if (v > 0.68) {
+        mixColor(cTmp, pal.highLight, ((v - 0.68) / 0.32) * 0.45, cTmp);
+      }
+
+      for (let c = 0; c <= cols; c++) {
+        const u = c / cols;
+        const uSign = u * 2 - 1;
+        // Longitudinal ribbon venation shading
+        const veinFactor = cols === 2 && c === 1 ? 0.88 : 1.04;
+        gridPos.push(new THREE.Vector3(cx + wx * uSign * halfW, cy, cz + wz * uSign * halfW));
+        gridCol.push({
+          r: clamp(cTmp.r * veinFactor, 0, 1),
+          g: clamp(cTmp.g * veinFactor, 0, 1),
+          b: clamp(cTmp.b * veinFactor, 0, 1),
+        });
+      }
+    }
+
+    const baseVert = mb.vertexCount;
+    const dU = new THREE.Vector3();
+    const dV = new THREE.Vector3();
+    const nrm = new THREE.Vector3();
+
+    for (let s = 0; s <= segs; s++) {
+      const sPrev = Math.max(0, s - 1);
+      const sNext = Math.min(segs, s + 1);
+      const v = s / segs;
+      for (let c = 0; c <= cols; c++) {
+        const cPrev = Math.max(0, c - 1);
+        const cNext = Math.min(cols, c + 1);
+        dU.subVectors(gridPos[s * stride + cNext], gridPos[s * stride + cPrev]);
+        dV.subVectors(gridPos[sNext * stride + c], gridPos[sPrev * stride + c]);
+        nrm.crossVectors(dU, dV);
+        if (nrm.lengthSq() < 1e-12) nrm.set(0, 1, 0);
+        else nrm.normalize();
+
+        const idx = s * stride + c;
+        const p = gridPos[idx];
+        const col = gridCol[idx];
+        mb.pushVertex(
+          p.x,
+          p.y,
+          p.z,
+          nrm.x,
+          nrm.y,
+          nrm.z,
+          c / cols,
+          v,
+          col.r,
+          col.g,
+          col.b,
+          v,
+          0.92,
+          v,
+          spec.flexibility
+        );
+      }
+    }
+
+    for (let s = 0; s < segs; s++) {
+      const r0 = baseVert + s * stride;
+      const r1 = baseVert + (s + 1) * stride;
+      for (let c = 0; c < cols; c++) {
+        mb.pushQuad(r0 + c, r0 + c + 1, r1 + c + 1, r1 + c);
+      }
+    }
+  }
+}
+
+/* ============================================================================
+ * PUBLIC CACHE & ENTRY POINT
+ * ========================================================================== */
+const GEOMETRY_CACHE = new Map<string, PlantGeometryPair>();
+
+export function buildSpeciesGeometryLod(
+  spec: PlantBotanicalSpec,
+  lod: PlantLodLevel
+): THREE.BufferGeometry {
+  const mb = new MeshBuilder();
+  switch (spec.archetype) {
+    case 'creeping_carpet':
+      buildCreepingCarpet(mb, spec, lod);
+      break;
+    case 'grass_tuft':
+      buildGrassTuft(mb, spec, lod);
+      break;
+    case 'moss_cushion':
+      buildMossCushion(mb, spec, lod);
+      break;
+    case 'rhizome_epiphyte':
+      buildRhizomeEpiphyte(mb, spec, lod);
+      break;
+    case 'rosette_crown':
+      buildRosetteCrown(mb, spec, lod);
+      break;
+    case 'whorled_stem':
+      buildWhorledStem(mb, spec, lod);
+      break;
+    case 'feathery_whorl':
+      buildFeatheryWhorl(mb, spec, lod);
+      break;
+    case 'ribbon_blade':
+      buildRibbonBlade(mb, spec, lod);
+      break;
+  }
+  return mb.toBufferGeometry();
+}
+
+export function getOrCreateSpeciesGeometries(spec: PlantBotanicalSpec): PlantGeometryPair {
+  const cached = GEOMETRY_CACHE.get(spec.id);
+  if (cached) return cached;
+
+  const high = buildSpeciesGeometryLod(spec, 'high');
+  const low = buildSpeciesGeometryLod(spec, 'low');
+  const boundingRadius = Math.max(
+    high.boundingSphere?.radius ?? spec.maxHeight,
+    spec.clumpRadius,
+    0.25
+  );
+  const pair: PlantGeometryPair = { high, low, boundingRadius };
+  GEOMETRY_CACHE.set(spec.id, pair);
+  return pair;
+}
+
+export function disposeAllPlantGeometries(): void {
+  for (const pair of GEOMETRY_CACHE.values()) {
+    pair.high.dispose();
+    pair.low.dispose();
+  }
+  GEOMETRY_CACHE.clear();
+}

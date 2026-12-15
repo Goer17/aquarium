@@ -1,0 +1,119 @@
+import './styles/main.css';
+import { AquariumApp } from './core/AquariumApp';
+import { EnvironmentManager } from './environment';
+import { FaunaManager } from './fauna';
+import { HardscapeManager } from './hardscape';
+import { PlantManager } from './plants';
+import { TankManager } from './tank';
+import { DEFAULT_TANK_PRESET_ID } from './types/aquarium';
+import { UIManager } from './ui';
+
+function bootstrap(): void {
+  const canvasContainer = document.getElementById('canvas-container');
+  const uiRoot = document.getElementById('ui-root');
+
+  if (!canvasContainer || !uiRoot) {
+    throw new Error('Missing #canvas-container or #ui-root mount elements in index.html');
+  }
+
+  // 1. Core 3D Engine, WebGLRenderer, Studio PMREM & Interactive Viewport
+  const app = new AquariumApp(canvasContainer, uiRoot);
+
+  // 2. Domain Subsystems wired against shared AquariumContext
+  const tank = new TankManager(app.context, DEFAULT_TANK_PRESET_ID);
+  const initialSpec = tank.getSpec();
+  const environment = new EnvironmentManager(app.context, initialSpec);
+  const hardscape = new HardscapeManager(app.context, initialSpec);
+  const plants = new PlantManager(app.context, initialSpec);
+  const fauna = new FaunaManager(app.context);
+
+  // 3. Studio UI with 34 Hardscape, 54 Plants, 69 Fauna & Full Parameter Controls
+  const ui = new UIManager({
+    container: uiRoot,
+    hardscapeCatalog: hardscape.getCatalog(),
+    plantCatalog: plants.getCatalog(),
+    faunaCatalog: fauna.getCatalog(),
+    initialTankPreset: initialSpec.id,
+    initialBackdrop: tank.getBackdropMode(),
+    initialSubstrate: hardscape.getSubstrateType(),
+    initialMainLight: environment.getMainLightConfig(),
+    initialSpotlights: environment.getSpotlights(),
+
+    // Top Header & Mode Bar
+    onAppModeChange: (mode) => app.setAppMode(mode),
+    onToggleWater: (targetFilled) => {
+      if (typeof targetFilled === 'boolean') {
+        app.setWaterFilled(targetFilled);
+      } else {
+        app.toggleWaterFill();
+      }
+    },
+    onTimeAccelerationChange: (speed) => app.setTimeAcceleration(speed),
+    onCameraPresetChange: (preset) => app.setCameraPreset(preset),
+    onLoadShowcase: () => app.loadShowcaseAquascape(),
+    onResetTank: () => app.clearTank(),
+
+    // Bottom Floating Editing Toolbar
+    onToolModeChange: (tool) => app.setToolMode(tool),
+    onShovelConfigChange: (config) => app.setShovelConfig(config),
+    onApplySlopePreset: (preset) => app.applySlopePreset(preset),
+    onDeleteSelected: () => {
+      app.deleteSelected();
+    },
+    onUndo: () => app.undo(),
+    onRedo: () => app.redo(),
+
+    // Tank & Backdrop
+    onTankPresetChange: (presetId) => app.setTankPreset(presetId),
+    onBackdropChange: (mode, customFile) => {
+      void app.setBackdrop(mode, customFile);
+    },
+
+    // Substrate
+    onSubstrateChange: (substrateId) => app.setSubstrateType(substrateId),
+
+    // Hardscape & Plants Catalog Placement / Drop / GLTF Upload
+    onSelectCatalogItem: (item, options) => app.selectCatalogItem(item, options),
+    onQuickDropHardscape: (assetId) => {
+      app.quickDropHardscape(assetId);
+    },
+    onImportCustomModel: (file) => {
+      void app.importCustomModel(file);
+    },
+    onPlantBrushConfigChange: (config) => app.setPlantBrushConfig(config),
+
+    // Fauna (69 species)
+    onSpawnFauna: (speciesId, count) => app.spawnFauna(speciesId, count),
+    onRemoveFaunaSpecies: (speciesId) => app.removeFaunaSpecies(speciesId),
+    onClearFauna: () => app.clearAllFauna(),
+
+    // Lighting & Water Atmosphere
+    onMainLightChange: (patch) => app.updateMainLight(patch),
+    onAddSpotlight: () => app.addSpotlight() ?? undefined,
+    onUpdateSpotlight: (id, patch) => app.updateSpotlight(id, patch),
+    onRemoveSpotlight: (id) => app.removeSpotlight(id),
+    onAtmosphereChange: (opts) => app.setAtmosphere(opts),
+  });
+
+  // 4. Attach all 6 modules, build initial Showcase Nature Aquarium & start 60 FPS loop
+  app.attachModules({
+    tank,
+    environment,
+    hardscape,
+    plants,
+    fauna,
+    ui,
+  });
+
+  app.loadShowcaseAquascape();
+  app.start();
+
+  // Expose app handle on window for diagnostics & QA verification
+  (window as unknown as { __AQUARIUM_APP__?: AquariumApp }).__AQUARIUM_APP__ = app;
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrap);
+} else {
+  bootstrap();
+}

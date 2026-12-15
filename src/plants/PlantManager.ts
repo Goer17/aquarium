@@ -1,0 +1,1441 @@
+import * as THREE from 'three';
+import {
+  DEFAULT_TANK_PRESET_ID,
+  TANK_PRESETS,
+  type AquariumContext,
+  type GlueAnchor,
+  type HardscapeObstacle,
+  type IPlantModule,
+  type PlacedPlant,
+  type PlantSpeciesDef,
+  type TankSpec,
+  type WaterState,
+} from '../types/aquarium';
+import {
+  PLANT_CATALOG,
+  getPlantSpeciesById,
+  type PlantBotanicalSpec,
+} from './PlantCatalog';
+import {
+  disposeAllPlantGeometries,
+  getOrCreateSpeciesGeometries,
+  type PlantGeometryPair,
+  type PlantLodLevel,
+} from './PlantGeometryBuilder';
+import {
+  createPlantGlobalUniforms,
+  createSharedPlantDepthMaterial,
+  createSpeciesPlantMaterial,
+  syncPlantGlobalUniforms,
+  type PlantGlobalUniforms,
+} from './PlantMaterial';
+
+interface InternalPlantRecord extends PlacedPlant {
+  spec: PlantBotanicalSpec;
+  colorFactor: number;
+  /** Random wave phase 0..2PI */
+  phase: number;
+  /** Accumulated runner reproduction progress 0..1+ */
+  runnerEnergy: number;
+  /** True once surrounding substrate within spreadRadius is saturated */
+  runnerSaturated: boolean;
+  /** Cooldown timer before re-checking saturation */
+  saturationCooldown: number;
+  /** Last assigned LOD ('high' | 'low') for hysteresis stability */
+  currentLod: PlantLodLevel;
+  /** Cached orientation normal in world space */
+  worldNormal: THREE.Vector3;
+  /** Cached vertical elongation multiplier */
+  heightGrowthMul: number;
+  /** Cached horizontal bushiness multiplier */
+  bushGrowthMul: number;
+  /** Cached water-surface draping bend 0..1 */
+  surfaceBend: number;
+  /** Original placement scale & tank span for non-destructive proportional nano-tank resizing */
+  originScale: number;
+  originTankSpan: number;
+  normX: number;
+  normZ: number;
+}
+
+interface InstancedLodSlot {
+  mesh: THREE.InstancedMesh;
+  wrapperGeo: THREE.BufferGeometry;
+  stateAttr: THREE.InstancedBufferAttribute;
+  capacity: number;
+  instanceUids: string[];
+}
+
+interface SpeciesBatch {
+  spec: PlantBotanicalSpec;
+  geoPair: PlantGeometryPair;
+  material: THREE.MeshStandardMaterial;
+  high: InstancedLodSlot;
+  low: InstancedLodSlot;
+  records: InternalPlantRecord[];
+  dirty: boolean;
+}
+
+const WORLD_UP = new THREE.Vector3(0, 1, 0);
+const FALLBACK_WATER_STATE: WaterState = {
+  filled: false,
+  levelRatio: 0,
+  fillProgress: 0,
+  waterSurfaceY: 0,
+  maxWaterY: 3.52,
+  flowStrength: 1.0,
+  causticsIntensity: 1.0,
+  tyndallIntensity: 1.0,
+};
+
+function isAquariumContext(obj: unknown): obj is AquariumContext {
+  return (
+    typeof obj === 'object' &&
+    obj !== null &&
+    'scene' in obj &&
+    'getTankDimensions' in obj
+  );
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+/**
+ * Lightweight BufferGeometry wrapper sharing base vertex attributes while owning its own
+ * per-mesh aInstanceState InstancedBufferAttribute (zero vertex buffer duplication).
+ */
+function createInstancedGeometryWrapper(
+  sharedBase: THREE.BufferGeometry,
+  capacity: number
+): { wrapperGeo: THREE.BufferGeometry; stateAttr: THREE.InstancedBufferAttribute } {
+  const wrapperGeo = new THREE.BufferGeometry();
+  for (const name of Object.keys(sharedBase.attributes)) {
+    wrapperGeo.setAttribute(name, sharedBase.attributes[name]);
+  }
+  if (sharedBase.index) {
+    wrapperGeo.setIndex(sharedBase.index);
+  }
+  wrapperGeo.boundingBox = sharedBase.boundingBox ? sharedBase.boundingBox.clone() : null;
+  wrapperGeo.boundingSphere = sharedBase.boundingSphere
+    ? sharedBase.boundingSphere.clone()
+    : null;
+
+  const stateArray = new Float32Array(capacity * 4);
+  const stateAttr = new THREE.InstancedBufferAttribute(stateArray, 4);
+  stateAttr.setUsage(THREE.DynamicDrawUsage);
+  wrapperGeo.setAttribute('aInstanceState', stateAttr);
+
+  return { wrapperGeo, stateAttr };
+}
+
+export class PlantManager implements IPlantModule {
+  public readonly group: THREE.Group;
+
+  private ctx: AquariumContext | null = null;
+  private tankSpec: TankSpec;
+  private readonly globals: PlantGlobalUniforms;
+  private readonly sharedDepthMaterial: THREE.MeshDepthMaterial;
+
+  private readonly batches = new Map<string, SpeciesBatch>();
+  private readonly plantsByUid = new Map<string, InternalPlantRecord>();
+  private readonly orderedPlants: InternalPlantRecord[] = [];
+
+  /** Fast 2D spatial hash cell -> substrate plant records for O(1) runner collision checks */
+  private readonly spatialGrid = new Map<number, InternalPlantRecord[]>();
+  private readonly gridCellSize = 0.35;
+
+  private timeAcceleration = 0;
+  private uidCounter = 1;
+  private selectedUid: string | null = null;
+  private hoveredUid: string | null = null;
+
+  private readonly lastLodCameraPos = new THREE.Vector3(Infinity, Infinity, Infinity);
+  private substratePollCursor = 0;
+
+  // Reusable scratch math objects (zero per-frame heap allocations)
+  private readonly _tmpPos = new THREE.Vector3();
+  private readonly _tmpNormal = new THREE.Vector3();
+  private readonly _tmpAlignUp = new THREE.Vector3();
+  private readonly _tmpScale = new THREE.Vector3();
+  private readonly _tmpQuatAlign = new THREE.Quaternion();
+  private readonly _tmpQuatSpin = new THREE.Quaternion();
+  private readonly _tmpQuatFinal = new THREE.Quaternion();
+  private readonly _tmpMat4 = new THREE.Matrix4();
+  private readonly _tmpInvMat4 = new THREE.Matrix4();
+  private readonly _tmpCandidate = new THREE.Vector3();
+
+  constructor(
+    contextOrScene?: AquariumContext | THREE.Scene,
+    initialSpec?: TankSpec
+  ) {
+    this.group = new THREE.Group();
+    this.group.name = 'AquaticPlantsGroup';
+
+    this.globals = createPlantGlobalUniforms();
+    this.sharedDepthMaterial = createSharedPlantDepthMaterial(this.globals);
+
+    if (isAquariumContext(contextOrScene)) {
+      this.ctx = contextOrScene;
+      this.tankSpec = initialSpec ?? contextOrScene.getTankDimensions();
+      contextOrScene.scene.add(this.group);
+    } else {
+      this.tankSpec = initialSpec ?? TANK_PRESETS[DEFAULT_TANK_PRESET_ID];
+      if (contextOrScene instanceof THREE.Scene) {
+        contextOrScene.add(this.group);
+      }
+    }
+  }
+
+  public setContext(ctx: AquariumContext): void {
+    this.ctx = ctx;
+    this.tankSpec = ctx.getTankDimensions();
+    if (!this.group.parent) {
+      ctx.scene.add(this.group);
+    }
+    this.onSubstrateChanged();
+  }
+
+  public getCatalog(): PlantSpeciesDef[] {
+    return PLANT_CATALOG;
+  }
+
+  public getBotanicalCatalog(): PlantBotanicalSpec[] {
+    return PLANT_CATALOG;
+  }
+
+  public getSpeciesDef(speciesId: string): PlantBotanicalSpec | undefined {
+    return getPlantSpeciesById(speciesId);
+  }
+
+  /**
+   * Utility helper to construct a parent-local GlueAnchor from a world-space raycast hit on hardscape.
+   */
+  public createGlueAnchor(
+    parentHardscapeId: string,
+    worldPoint: THREE.Vector3,
+    worldNormal: THREE.Vector3
+  ): GlueAnchor | null {
+    const parentObj = this.findHardscapeObject(parentHardscapeId);
+    if (!parentObj) {
+      return {
+        parentHardscapeId,
+        localPosition: worldPoint.clone(),
+        localNormal: worldNormal.clone().normalize(),
+      };
+    }
+    parentObj.updateWorldMatrix(true, false);
+    this._tmpInvMat4.copy(parentObj.matrixWorld).invert();
+    const localPosition = worldPoint.clone().applyMatrix4(this._tmpInvMat4);
+    const localNormal = worldNormal
+      .clone()
+      .transformDirection(this._tmpInvMat4)
+      .normalize();
+    return {
+      parentHardscapeId,
+      localPosition,
+      localNormal,
+    };
+  }
+
+  public addPlant(
+    speciesId: string,
+    position: THREE.Vector3,
+    options?: {
+      glueAnchor?: GlueAnchor;
+      normal?: THREE.Vector3;
+      scale?: number;
+      rotationY?: number;
+      maturity?: number;
+      colorFactor?: number;
+      isRunnerChild?: boolean;
+      uid?: string;
+    }
+  ): PlacedPlant | null {
+    const spec = getPlantSpeciesById(speciesId);
+    if (!spec) return null;
+
+    const uid = options?.uid ?? `plant_${spec.id}_${this.uidCounter++}`;
+    if (this.plantsByUid.has(uid)) {
+      this.removePlant(uid);
+    }
+
+    const pos = position.clone();
+    const worldNormal = options?.normal
+      ? options.normal.clone().normalize()
+      : new THREE.Vector3(0, 1, 0);
+
+    let glueAnchor: GlueAnchor | undefined;
+    if (options?.glueAnchor) {
+      glueAnchor = {
+        parentHardscapeId: options.glueAnchor.parentHardscapeId,
+        localPosition: options.glueAnchor.localPosition.clone(),
+        localNormal: options.glueAnchor.localNormal.clone().normalize(),
+      };
+      this.syncGluedWorldPose(glueAnchor, pos, worldNormal);
+    } else {
+      const margin = this.getWallMargin(spec);
+      const halfW = Math.max(0.1, this.tankSpec.width * 0.5 - margin);
+      const halfD = Math.max(0.1, this.tankSpec.depth * 0.5 - margin);
+      pos.x = clamp(pos.x, -halfW, halfW);
+      pos.z = clamp(pos.z, -halfD, halfD);
+      pos.y = this.sampleSubstrateY(pos.x, pos.z);
+      this.sampleSubstrateNormal(pos.x, pos.z, worldNormal);
+    }
+
+    const defaultMaturity = options?.isRunnerChild ? 0.2 : 0.72;
+    const maturity = clamp(options?.maturity ?? defaultMaturity, 0.12, 2.0);
+    const tankSpan = Math.min(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height);
+    const maxTankScale = this.computeMaxTankFitScale(spec, this.tankSpec);
+    const baseScale = clamp(
+      Math.min(options?.scale ?? (0.88 + Math.random() * 0.24), maxTankScale),
+      0.18,
+      3.5
+    );
+    const rotationY = options?.rotationY ?? Math.random() * Math.PI * 2;
+
+    if (!glueAnchor) {
+      const margin = this.getWallMargin(spec, baseScale);
+      const halfW = Math.max(0.06, this.tankSpec.width * 0.5 - margin);
+      const halfD = Math.max(0.06, this.tankSpec.depth * 0.5 - margin);
+      pos.x = clamp(pos.x, -halfW, halfW);
+      pos.z = clamp(pos.z, -halfD, halfD);
+      pos.y = this.sampleSubstrateY(pos.x, pos.z);
+      this.sampleSubstrateNormal(pos.x, pos.z, worldNormal);
+    }
+
+    // Initial colorFactor reflects species innate coloration + optional override
+    const initialFlush =
+      options?.colorFactor ??
+      (spec.reddeningSensitivity > 0.75 ? 0.36 : spec.reddeningSensitivity * 0.22);
+
+    const record: InternalPlantRecord = {
+      uid,
+      speciesId: spec.id,
+      category: spec.category,
+      position: pos,
+      normal: worldNormal.clone(),
+      rotationY,
+      scale: baseScale,
+      maturity,
+      colorFactor: clamp(initialFlush, 0, 1),
+      glueAnchor,
+      isRunnerChild: options?.isRunnerChild ?? false,
+      spec,
+      phase: Math.random() * Math.PI * 2,
+      runnerEnergy: Math.random() * 0.35,
+      runnerSaturated: false,
+      saturationCooldown: 0,
+      currentLod: 'high',
+      worldNormal,
+      heightGrowthMul: 1,
+      bushGrowthMul: 1,
+      surfaceBend: 0,
+      originScale: baseScale,
+      originTankSpan: Math.max(1.0, tankSpan),
+      normX: clamp(pos.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96),
+      normZ: clamp(pos.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96),
+    };
+
+    this.computeGrowthMultipliers(record);
+
+    const batch = this.getOrCreateBatch(spec);
+    batch.records.push(record);
+    batch.dirty = true;
+
+    this.plantsByUid.set(uid, record);
+    this.orderedPlants.push(record);
+
+    if (!record.glueAnchor) {
+      this.insertIntoSpatialGrid(record);
+    }
+
+    return record;
+  }
+
+  /**
+   * Multi-clump brush planting for lush carpet patches or background stem groups.
+   */
+  public plantBrush(
+    speciesId: string,
+    center: THREE.Vector3,
+    count?: number,
+    radius?: number
+  ): PlacedPlant[] {
+    const spec = getPlantSpeciesById(speciesId);
+    if (!spec) return [];
+
+    const clumpCount = clamp(
+      count ?? (spec.category === 'foreground' ? 5 : 3),
+      1,
+      24
+    );
+    const brushRadius =
+      radius ??
+      (spec.category === 'foreground'
+        ? Math.max(0.32, spec.spreadRadius * 1.25)
+        : Math.max(0.42, spec.clumpRadius * 1.15));
+
+    const planted: PlacedPlant[] = [];
+    const goldenAngle = 2.39996323;
+    const obstacles = this.ctx ? this.ctx.getHardscapeObstacles() : [];
+
+    for (let i = 0; i < clumpCount; i++) {
+      let px = center.x;
+      let pz = center.z;
+
+      if (i > 0) {
+        const frac = Math.sqrt(i / clumpCount);
+        const angle = i * goldenAngle + (Math.random() - 0.5) * 0.45;
+        const dist = brushRadius * frac * (0.75 + 0.35 * Math.random());
+        px = center.x + Math.cos(angle) * dist;
+        pz = center.z + Math.sin(angle) * dist;
+      }
+
+      const margin = this.getWallMargin(spec);
+      const halfW = this.tankSpec.width * 0.5 - margin;
+      const halfD = this.tankSpec.depth * 0.5 - margin;
+      if (Math.abs(px) > halfW || Math.abs(pz) > halfD) {
+        if (i === 0) {
+          px = clamp(px, -halfW, halfW);
+          pz = clamp(pz, -halfD, halfD);
+        } else {
+          continue;
+        }
+      }
+
+      const py = this.sampleSubstrateY(px, pz);
+      if (i > 0 && this.isBlockedByHardscapeBase(px, py, pz, spec.clumpRadius * 0.35, obstacles)) {
+        continue;
+      }
+
+      const created = this.addPlant(spec.id, new THREE.Vector3(px, py, pz), {
+        scale: 0.86 + Math.random() * 0.28,
+        rotationY: Math.random() * Math.PI * 2,
+        maturity: 0.65 + Math.random() * 0.22,
+      });
+      if (created) planted.push(created);
+    }
+
+    return planted;
+  }
+
+  public removePlant(uid: string): boolean {
+    const rec = this.plantsByUid.get(uid);
+    if (!rec) return false;
+
+    this.plantsByUid.delete(uid);
+
+    const ordIdx = this.orderedPlants.indexOf(rec);
+    if (ordIdx !== -1) {
+      this.orderedPlants.splice(ordIdx, 1);
+    }
+
+    if (!rec.glueAnchor) {
+      this.removeFromSpatialGrid(rec);
+    }
+
+    const batch = this.batches.get(rec.speciesId);
+    if (batch) {
+      const bIdx = batch.records.indexOf(rec);
+      if (bIdx !== -1) {
+        batch.records.splice(bIdx, 1);
+      }
+      batch.dirty = true;
+    }
+
+    if (this.selectedUid === uid) this.selectedUid = null;
+    if (this.hoveredUid === uid) this.hoveredUid = null;
+
+    return true;
+  }
+
+  public getPlacedPlants(): PlacedPlant[] {
+    return this.orderedPlants;
+  }
+
+  public getPlantById(uid: string): PlacedPlant | undefined {
+    return this.plantsByUid.get(uid);
+  }
+
+  public updatePlantTransform(
+    uid: string,
+    transform: {
+      position?: THREE.Vector3;
+      rotationY?: number;
+      scale?: number;
+      glueAnchor?: GlueAnchor | null;
+      normal?: THREE.Vector3;
+    }
+  ): void {
+    const rec = this.plantsByUid.get(uid);
+    if (!rec) return;
+
+    const wasSubstrate = !rec.glueAnchor;
+    if (wasSubstrate && (transform.position || transform.glueAnchor)) {
+      this.removeFromSpatialGrid(rec);
+    }
+
+    if (transform.glueAnchor === null) {
+      rec.glueAnchor = undefined;
+    } else if (transform.glueAnchor !== undefined) {
+      rec.glueAnchor = {
+        parentHardscapeId: transform.glueAnchor.parentHardscapeId,
+        localPosition: transform.glueAnchor.localPosition.clone(),
+        localNormal: transform.glueAnchor.localNormal.clone().normalize(),
+      };
+    }
+
+    if (transform.position) {
+      rec.position.copy(transform.position);
+      if (!rec.glueAnchor) {
+        const margin = this.getWallMargin(rec.spec);
+        const halfW = Math.max(0.1, this.tankSpec.width * 0.5 - margin);
+        const halfD = Math.max(0.1, this.tankSpec.depth * 0.5 - margin);
+        rec.position.x = clamp(rec.position.x, -halfW, halfW);
+        rec.position.z = clamp(rec.position.z, -halfD, halfD);
+        rec.position.y = this.sampleSubstrateY(rec.position.x, rec.position.z);
+        this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
+        rec.normal = rec.worldNormal.clone();
+      }
+    }
+
+    if (transform.normal) {
+      rec.worldNormal.copy(transform.normal).normalize();
+      rec.normal = rec.worldNormal.clone();
+    }
+
+    if (rec.glueAnchor) {
+      this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal);
+      rec.normal = rec.worldNormal.clone();
+    } else if (wasSubstrate && transform.position) {
+      this.insertIntoSpatialGrid(rec);
+    } else if (!wasSubstrate && !rec.glueAnchor) {
+      this.insertIntoSpatialGrid(rec);
+    }
+
+    if (transform.rotationY !== undefined) {
+      rec.rotationY = transform.rotationY;
+    }
+    if (transform.scale !== undefined) {
+      rec.scale = clamp(transform.scale, 0.18, 4.0);
+      rec.originScale = rec.scale;
+      rec.originTankSpan = Math.max(
+        1.0,
+        Math.min(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height)
+      );
+    }
+
+    if (transform.position && !rec.glueAnchor) {
+      const margin = this.getWallMargin(rec.spec, rec.scale);
+      const halfW = Math.max(0.06, this.tankSpec.width * 0.5 - margin);
+      const halfD = Math.max(0.06, this.tankSpec.depth * 0.5 - margin);
+      rec.position.x = clamp(rec.position.x, -halfW, halfW);
+      rec.position.z = clamp(rec.position.z, -halfD, halfD);
+      rec.position.y = this.sampleSubstrateY(rec.position.x, rec.position.z);
+      rec.normX = clamp(rec.position.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96);
+      rec.normZ = clamp(rec.position.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96);
+    }
+
+    this.computeGrowthMultipliers(rec);
+    const batch = this.batches.get(rec.speciesId);
+    if (batch) batch.dirty = true;
+  }
+
+  public setSelectedPlant(uid: string | null): void {
+    if (this.selectedUid === uid) return;
+    const prev = this.selectedUid ? this.plantsByUid.get(this.selectedUid) : undefined;
+    const next = uid ? this.plantsByUid.get(uid) : undefined;
+    this.selectedUid = uid;
+    if (prev) {
+      const b = this.batches.get(prev.speciesId);
+      if (b) b.dirty = true;
+    }
+    if (next) {
+      const b = this.batches.get(next.speciesId);
+      if (b) b.dirty = true;
+    }
+  }
+
+  public setHoveredPlant(uid: string | null): void {
+    if (this.hoveredUid === uid) return;
+    const prev = this.hoveredUid ? this.plantsByUid.get(this.hoveredUid) : undefined;
+    const next = uid ? this.plantsByUid.get(uid) : undefined;
+    this.hoveredUid = uid;
+    if (prev) {
+      const b = this.batches.get(prev.speciesId);
+      if (b) b.dirty = true;
+    }
+    if (next) {
+      const b = this.batches.get(next.speciesId);
+      if (b) b.dirty = true;
+    }
+  }
+
+  /**
+   * Resolves a Three.js Raycaster intersection against any PlantManager InstancedMesh into its PlacedPlant.
+   */
+  public resolveRaycastHit(hit: THREE.Intersection): PlacedPlant | null {
+    if (hit.instanceId === undefined) return null;
+    const ud = hit.object.userData as {
+      isPlantInstancedMesh?: boolean;
+      instanceUids?: string[];
+    };
+    if (!ud?.isPlantInstancedMesh || !ud.instanceUids) return null;
+    const uid = ud.instanceUids[hit.instanceId];
+    return uid ? this.plantsByUid.get(uid) ?? null : null;
+  }
+
+  /**
+   * Raycasts against all placed plants (combining exact mesh hits with generous clump-volume fallback for fine grass/moss).
+   */
+  public pickPlant(
+    raycaster: THREE.Raycaster
+  ): { plant: PlacedPlant; point: THREE.Vector3; distance: number } | null {
+    // Ensure dirty batches are flushed before raycasting
+    this.flushDirtyBatches();
+
+    const hits = raycaster.intersectObject(this.group, true);
+    for (const hit of hits) {
+      const plant = this.resolveRaycastHit(hit);
+      if (plant) {
+        return { plant, point: hit.point.clone(), distance: hit.distance };
+      }
+    }
+
+    // Fallback tight bounding-sphere pick for ultra-fine acicular blades (e.g. Eleocharis / Wallichii)
+    let bestPlant: InternalPlantRecord | null = null;
+    let bestDist = Infinity;
+    const bestPoint = new THREE.Vector3();
+    const sphere = new THREE.Sphere();
+    const hitPt = new THREE.Vector3();
+
+    for (const rec of this.orderedPlants) {
+      const h = rec.spec.maxHeight * 0.45 * rec.scale * rec.heightGrowthMul;
+      sphere.center.copy(rec.position).addScaledVector(rec.worldNormal, h * 0.65);
+      sphere.radius = Math.max(0.11, rec.spec.clumpRadius * 0.55 * rec.scale * rec.bushGrowthMul);
+      if (raycaster.ray.intersectSphere(sphere, hitPt)) {
+        const d = raycaster.ray.origin.distanceTo(hitPt);
+        if (d < bestDist) {
+          bestDist = d;
+          bestPlant = rec;
+          bestPoint.copy(hitPt);
+        }
+      }
+    }
+
+    return bestPlant ? { plant: bestPlant, point: bestPoint, distance: bestDist } : null;
+  }
+
+  /**
+   * Called when substrate terrain is sculpted with the Shovel tool or slope preset.
+   */
+  public onSubstrateChanged(): void {
+    for (const rec of this.orderedPlants) {
+      if (rec.glueAnchor) continue;
+      rec.position.y = this.sampleSubstrateY(rec.position.x, rec.position.z);
+      this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
+      rec.normal = rec.worldNormal.clone();
+      this.computeGrowthMultipliers(rec);
+      const batch = this.batches.get(rec.speciesId);
+      if (batch) batch.dirty = true;
+    }
+  }
+
+  /**
+   * Removes any epiphyte plants bonded onto a deleted rock or driftwood piece.
+   */
+  public onHardscapeRemoved(hardscapeUid: string): void {
+    const toRemove: string[] = [];
+    for (const rec of this.orderedPlants) {
+      if (rec.glueAnchor?.parentHardscapeId === hardscapeUid) {
+        toRemove.push(rec.uid);
+      }
+    }
+    for (const uid of toRemove) {
+      this.removePlant(uid);
+    }
+  }
+
+  public setTimeAcceleration(multiplier: number): void {
+    this.timeAcceleration = Math.max(0, Number.isFinite(multiplier) ? multiplier : 0);
+  }
+
+  public getTimeAcceleration(): number {
+    return this.timeAcceleration;
+  }
+
+  public clearAllPlants(): void {
+    this.plantsByUid.clear();
+    this.orderedPlants.length = 0;
+    this.spatialGrid.clear();
+    this.selectedUid = null;
+    this.hoveredUid = null;
+
+    for (const batch of this.batches.values()) {
+      batch.records.length = 0;
+      batch.high.mesh.count = 0;
+      batch.high.mesh.visible = false;
+      batch.high.instanceUids.length = 0;
+      batch.low.mesh.count = 0;
+      batch.low.mesh.visible = false;
+      batch.low.instanceUids.length = 0;
+      batch.dirty = false;
+    }
+  }
+
+  public onTankChange(spec: TankSpec): void {
+    this.tankSpec = spec;
+    const newSpan = Math.max(
+      1.0,
+      Math.min(spec.width, spec.depth, spec.height)
+    );
+    const waterState = this.ctx ? this.ctx.getWaterState() : FALLBACK_WATER_STATE;
+    syncPlantGlobalUniforms(this.globals, this.globals.uTime.value, waterState, spec);
+
+    for (const rec of this.orderedPlants) {
+      // Proportionally adapt scale across 15..160cm tanks (both glued epiphytes and substrate plants!)
+      const ratio = newSpan / Math.max(1.0, rec.originTankSpan);
+      const maxFitScale = this.computeMaxTankFitScale(rec.spec, spec);
+      rec.scale = clamp(
+        Math.min(rec.originScale * Math.pow(ratio, 0.85), maxFitScale),
+        0.18,
+        2.5
+      );
+
+      if (rec.glueAnchor) {
+        this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal);
+        if (rec.normal) rec.normal.copy(rec.worldNormal);
+      } else {
+        const margin = this.getWallMargin(rec.spec, rec.scale);
+        const halfW = Math.max(0.06, spec.width * 0.5 - margin);
+        const halfD = Math.max(0.06, spec.depth * 0.5 - margin);
+        rec.position.x = clamp(rec.normX * (spec.width * 0.5), -halfW, halfW);
+        rec.position.z = clamp(rec.normZ * (spec.depth * 0.5), -halfD, halfD);
+        rec.position.y = this.sampleSubstrateY(rec.position.x, rec.position.z);
+        this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
+        rec.normal = rec.worldNormal.clone();
+        rec.runnerSaturated = false;
+      }
+
+      this.computeGrowthMultipliers(rec);
+      const batch = this.batches.get(rec.speciesId);
+      if (batch) batch.dirty = true;
+    }
+
+    this.rebuildSpatialGrid();
+  }
+
+  public update(dt: number, elapsed: number): void {
+    const safeDt = clamp(dt, 0, 0.1);
+    const waterState = this.ctx ? this.ctx.getWaterState() : FALLBACK_WATER_STATE;
+    if (this.ctx) {
+      this.tankSpec = this.ctx.getTankDimensions();
+    }
+
+    // 1. Update shared underwater sway, SSS, buoyancy & inner-glass containment uniforms
+    syncPlantGlobalUniforms(this.globals, elapsed, waterState, this.tankSpec);
+
+    // 2. Track glued epiphytes on moving/rotating/physics-settling parent hardscape
+    this.updateGluedAnchors();
+
+    // 3. Auto-follow substrate terrain height in case shovel sculpting occurs without explicit callback
+    this.pollSubstrateHeightsSlice(180);
+
+    // 4. Time-accelerated ecological growth simulation (铺满成坪 + 中景丰满 + 后景长高发色)
+    if (this.timeAcceleration > 0 && safeDt > 0) {
+      this.stepEcologicalGrowth(safeDt, waterState);
+    }
+
+    // 5. Re-evaluate distance LODs when camera moves noticeably
+    if (this.ctx) {
+      const camPos = this.ctx.camera.position;
+      if (camPos.distanceToSquared(this.lastLodCameraPos) > 0.09) {
+        this.lastLodCameraPos.copy(camPos);
+        for (const batch of this.batches.values()) {
+          if (batch.records.length > 0) {
+            batch.dirty = true;
+          }
+        }
+      }
+    }
+
+    // 6. Flush dirty InstancedMesh High/Low LOD buffers
+    this.flushDirtyBatches();
+  }
+
+  public dispose(): void {
+    this.clearAllPlants();
+    for (const batch of this.batches.values()) {
+      this.group.remove(batch.high.mesh);
+      this.group.remove(batch.low.mesh);
+      batch.high.wrapperGeo.dispose();
+      batch.low.wrapperGeo.dispose();
+      batch.high.mesh.dispose();
+      batch.low.mesh.dispose();
+      batch.material.dispose();
+    }
+    this.batches.clear();
+    this.sharedDepthMaterial.dispose();
+    disposeAllPlantGeometries();
+  }
+
+  /* ==========================================================================
+   * INTERNAL: INSTANCED MESH & LOD BATCHING
+   * ======================================================================== */
+  private getOrCreateBatch(spec: PlantBotanicalSpec): SpeciesBatch {
+    const existing = this.batches.get(spec.id);
+    if (existing) return existing;
+
+    const geoPair = getOrCreateSpeciesGeometries(spec);
+    const material = createSpeciesPlantMaterial(spec, this.globals);
+    const initialCap = spec.category === 'foreground' ? 128 : 32;
+
+    const high = this.createLodSlot(spec, geoPair.high, material, 'high', initialCap);
+    const low = this.createLodSlot(spec, geoPair.low, material, 'low', initialCap);
+
+    this.group.add(high.mesh);
+    this.group.add(low.mesh);
+
+    const batch: SpeciesBatch = {
+      spec,
+      geoPair,
+      material,
+      high,
+      low,
+      records: [],
+      dirty: true,
+    };
+    this.batches.set(spec.id, batch);
+    return batch;
+  }
+
+  private createLodSlot(
+    spec: PlantBotanicalSpec,
+    sharedBaseGeo: THREE.BufferGeometry,
+    material: THREE.MeshStandardMaterial,
+    lod: PlantLodLevel,
+    capacity: number
+  ): InstancedLodSlot {
+    const { wrapperGeo, stateAttr } = createInstancedGeometryWrapper(sharedBaseGeo, capacity);
+    const mesh = new THREE.InstancedMesh(wrapperGeo, material, capacity);
+    mesh.name = `PlantInst_${spec.id}_${lod}`;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.count = 0;
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+
+    const castsShadow =
+      lod === 'high' && (spec.category !== 'foreground' || spec.maxHeight > 0.36);
+    mesh.castShadow = castsShadow;
+    mesh.receiveShadow = true;
+    if (castsShadow) {
+      mesh.customDepthMaterial = this.sharedDepthMaterial;
+    }
+
+    // Generous tank-wide bounding sphere so Three.js InstancedMesh.raycast() never rejects outer instances
+    mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 3, 0), 32);
+
+    const instanceUids: string[] = [];
+    mesh.userData = {
+      kind: 'plant',
+      isPlantInstancedMesh: true,
+      speciesId: spec.id,
+      lod,
+      instanceUids,
+      getPlantUid: (instanceId: number) => instanceUids[instanceId],
+    };
+
+    return { mesh, wrapperGeo, stateAttr, capacity, instanceUids };
+  }
+
+  private ensureSlotCapacity(
+    batch: SpeciesBatch,
+    lod: PlantLodLevel,
+    needed: number
+  ): InstancedLodSlot {
+    const current = lod === 'high' ? batch.high : batch.low;
+    if (needed <= current.capacity) return current;
+
+    let newCap = current.capacity;
+    while (newCap < needed) newCap *= 2;
+
+    this.group.remove(current.mesh);
+    current.wrapperGeo.dispose();
+    current.mesh.dispose();
+
+    const baseGeo = lod === 'high' ? batch.geoPair.high : batch.geoPair.low;
+    const replacement = this.createLodSlot(
+      batch.spec,
+      baseGeo,
+      batch.material,
+      lod,
+      newCap
+    );
+    this.group.add(replacement.mesh);
+
+    if (lod === 'high') batch.high = replacement;
+    else batch.low = replacement;
+
+    return replacement;
+  }
+
+  private flushDirtyBatches(): void {
+    const camPos = this.ctx ? this.ctx.camera.position : null;
+    const totalPlants = this.orderedPlants.length;
+
+    // Keep High-LOD active across standard front / top / 45° camera distances; switch distant carpets only when dense
+    const densityFactor = clamp(1 - (totalPlants - 550) / 2400, 0.62, 1.0);
+    const maxDim = Math.max(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height);
+    const baseLodDist = Math.max(15.0, maxDim * 2.35) * densityFactor;
+    const highToLowSq = (baseLodDist + 0.35) * (baseLodDist + 0.35);
+    const lowToHighSq = Math.max(1.5, baseLodDist - 0.35) ** 2;
+
+    for (const batch of this.batches.values()) {
+      if (!batch.dirty) continue;
+      batch.dirty = false;
+
+      const recs = batch.records;
+      if (recs.length === 0) {
+        batch.high.mesh.count = 0;
+        batch.high.mesh.visible = false;
+        batch.high.instanceUids.length = 0;
+        batch.low.mesh.count = 0;
+        batch.low.mesh.visible = false;
+        batch.low.instanceUids.length = 0;
+        continue;
+      }
+
+      let nHigh = 0;
+      let nLow = 0;
+      for (let i = 0; i < recs.length; i++) {
+        const rec = recs[i];
+        if (camPos) {
+          const distSq = camPos.distanceToSquared(rec.position);
+          if (rec.currentLod === 'high' && distSq > highToLowSq) {
+            rec.currentLod = 'low';
+          } else if (rec.currentLod === 'low' && distSq < lowToHighSq) {
+            rec.currentLod = 'high';
+          }
+        } else {
+          rec.currentLod = 'high';
+        }
+
+        // Keep selected/hovered plant always in High-LOD
+        if (rec.uid === this.selectedUid || rec.uid === this.hoveredUid) {
+          rec.currentLod = 'high';
+        }
+
+        if (rec.currentLod === 'high') nHigh++;
+        else nLow++;
+      }
+
+      const highSlot = this.ensureSlotCapacity(batch, 'high', nHigh);
+      const lowSlot = this.ensureSlotCapacity(batch, 'low', nLow);
+
+      highSlot.instanceUids.length = nHigh;
+      lowSlot.instanceUids.length = nLow;
+
+      let hIdx = 0;
+      let lIdx = 0;
+
+      for (let i = 0; i < recs.length; i++) {
+        const rec = recs[i];
+        this.composePlantMatrix(rec, this._tmpMat4);
+        const highlight =
+          rec.uid === this.selectedUid ? 1.0 : rec.uid === this.hoveredUid ? 0.45 : 0.0;
+
+        if (rec.currentLod === 'high') {
+          highSlot.mesh.setMatrixAt(hIdx, this._tmpMat4);
+          const o = hIdx * 4;
+          const arr = highSlot.stateAttr.array as Float32Array;
+          arr[o] = rec.phase;
+          arr[o + 1] = rec.colorFactor;
+          arr[o + 2] = rec.surfaceBend;
+          arr[o + 3] = highlight;
+          highSlot.instanceUids[hIdx] = rec.uid;
+          hIdx++;
+        } else {
+          lowSlot.mesh.setMatrixAt(lIdx, this._tmpMat4);
+          const o = lIdx * 4;
+          const arr = lowSlot.stateAttr.array as Float32Array;
+          arr[o] = rec.phase;
+          arr[o + 1] = rec.colorFactor;
+          arr[o + 2] = rec.surfaceBend;
+          arr[o + 3] = highlight;
+          lowSlot.instanceUids[lIdx] = rec.uid;
+          lIdx++;
+        }
+      }
+
+      highSlot.mesh.count = nHigh;
+      highSlot.mesh.visible = nHigh > 0;
+      if (nHigh > 0) {
+        highSlot.mesh.instanceMatrix.needsUpdate = true;
+        highSlot.stateAttr.needsUpdate = true;
+      }
+
+      lowSlot.mesh.count = nLow;
+      lowSlot.mesh.visible = nLow > 0;
+      if (nLow > 0) {
+        lowSlot.mesh.instanceMatrix.needsUpdate = true;
+        lowSlot.stateAttr.needsUpdate = true;
+      }
+    }
+  }
+
+  private composePlantMatrix(rec: InternalPlantRecord, outMat: THREE.Matrix4): void {
+    // Natural phototropism: blend surface/glue normal with world +Y depending on plant habit
+    let upBlend = 0.35;
+    if (rec.glueAnchor) {
+      if (
+        rec.spec.leafShape === 'moss_coral' ||
+        rec.spec.leafShape === 'moss_riccia' ||
+        rec.spec.leafShape === 'moss_feather'
+      ) {
+        upBlend = 0.24;
+      } else if (rec.spec.leafShape === 'moss_flame') {
+        upBlend = 0.82; // Flame moss twists vertically upward even when glued sideways!
+      } else {
+        upBlend = 0.52;
+      }
+    } else {
+      upBlend =
+        rec.category === 'foreground'
+          ? 0.38
+          : rec.category === 'midground'
+            ? 0.72
+            : 0.9;
+    }
+
+    this._tmpAlignUp.copy(rec.worldNormal).lerp(WORLD_UP, upBlend);
+    if (this._tmpAlignUp.lengthSq() < 1e-5) {
+      this._tmpAlignUp.set(0.2, 1, 0).normalize();
+    } else {
+      this._tmpAlignUp.normalize();
+    }
+
+    this._tmpQuatAlign.setFromUnitVectors(WORLD_UP, this._tmpAlignUp);
+    this._tmpQuatSpin.setFromAxisAngle(this._tmpAlignUp, rec.rotationY);
+    this._tmpQuatFinal.multiplyQuaternions(this._tmpQuatSpin, this._tmpQuatAlign);
+
+    const sxz = rec.scale * rec.bushGrowthMul;
+    const sy = rec.scale * rec.heightGrowthMul;
+    this._tmpScale.set(sxz, sy, sxz);
+
+    // Embed substrate roots 0.008 units (~0.8mm) into granular soil so zero gap appears on slopes
+    this._tmpPos.copy(rec.position);
+    if (!rec.glueAnchor) {
+      this._tmpPos.y -= 0.008;
+    }
+
+    outMat.compose(this._tmpPos, this._tmpQuatFinal, this._tmpScale);
+  }
+
+  /* ==========================================================================
+   * INTERNAL: ECOLOGICAL GROWTH & RUNNER CARPETING (时间加速生长模拟)
+   * ======================================================================== */
+  private computeGrowthMultipliers(rec: InternalPlantRecord): void {
+    const m = rec.maturity;
+    const waterState = this.ctx ? this.ctx.getWaterState() : FALLBACK_WATER_STATE;
+
+    if (rec.category === 'foreground') {
+      // Foreground carpets & moss cushions: emerge from compact shoots and widen into lush cushions
+      rec.bushGrowthMul = 0.42 + 0.72 * Math.min(1.45, Math.pow(m, 0.75));
+      rec.heightGrowthMul = 0.48 + 0.58 * Math.min(1.3, Math.pow(m, 0.8));
+      rec.surfaceBend = 0;
+    } else if (rec.category === 'midground') {
+      // Midground rosettes & rhizome epiphytes: thicken bushiness & keep crowns cleanly below water surface in nano tanks
+      const rawBush = 0.56 + 0.62 * Math.min(1.5, Math.pow(m, 0.82));
+      const rawHeight = 0.62 + 0.52 * Math.min(1.42, Math.pow(m, 0.85));
+      const ceilingY =
+        waterState.waterSurfaceY > 0.25
+          ? waterState.waterSurfaceY - 0.06
+          : this.tankSpec.height * 0.86;
+      const availH = Math.max(0.22, ceilingY - rec.position.y);
+      const maxCrownH = Math.max(0.25, rec.spec.maxHeight * rec.scale);
+      const heightCap = clamp(availH / maxCrownH, 0.35, 1.5);
+      rec.heightGrowthMul = Math.min(rawHeight, heightCap);
+      rec.bushGrowthMul = Math.min(rawBush, Math.max(0.45, heightCap * 1.08));
+      rec.surfaceBend = 0;
+    } else {
+      // Background stem/ribbon/whorl plants: elongate vertically toward water surface!
+      const rawHeightMul = 0.52 + 0.78 * m;
+      const waterTop =
+        waterState.waterSurfaceY > 0.25
+          ? waterState.waterSurfaceY + 0.12
+          : this.tankSpec.height * 0.88;
+      const headroom = Math.max(0.35, waterTop - rec.position.y);
+      const baseCrownH = Math.max(0.4, rec.spec.maxHeight * 0.72 * rec.scale);
+      const maxReachMul = clamp((headroom / baseCrownH) * 1.12, 0.55, 2.25);
+
+      rec.heightGrowthMul = Math.min(rawHeightMul, maxReachMul);
+      rec.bushGrowthMul = 0.65 + 0.42 * Math.min(1.45, Math.pow(m, 0.75));
+
+      const estCrownTop = rec.position.y + baseCrownH * rec.heightGrowthMul;
+      const surfRef =
+        waterState.waterSurfaceY > 0.25 ? waterState.waterSurfaceY : this.tankSpec.height * 0.88;
+      rec.surfaceBend = clamp((estCrownTop - (surfRef - 0.35)) / 0.48, 0, 1);
+    }
+  }
+
+  private stepEcologicalGrowth(dt: number, waterState: WaterState): void {
+    // Tuned so 5x and 20x produce clearly visible real-time carpeting, stem elongation & reddening
+    const simStep = dt * this.timeAcceleration * 0.032;
+    const submergenceBoost = 0.45 + 0.55 * clamp(waterState.levelRatio, 0, 1);
+    const obstacles = this.ctx ? this.ctx.getHardscapeObstacles() : [];
+
+    // Cap total carpet/runner plants proportionally to tank floor area to preserve 60 FPS
+    const floorArea = this.tankSpec.width * this.tankSpec.depth;
+    const maxTotalPlants = clamp(Math.round(floorArea * 34), 160, 2200);
+    let runnerSpawnsThisFrame = 0;
+    const maxSpawnsPerFrame = this.timeAcceleration >= 15 ? 8 : 4;
+
+    const currentCount = this.orderedPlants.length;
+    for (let i = 0; i < currentCount; i++) {
+      const rec = this.orderedPlants[i];
+      const spec = rec.spec;
+
+      const rawLight = this.ctx ? this.ctx.getLightFieldAt(rec.position) : 0.9;
+      const light = Number.isFinite(rawLight) ? clamp(rawLight, 0.08, 1.8) : 0.9;
+      const lightGrowthFactor = 0.35 + 0.78 * Math.min(1.45, light);
+
+      const deltaGrowth = simStep * spec.growthRate * lightGrowthFactor * submergenceBoost;
+      let changed = false;
+
+      // 1. Advance maturity according to category ceiling
+      const maxMaturity =
+        rec.category === 'background'
+          ? 1.85
+          : rec.category === 'midground'
+            ? 1.45
+            : rec.glueAnchor
+              ? 1.42
+              : 1.18;
+
+      if (rec.maturity < maxMaturity) {
+        const prevM = rec.maturity;
+        // Baby runner shoots sprout briskly so new carpet runners visibly unfurl
+        const sproutBoost = rec.maturity < 0.55 ? 1.65 : 1.0;
+        rec.maturity = Math.min(maxMaturity, rec.maturity + deltaGrowth * sproutBoost);
+        if (Math.abs(rec.maturity - prevM) > 0.0015) {
+          this.computeGrowthMultipliers(rec);
+          changed = true;
+        }
+      } else if (rec.category === 'background') {
+        // Re-evaluate headroom in case water level changed
+        const prevBend = rec.surfaceBend;
+        this.computeGrowthMultipliers(rec);
+        if (Math.abs(rec.surfaceBend - prevBend) > 0.005) {
+          changed = true;
+        }
+      }
+
+      // 2. High-light anthocyanin reddening / sheen intensification (长高发色)
+      if (spec.reddeningSensitivity > 0.03) {
+        const heightExposure =
+          rec.category === 'background'
+            ? clamp(0.45 + 0.55 * (rec.maturity / 1.4), 0.4, 1.1)
+            : 0.85;
+        const targetColor = clamp(
+          (light - 0.22) * 1.28 * spec.reddeningSensitivity * heightExposure,
+          0.04,
+          1.0
+        );
+        const colorRate = clamp(deltaGrowth * 1.6, 0, 0.25);
+        const nextColor = rec.colorFactor + (targetColor - rec.colorFactor) * colorRate;
+        if (Math.abs(nextColor - rec.colorFactor) > 0.0015) {
+          rec.colorFactor = nextColor;
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        const batch = this.batches.get(rec.speciesId);
+        if (batch) batch.dirty = true;
+      }
+
+      // 3. Horizontal runner spreading for foreground carpets (铺满成坪) & stolon Vallisneria
+      const canSendRunners =
+        !rec.glueAnchor &&
+        rec.maturity >= 0.68 &&
+        (rec.category === 'foreground' || spec.spreadHabit === 'ribbon_stolon') &&
+        this.orderedPlants.length < maxTotalPlants &&
+        runnerSpawnsThisFrame < maxSpawnsPerFrame;
+
+      if (canSendRunners) {
+        if (rec.runnerSaturated) {
+          rec.saturationCooldown -= simStep;
+          if (rec.saturationCooldown <= 0) {
+            rec.runnerSaturated = false;
+          }
+        } else {
+          const spreadSpeed = rec.category === 'foreground' ? 1.45 : 0.42;
+          rec.runnerEnergy += deltaGrowth * spreadSpeed;
+          if (rec.runnerEnergy >= 0.65) {
+            rec.runnerEnergy = 0;
+            const spawned = this.trySpawnRunnerOffshoot(rec, obstacles);
+            if (spawned) {
+              runnerSpawnsThisFrame++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private trySpawnRunnerOffshoot(
+    parent: InternalPlantRecord,
+    obstacles: HardscapeObstacle[]
+  ): boolean {
+    const spec = parent.spec;
+    const minSpacing = Math.max(0.14, spec.spreadRadius * 0.68);
+    const minSpacingSq = minSpacing * minSpacing;
+    const margin = this.getWallMargin(spec);
+    const halfW = this.tankSpec.width * 0.5 - margin;
+    const halfD = this.tankSpec.depth * 0.5 - margin;
+
+    const baseAngle = Math.random() * Math.PI * 2;
+    const attempts = 7;
+
+    for (let a = 0; a < attempts; a++) {
+      const angle = baseAngle + (a / attempts) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+      const dist = spec.spreadRadius * (0.76 + 0.36 * Math.random());
+      const nx = parent.position.x + Math.cos(angle) * dist;
+      const nz = parent.position.z + Math.sin(angle) * dist;
+
+      if (Math.abs(nx) > halfW || Math.abs(nz) > halfD) continue;
+
+      if (this.hasNeighborWithin(nx, nz, minSpacingSq)) continue;
+
+      const ny = this.sampleSubstrateY(nx, nz);
+      if (this.isBlockedByHardscapeBase(nx, ny, nz, spec.clumpRadius * 0.34, obstacles)) {
+        continue;
+      }
+
+      this._tmpCandidate.set(nx, ny, nz);
+      const child = this.addPlant(spec.id, this._tmpCandidate, {
+        scale: clamp(parent.scale * (0.86 + Math.random() * 0.24), 0.55, 1.45),
+        rotationY: Math.random() * Math.PI * 2,
+        maturity: 0.18,
+        colorFactor: parent.colorFactor * 0.7,
+        isRunnerChild: true,
+      });
+      return child !== null;
+    }
+
+    // All surrounding directions are occupied, walled, or blocked by rock bases
+    parent.runnerSaturated = true;
+    parent.saturationCooldown = 1.8 + Math.random() * 1.2;
+    return false;
+  }
+
+  /* ==========================================================================
+   * INTERNAL: GLUE TRACKING, SUBSTRATE SAMPLING & SPATIAL HASH GRID
+   * ======================================================================== */
+  private findHardscapeObject(hardscapeUid: string): THREE.Object3D | null {
+    if (!this.ctx) return null;
+    if (this.ctx.getHardscapeById) {
+      const placed = this.ctx.getHardscapeById(hardscapeUid);
+      if (placed?.mesh) return placed.mesh;
+    }
+    const obstacles = this.ctx.getHardscapeObstacles();
+    for (let i = 0; i < obstacles.length; i++) {
+      if (obstacles[i].id === hardscapeUid) {
+        return obstacles[i].mesh;
+      }
+    }
+    return null;
+  }
+
+  private syncGluedWorldPose(
+    anchor: GlueAnchor,
+    outPos: THREE.Vector3,
+    outNormal: THREE.Vector3
+  ): boolean {
+    const parentObj = this.findHardscapeObject(anchor.parentHardscapeId);
+    if (!parentObj) return false;
+
+    parentObj.updateWorldMatrix(true, false);
+    this._tmpPos.copy(anchor.localPosition).applyMatrix4(parentObj.matrixWorld);
+    this._tmpNormal
+      .copy(anchor.localNormal)
+      .transformDirection(parentObj.matrixWorld)
+      .normalize();
+
+    const moved =
+      outPos.distanceToSquared(this._tmpPos) > 1e-7 ||
+      outNormal.distanceToSquared(this._tmpNormal) > 1e-6;
+
+    if (moved) {
+      outPos.copy(this._tmpPos);
+      outNormal.copy(this._tmpNormal);
+    }
+    return moved;
+  }
+
+  private updateGluedAnchors(): void {
+    if (!this.ctx) return;
+    for (let i = 0; i < this.orderedPlants.length; i++) {
+      const rec = this.orderedPlants[i];
+      if (!rec.glueAnchor) continue;
+      if (this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal)) {
+        if (rec.normal) rec.normal.copy(rec.worldNormal);
+        const batch = this.batches.get(rec.speciesId);
+        if (batch) batch.dirty = true;
+      }
+    }
+  }
+
+  private pollSubstrateHeightsSlice(maxChecks: number): void {
+    if (!this.ctx || this.orderedPlants.length === 0) return;
+    const total = this.orderedPlants.length;
+    const count = Math.min(total, maxChecks);
+
+    for (let k = 0; k < count; k++) {
+      this.substratePollCursor = (this.substratePollCursor + 1) % total;
+      const rec = this.orderedPlants[this.substratePollCursor];
+      if (rec.glueAnchor) continue;
+
+      const subY = this.ctx.getSubstrateHeightAt(rec.position.x, rec.position.z);
+      if (Math.abs(subY - rec.position.y) > 0.0012) {
+        rec.position.y = subY;
+        this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
+        if (rec.normal) rec.normal.copy(rec.worldNormal);
+        this.computeGrowthMultipliers(rec);
+        const batch = this.batches.get(rec.speciesId);
+        if (batch) batch.dirty = true;
+      }
+    }
+  }
+
+  private sampleSubstrateY(x: number, z: number): number {
+    if (!this.ctx) return 0.35;
+    const y = this.ctx.getSubstrateHeightAt(x, z);
+    return Number.isFinite(y) ? y : 0.35;
+  }
+
+  private sampleSubstrateNormal(x: number, z: number, out: THREE.Vector3): THREE.Vector3 {
+    if (!this.ctx) return out.set(0, 1, 0);
+    const eps = 0.08;
+    const hx1 = this.ctx.getSubstrateHeightAt(x + eps, z);
+    const hx0 = this.ctx.getSubstrateHeightAt(x - eps, z);
+    const hz1 = this.ctx.getSubstrateHeightAt(x, z + eps);
+    const hz0 = this.ctx.getSubstrateHeightAt(x, z - eps);
+    out.set(hx0 - hx1, 2 * eps, hz0 - hz1);
+    if (out.lengthSq() < 1e-8) return out.set(0, 1, 0);
+    return out.normalize();
+  }
+
+  private computeFoliageHorizontalReach(spec: PlantBotanicalSpec, scale = 1): number {
+    if (spec.leafShape === 'lotus_pad') {
+      return (spec.clumpRadius * 0.95 + spec.leafLength * 0.62) * scale;
+    }
+    if (spec.archetype === 'rosette_crown' || spec.archetype === 'rhizome_epiphyte') {
+      return (spec.clumpRadius * 0.58 + spec.leafLength * 0.56) * scale;
+    }
+    return Math.max(spec.clumpRadius * 0.65, spec.leafLength * 0.48) * scale;
+  }
+
+  private computeMaxTankFitScale(spec: PlantBotanicalSpec, tank: TankSpec): number {
+    const minHoriz = Math.min(tank.width, tank.depth);
+    const unitReach = Math.max(0.15, this.computeFoliageHorizontalReach(spec, 1));
+    const horizCap = (minHoriz * 0.34) / unitReach;
+    const vertCap = (tank.height * 0.72) / Math.max(0.2, spec.maxHeight);
+    return clamp(Math.min(horizCap, vertCap, 1.85), 0.24, 1.85);
+  }
+
+  private getWallMargin(spec: PlantBotanicalSpec, scale = 1): number {
+    const minHalfSpan = Math.min(this.tankSpec.width, this.tankSpec.depth) * 0.5;
+    const reach = this.computeFoliageHorizontalReach(spec, scale) + 0.08;
+    return clamp(reach, 0.1, Math.max(0.12, minHalfSpan * 0.82));
+  }
+
+  private isBlockedByHardscapeBase(
+    x: number,
+    y: number,
+    z: number,
+    padding: number,
+    obstacles: HardscapeObstacle[]
+  ): boolean {
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      const box = obs.boundingBox;
+      if (!box || box.isEmpty()) continue;
+
+      // Only block substrate runners if the hardscape actually sits on/near substrate at this height
+      if (y < box.min.y - 0.15 || y > box.max.y + 0.05) continue;
+
+      if (
+        x >= box.min.x - padding &&
+        x <= box.max.x + padding &&
+        z >= box.min.z - padding &&
+        z <= box.max.z + padding
+      ) {
+        const dx = x - obs.position.x;
+        const dz = z - obs.position.z;
+        const effR = Math.max(0.08, obs.radius * 0.72 + padding);
+        if (dx * dx + dz * dz < effR * effR) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private gridKey(cx: number, cz: number): number {
+    return ((cx + 4096) << 14) | ((cz + 4096) & 0x3fff);
+  }
+
+  private insertIntoSpatialGrid(rec: InternalPlantRecord): void {
+    const cx = Math.floor(rec.position.x / this.gridCellSize);
+    const cz = Math.floor(rec.position.z / this.gridCellSize);
+    const key = this.gridKey(cx, cz);
+    let cell = this.spatialGrid.get(key);
+    if (!cell) {
+      cell = [];
+      this.spatialGrid.set(key, cell);
+    }
+    cell.push(rec);
+  }
+
+  private removeFromSpatialGrid(rec: InternalPlantRecord): void {
+    const cx = Math.floor(rec.position.x / this.gridCellSize);
+    const cz = Math.floor(rec.position.z / this.gridCellSize);
+    const key = this.gridKey(cx, cz);
+    const cell = this.spatialGrid.get(key);
+    if (!cell) return;
+    const idx = cell.indexOf(rec);
+    if (idx !== -1) cell.splice(idx, 1);
+  }
+
+  private rebuildSpatialGrid(): void {
+    this.spatialGrid.clear();
+    for (let i = 0; i < this.orderedPlants.length; i++) {
+      const rec = this.orderedPlants[i];
+      if (!rec.glueAnchor) {
+        this.insertIntoSpatialGrid(rec);
+      }
+    }
+  }
+
+  private hasNeighborWithin(x: number, z: number, minDistSq: number): boolean {
+    const cx = Math.floor(x / this.gridCellSize);
+    const cz = Math.floor(z / this.gridCellSize);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dz = -1; dz <= 1; dz++) {
+        const cell = this.spatialGrid.get(this.gridKey(cx + dx, cz + dz));
+        if (!cell) continue;
+        for (let i = 0; i < cell.length; i++) {
+          const other = cell[i];
+          const ox = other.position.x - x;
+          const oz = other.position.z - z;
+          if (ox * ox + oz * oz < minDistSq) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+}
