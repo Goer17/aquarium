@@ -82,6 +82,7 @@ function bootstrap(): void {
     // Bottom Floating Editing Toolbar
     onToolModeChange: (tool) => app.setToolMode(tool),
     onShovelConfigChange: (config) => app.setShovelConfig(config),
+    onScissorsConfigChange: (config) => app.setScissorsConfig(config),
     onApplySlopePreset: (preset) => app.applySlopePreset(preset),
     onDeleteSelected: () => {
       app.deleteSelected();
@@ -122,6 +123,8 @@ function bootstrap(): void {
   });
 
   // 4. Attach all 6 modules, build initial Showcase Nature Aquarium & start 60 FPS loop
+  app.setShovelConfig(ui.getShovelConfig());
+  app.setScissorsConfig(ui.getScissorsConfig());
   app.attachModules({
     tank,
     environment,

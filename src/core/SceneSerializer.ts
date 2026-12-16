@@ -175,6 +175,8 @@ export function serializeAquascapeScene(params: SerializeSceneParams): Aquascape
       scale: round5(p.scale),
       maturity: round5(p.maturity),
       colorFactor: typeof p.colorFactor === 'number' ? round5(p.colorFactor) : undefined,
+      trimHeightFactor:
+        typeof p.trimHeightFactor === 'number' ? round5(p.trimHeightFactor) : undefined,
       glueAnchor: serializeGlueAnchor(p.glueAnchor),
       isRunnerChild: Boolean(p.isRunnerChild),
     }));

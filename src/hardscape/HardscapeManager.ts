@@ -19,8 +19,8 @@ import {
 } from '../types/aquarium';
 import { CustomModelImporter, type ImportedCustomPrototype } from './CustomModelImporter';
 import { GlueSystem, type HardscapeGlueHit } from './GlueSystem';
-import { HARDSCAPE_CATALOG } from './HardscapeCatalog';
-import { PhysicsManager } from './PhysicsManager';
+import { HARDSCAPE_CATALOG, HARDSCAPE_SPEC_MAP } from './HardscapeCatalog';
+import { PhysicsManager, computeSoilInsertionY } from './PhysicsManager';
 import {
   disposeCachedHardscapePrototypes,
   getHardscapePrototype,
@@ -280,9 +280,19 @@ export class HardscapeManager implements IHardscapeModule {
         rot.setFromQuaternion(resolved.quaternion);
       }
     } else if (skipDrop) {
-      // Showcase or restored undo state: seat naturally on or slightly embedded in substrate
-      if (spawnPos.y < 0.04) {
-        spawnPos.y = Math.max(0.02, groundY - (uprightInSoil ? scaledEmbed : 0.03));
+      // Showcase or restored undo state: seat naturally on or deeply embedded in substrate
+      if (spawnPos.y < 0.015) {
+        if (uprightInSoil) {
+          spawnPos.y = computeSoilInsertionY(
+            spawnPos.x,
+            spawnPos.z,
+            scaledEmbed,
+            Math.max(scaleVec.x, scaleVec.z),
+            (wx, wz) => this.substrate.getHeightAt(wx, wz)
+          ).plantedY;
+        } else {
+          spawnPos.y = Math.max(0.02, groundY - 0.03);
+        }
       }
     } else if (uprightInSoil) {
       // Check if an existing hardscape rock/wood sits directly underneath (spawnPos.x, spawnPos.z)
@@ -297,11 +307,18 @@ export class HardscapeManager implements IHardscapeModule {
         spawnPos.y = Math.max(position.y, underlyingTopY + 0.04);
         spawnPos.y = Math.min(spawnPos.y, this.tankSpec.height * 1.15);
       } else if (isExplicitHighAirDrop) {
-        // Explicit high mid-air drop: fall vertically with keel stabilization & auto-plant on soil impact
+        // Explicit high mid-air drop: fall vertically with keel stabilization & auto-plant deeply on soil impact
         spawnPos.y = Math.min(spawnPos.y, this.tankSpec.height * 1.15);
       } else {
-        // Direct soil insertion (canvas click or quickDropHardscape): plant roots firmly upright in aqua soil!
-        spawnPos.y = Math.max(0.02, groundY - scaledEmbed);
+        // Direct deep soil insertion: sample 8-point root footprint min height & bury root collar into aqua soil!
+        const { plantedY } = computeSoilInsertionY(
+          spawnPos.x,
+          spawnPos.z,
+          scaledEmbed,
+          Math.max(scaleVec.x, scaleVec.z),
+          (wx, wz) => this.substrate.getHeightAt(wx, wz)
+        );
+        spawnPos.y = plantedY;
         skipDrop = true;
       }
     } else {
@@ -687,13 +704,22 @@ export class HardscapeManager implements IHardscapeModule {
 
       const nx = THREE.MathUtils.clamp(placed.position.x * ratioW, -halfW, halfW);
       const nz = THREE.MathUtils.clamp(placed.position.z * ratioD, -halfD, halfD);
-      const ny = Math.max(0.04, this.substrate.getHeightAt(nx, nz) - 0.02);
-
       // Gently scale oversized pieces down only when shrinking into a smaller nano tank
       const nextScale = placed.scale.clone();
       if (scaleRatio < 0.95) {
         nextScale.multiplyScalar(Math.max(0.35, scaleRatio));
       }
+
+      const spec = HARDSCAPE_SPEC_MAP.get(placed.assetId);
+      const ny = spec?.uprightInSoil
+        ? computeSoilInsertionY(
+            nx,
+            nz,
+            (spec.soilEmbedDepth ?? 0.15) * Math.min(1.25, nextScale.y),
+            Math.max(nextScale.x, nextScale.z),
+            (wx, wz) => this.substrate.getHeightAt(wx, wz)
+          ).plantedY
+        : Math.max(0.04, this.substrate.getHeightAt(nx, nz) - 0.02);
 
       placed.position.set(nx, ny, nz);
       placed.scale.copy(nextScale);

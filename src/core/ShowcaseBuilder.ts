@@ -336,21 +336,37 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     }
   }
 
-  // 4. Plant Layered Foreground, Midground & Background Botanical Zones
-  const monteCarlo = pickPlant(pCatalog, ['趴地矮珍珠', 'monte', '迷你矮珍珠'], 'foreground', false, 0);
-  const hcCuba = pickPlant(pCatalog, ['迷你矮珍珠', '矮珍珠', 'cuba'], 'foreground', false, 1);
-  const hairgrass = pickPlant(pCatalog, ['迷你牛毛毡', '牛毛毡', 'eleocharis'], 'foreground', false, 2);
-  const hydrocotyle = pickPlant(pCatalog, ['天胡荽', '叉柱花', 'hydrocotyle'], 'foreground', false, 3);
+  // 4. Plant Layered Foreground, Midground & Background Botanical Zones (Undulating Multi-Tier Hills)
+  const monteCarlo = pickPlant(pCatalog, ['趴地矮珍珠', 'monte'], 'foreground', false, 0);
+  const micranthemum = pickPlant(pCatalog, ['微果草', 'micranthemum', '趴地矮珍珠'], 'foreground', false, 1);
+  const hcCuba = pickPlant(pCatalog, ['迷你矮珍珠', '矮珍珠', 'cuba'], 'foreground', false, 2);
+  const hairgrass = pickPlant(pCatalog, ['迷你牛毛毡', '牛毛毡', 'eleocharis'], 'foreground', false, 3);
+  const hydrocotyle = pickPlant(pCatalog, ['天胡荽', 'hydrocotyle'], 'foreground', false, 4);
+  const staurogyne = pickPlant(pCatalog, ['叉柱花', 'staurogyne', '迷你椒草'], 'foreground', false, 5);
 
+  const anubiasPinto = pickPlant(pCatalog, ['白玉水榕', 'pinto', '黄金水榕'], 'midground', true, 3);
   const cryptRed = pickPlant(pCatalog, ['红温蒂椒草', '椒草', 'crypt'], 'midground', false, 3);
   const miniSword = pickPlant(pCatalog, ['迷你皇冠', '虎耳', 'helanthium'], 'midground', false, 4);
   const tigerLotus = pickPlant(pCatalog, ['睡莲', '荷根', 'lotus'], 'midground', false, 5);
 
   const rotalaHra = pickPlant(pCatalog, ['血红宫廷', '橙色宫廷', 'h\'ra', '宫廷'], 'background', false, 0);
-  const rotalaGreen = pickPlant(pCatalog, ['绿宫廷', '绿松尾', '宝塔草'], 'background', false, 1);
+  const rotalaGreen = pickPlant(pCatalog, ['绿宫廷', '绿松尾'], 'background', false, 1);
   const reineckii = pickPlant(pCatalog, ['血心兰', '红蝴蝶', '大红叶'], 'background', false, 2);
   const vallisneria = pickPlant(pCatalog, ['螺旋水兰', '水兰', 'vallisneria'], 'background', false, 3);
-  const limnophila = pickPlant(pCatalog, ['宝塔草', '水芹', '羽毛草'], 'background', false, 4);
+  const limnophila = pickPlant(pCatalog, ['宝塔草', 'limnophila'], 'background', false, 4);
+
+  if (heroRock && anubiasPinto) {
+    const pintoSpot = sampleSurfaceGlueSpot(heroRock, new THREE.Vector3(0.25, 0.65, 0.72));
+    if (pintoSpot) {
+      plants.addPlant(anubiasPinto.id, pintoSpot.worldPoint, {
+        glueAnchor: pintoSpot.anchor,
+        normal: pintoSpot.worldNormal,
+        rotationY: Math.random() * Math.PI * 2,
+        scale: 0.96 * THREE.MathUtils.clamp(sizeRatio, 0.6, 1.25),
+        maturity: 0.88,
+      });
+    }
+  }
 
   const isInsideHardscapeCore = (wx: number, wz: number): boolean => {
     for (const h of placedRocksAndWoods) {
@@ -362,20 +378,38 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     return false;
   };
 
-  const scatterZone = (
+  /**
+   * Scatters a domed / rolling-hill botanical zone where central focal stems stand
+   * tall and lush while outer skirt shoots step down gracefully in height & scale,
+   * creating authentic multi-tier Nature Aquarium depth & silhouette undulation.
+   */
+  const scatterDomedZone = (
     species: PlantSpeciesDef | undefined,
     nxMin: number,
     nxMax: number,
     nzMin: number,
     nzMax: number,
     baseCount: number,
-    maturityMin = 0.65,
-    maturityMax = 0.95
+    opts?: {
+      maturityMin?: number;
+      maturityMax?: number;
+      domePeakNx?: number;
+      domePeakNz?: number;
+      trimRange?: [number, number];
+      scaleBoost?: number;
+    }
   ) => {
     if (!species) return;
     const count = Math.max(2, Math.round(baseCount * densityMult));
     const halfW = W * 0.5 - 0.11;
     const halfD = D * 0.5 - 0.11;
+    const matMin = opts?.maturityMin ?? 0.62;
+    const matMax = opts?.maturityMax ?? 0.98;
+    const peakNx = opts?.domePeakNx ?? (nxMin + nxMax) * 0.5;
+    const peakNz = opts?.domePeakNz ?? (nzMin + nzMax) * 0.5;
+    const spanX = Math.max(0.18, (nxMax - nxMin) * 0.55);
+    const spanZ = Math.max(0.18, (nzMax - nzMin) * 0.55);
+    const scaleBoost = opts?.scaleBoost ?? 1.0;
 
     for (let i = 0; i < count; i++) {
       const nx = THREE.MathUtils.lerp(nxMin, nxMax, Math.random());
@@ -385,33 +419,133 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
       if (isInsideHardscapeCore(wx, wz)) continue;
       const wy = hardscape.getSubstrateHeightAt(wx, wz);
 
+      // Normalized radial distance from dome focal apex (0 at apex -> 1 at skirt edge)
+      const dxNorm = (nx - peakNx) / spanX;
+      const dzNorm = (nz - peakNz) / spanZ;
+      const radial = Math.min(1.15, Math.hypot(dxNorm, dzNorm));
+      const domeProfile = Math.cos(Math.min(1, radial) * Math.PI * 0.46); // 1.0 at peak -> ~0.12 at edge
+      const hillWave =
+        0.5 +
+        0.32 * Math.sin(nx * 6.4 + 0.8) * Math.cos(nz * 5.2 - 0.4) +
+        0.18 * Math.cos(nx * 11.0 - nz * 7.5);
+      const rearLift = THREE.MathUtils.clamp((-nz + 0.9) * 0.52, 0, 1);
+
+      const tierWeight = THREE.MathUtils.clamp(
+        domeProfile * 0.58 + hillWave * 0.24 + rearLift * 0.18,
+        0.08,
+        1.0
+      );
+
+      const clumpScale =
+        THREE.MathUtils.lerp(0.72, 1.22, tierWeight) *
+        scaleBoost *
+        THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
+      const maturity = THREE.MathUtils.lerp(matMin, matMax, tierWeight);
+      const trimHeightFactor = opts?.trimRange
+        ? THREE.MathUtils.lerp(opts.trimRange[0], opts.trimRange[1], tierWeight)
+        : undefined;
+
       plants.addPlant(species.id, new THREE.Vector3(wx, wy, wz), {
         rotationY: Math.random() * Math.PI * 2,
-        scale: (0.85 + Math.random() * 0.3) * THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25),
-        maturity: THREE.MathUtils.lerp(maturityMin, maturityMax, Math.random()),
+        scale: clumpScale,
+        maturity,
+        trimHeightFactor,
       });
     }
   };
 
-  // Foreground lush lawn & meadow accents (+Z front half)
-  scatterZone(monteCarlo, -0.88, -0.05, 0.22, 0.88, 26, 0.68, 0.94);
-  scatterZone(hcCuba, -0.12, 0.35, 0.15, 0.88, 22, 0.65, 0.92);
-  scatterZone(monteCarlo, 0.25, 0.88, 0.24, 0.88, 22, 0.68, 0.94);
-  scatterZone(hairgrass, -0.86, 0.86, 0.02, 0.34, 16, 0.7, 0.95);
-  scatterZone(hydrocotyle, -0.52, -0.12, 0.08, 0.38, 10, 0.72, 0.95);
+  // Foreground rolling meadow & pillowy Micranthemum cushions (+Z front half)
+  scatterDomedZone(monteCarlo, -0.88, -0.14, 0.24, 0.88, 22, {
+    domePeakNx: -0.48,
+    domePeakNz: 0.46,
+    scaleBoost: 1.04,
+  });
+  scatterDomedZone(micranthemum, -0.34, 0.22, 0.14, 0.68, 16, {
+    domePeakNx: -0.1,
+    domePeakNz: 0.34,
+    scaleBoost: 1.08,
+    maturityMin: 0.72,
+    maturityMax: 0.98,
+  });
+  scatterDomedZone(hcCuba, -0.05, 0.42, 0.32, 0.88, 18, {
+    domePeakNx: 0.18,
+    domePeakNz: 0.58,
+    scaleBoost: 0.96,
+  });
+  scatterDomedZone(monteCarlo, 0.28, 0.88, 0.24, 0.88, 20, {
+    domePeakNx: 0.56,
+    domePeakNz: 0.48,
+  });
+  scatterDomedZone(hairgrass, -0.86, 0.86, 0.02, 0.32, 14, {
+    maturityMin: 0.65,
+    maturityMax: 0.96,
+  });
+  scatterDomedZone(hydrocotyle, -0.56, -0.14, 0.06, 0.36, 10, {
+    domePeakNx: -0.35,
+    domePeakNz: 0.18,
+  });
+  scatterDomedZone(staurogyne, 0.18, 0.58, 0.08, 0.36, 9, {
+    domePeakNx: 0.36,
+    domePeakNz: 0.18,
+  });
 
-  // Midground transitions around stone bases
-  scatterZone(cryptRed, -0.75, -0.22, -0.26, 0.12, 10, 0.74, 0.95);
-  scatterZone(miniSword, 0.18, 0.76, -0.2, 0.18, 12, 0.72, 0.94);
-  scatterZone(tigerLotus, -0.16, 0.06, -0.24, -0.05, 2, 0.82, 0.96);
+  // Midground sculpted rosettes & shrubs around rock bases
+  scatterDomedZone(cryptRed, -0.76, -0.2, -0.28, 0.1, 11, {
+    domePeakNx: -0.46,
+    domePeakNz: -0.12,
+    trimRange: [0.68, 1.0],
+  });
+  scatterDomedZone(miniSword, 0.16, 0.76, -0.22, 0.16, 12, {
+    domePeakNx: 0.44,
+    domePeakNz: -0.06,
+    trimRange: [0.64, 0.96],
+  });
+  scatterDomedZone(tigerLotus, -0.16, 0.06, -0.24, -0.05, 2, {
+    maturityMin: 0.84,
+    maturityMax: 0.96,
+  });
 
-  // Background lush Dutch/Nature Aquarium stem bushes (-Z back third)
-  scatterZone(rotalaHra, -0.88, -0.32, -0.88, -0.42, 22, 0.78, 0.98);
-  scatterZone(rotalaGreen, -0.38, 0.12, -0.88, -0.48, 16, 0.76, 0.96);
-  scatterZone(reineckii, -0.52, -0.18, -0.62, -0.32, 8, 0.8, 0.96);
-  scatterZone(limnophila, 0.15, 0.58, -0.88, -0.45, 14, 0.78, 0.98);
-  scatterZone(vallisneria, 0.52, 0.9, -0.88, -0.35, 14, 0.8, 0.98);
-  scatterZone(vallisneria, -0.92, -0.72, -0.88, -0.38, 8, 0.8, 0.98);
+  // Background terraced Dutch/Nature Aquarium stem hills (-Z back third)
+  // Left primary crimson dome (Rotala H'ra + Alternanthera reineckii)
+  scatterDomedZone(rotalaHra, -0.9, -0.26, -0.88, -0.38, 24, {
+    domePeakNx: -0.58,
+    domePeakNz: -0.74,
+    maturityMin: 0.74,
+    maturityMax: 1.0,
+    trimRange: [0.58, 1.0],
+    scaleBoost: 1.08,
+  });
+  scatterDomedZone(reineckii, -0.54, -0.16, -0.64, -0.3, 9, {
+    domePeakNx: -0.35,
+    domePeakNz: -0.48,
+    trimRange: [0.62, 0.92],
+  });
+  // Center-left emerald transition hill (Green Rotala stepping down toward valley)
+  scatterDomedZone(rotalaGreen, -0.34, 0.14, -0.88, -0.46, 16, {
+    domePeakNx: -0.14,
+    domePeakNz: -0.72,
+    trimRange: [0.52, 0.88],
+  });
+  // Right-center terraced Pagoda hill (Limnophila sessiliflora with wide-open umbrella whorls!)
+  scatterDomedZone(limnophila, 0.12, 0.64, -0.88, -0.38, 18, {
+    domePeakNx: 0.38,
+    domePeakNz: -0.72,
+    maturityMin: 0.78,
+    maturityMax: 1.0,
+    trimRange: [0.56, 1.0],
+    scaleBoost: 1.08,
+  });
+  // Framing Corkscrew Vallisneria curtains at outer rear corners
+  scatterDomedZone(vallisneria, 0.54, 0.9, -0.88, -0.34, 14, {
+    domePeakNx: 0.76,
+    domePeakNz: -0.76,
+    trimRange: [0.74, 1.0],
+  });
+  scatterDomedZone(vallisneria, -0.92, -0.72, -0.88, -0.38, 8, {
+    domePeakNx: -0.84,
+    domePeakNz: -0.78,
+    trimRange: [0.76, 1.0],
+  });
 
   // 5. Fill Crystal-Clear Water & Configure WRGB + Accent Spotlight
   environment.setWaterFilled(true, true);

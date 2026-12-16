@@ -29,10 +29,12 @@ import {
   syncPlantGlobalUniforms,
   type PlantGlobalUniforms,
 } from './PlantMaterial';
+import { PlantPearlingSystem } from './PlantPearlingSystem';
 
 interface InternalPlantRecord extends PlacedPlant {
   spec: PlantBotanicalSpec;
   colorFactor: number;
+  trimHeightFactor: number;
   /** Random wave phase 0..2PI */
   phase: number;
   /** Accumulated runner reproduction progress 0..1+ */
@@ -136,6 +138,7 @@ export class PlantManager implements IPlantModule {
   private tankSpec: TankSpec;
   private readonly globals: PlantGlobalUniforms;
   private readonly sharedDepthMaterial: THREE.MeshDepthMaterial;
+  private readonly pearlingSystem: PlantPearlingSystem;
 
   private readonly batches = new Map<string, SpeciesBatch>();
   private readonly plantsByUid = new Map<string, InternalPlantRecord>();
@@ -174,6 +177,8 @@ export class PlantManager implements IPlantModule {
 
     this.globals = createPlantGlobalUniforms();
     this.sharedDepthMaterial = createSharedPlantDepthMaterial(this.globals);
+    this.pearlingSystem = new PlantPearlingSystem();
+    this.group.add(this.pearlingSystem.mesh);
 
     if (isAquariumContext(contextOrScene)) {
       this.ctx = contextOrScene;
@@ -248,6 +253,7 @@ export class PlantManager implements IPlantModule {
       rotationY?: number;
       maturity?: number;
       colorFactor?: number;
+      trimHeightFactor?: number;
       isRunnerChild?: boolean;
       uid?: string;
     }
@@ -283,12 +289,18 @@ export class PlantManager implements IPlantModule {
       this.sampleSubstrateNormal(pos.x, pos.z, worldNormal);
     }
 
-    const defaultMaturity = options?.isRunnerChild ? 0.2 : 0.72;
+    const mound = glueAnchor
+      ? { scaleMul: 1.0, maturityBase: 0.78 }
+      : this.computeSpatialMoundFactor(pos.x, pos.z, spec.category);
+    const defaultMaturity = options?.isRunnerChild ? 0.2 : mound.maturityBase;
     const maturity = clamp(options?.maturity ?? defaultMaturity, 0.12, 2.0);
+    const trimHeightFactor = clamp(options?.trimHeightFactor ?? 1.0, 0.22, 1.0);
     const tankSpan = Math.min(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height);
     const maxTankScale = this.computeMaxTankFitScale(spec, this.tankSpec);
+    const rawScale =
+      options?.scale ?? mound.scaleMul * (0.91 + Math.random() * 0.18);
     const baseScale = clamp(
-      Math.min(options?.scale ?? (0.88 + Math.random() * 0.24), maxTankScale),
+      Math.min(rawScale, maxTankScale),
       0.18,
       3.5
     );
@@ -319,6 +331,7 @@ export class PlantManager implements IPlantModule {
       scale: baseScale,
       maturity,
       colorFactor: clamp(initialFlush, 0, 1),
+      trimHeightFactor,
       glueAnchor,
       isRunnerChild: options?.isRunnerChild ?? false,
       spec,
@@ -409,15 +422,107 @@ export class PlantManager implements IPlantModule {
         continue;
       }
 
+      const radialFrac = clumpCount <= 1 ? 0 : Math.sqrt(i / clumpCount);
+      const mound = this.computeSpatialMoundFactor(px, pz, spec.category);
+      // Center-tall / edge-short dome falloff so brush strokes sculpt rounded botanical hills!
+      const domeScale = (1.14 - 0.34 * radialFrac) * mound.scaleMul * (0.93 + Math.random() * 0.14);
+      const domeMaturity = clamp(
+        (0.92 - 0.3 * radialFrac) * (0.7 + 0.35 * mound.maturityBase) + (Math.random() - 0.5) * 0.08,
+        0.35,
+        1.15
+      );
+
       const created = this.addPlant(spec.id, new THREE.Vector3(px, py, pz), {
-        scale: 0.86 + Math.random() * 0.28,
+        scale: domeScale,
         rotationY: Math.random() * Math.PI * 2,
-        maturity: 0.65 + Math.random() * 0.22,
+        maturity: domeMaturity,
       });
       if (created) planted.push(created);
     }
 
     return planted;
+  }
+
+  /**
+   * Aquascape Scissors single-plant height trim (restricted to midground & background plants).
+   * Supports both step-down pruning (when targetRatio is omitted) and direct target/undo height setting.
+   */
+  public trimPlant(
+    uid: string,
+    targetRatio?: number
+  ): { prevRatio: number; nextRatio: number } | null {
+    const rec = this.plantsByUid.get(uid);
+    if (!rec) return null;
+    if (rec.category !== 'midground' && rec.category !== 'background') {
+      return null;
+    }
+
+    const prevRatio = rec.trimHeightFactor;
+    const nextRatio =
+      targetRatio === undefined
+        ? clamp(Math.max(0.26, prevRatio * 0.72), 0.22, 1.0)
+        : clamp(targetRatio, 0.22, 1.0);
+
+    if (Math.abs(nextRatio - prevRatio) < 1e-4) {
+      return null;
+    }
+
+    rec.trimHeightFactor = nextRatio;
+    this.computeGrowthMultipliers(rec);
+    const batch = this.batches.get(rec.speciesId);
+    if (batch) batch.dirty = true;
+
+    return { prevRatio, nextRatio };
+  }
+
+  /**
+   * Aquascape Scissors brush-radius pruning across midground & background plants,
+   * adding subtle ±4% organic dome micro-variation so trimmed stems form a natural contoured canopy.
+   */
+  public trimPlantsInRadius(
+    worldCenter: THREE.Vector3,
+    radius: number,
+    targetRatio?: number
+  ): Array<{ uid: string; prevRatio: number; nextRatio: number }> {
+    const trimmed: Array<{ uid: string; prevRatio: number; nextRatio: number }> = [];
+    const safeRadius = Math.max(0.08, radius);
+
+    for (let i = 0; i < this.orderedPlants.length; i++) {
+      const rec = this.orderedPlants[i];
+      if (rec.category !== 'midground' && rec.category !== 'background') {
+        continue;
+      }
+
+      const dx = rec.position.x - worldCenter.x;
+      const dz = rec.position.z - worldCenter.z;
+      const distXZ = Math.hypot(dx, dz);
+      const effRadius = safeRadius + rec.spec.clumpRadius * 0.35 * rec.scale;
+      if (distXZ > effRadius) continue;
+
+      const prevRatio = rec.trimHeightFactor;
+      let nextRatio: number;
+
+      if (targetRatio === undefined) {
+        nextRatio = clamp(Math.max(0.26, prevRatio * 0.74), 0.22, 1.0);
+        if (prevRatio - nextRatio < 0.008) continue;
+      } else {
+        const radialT = clamp(distXZ / Math.max(0.1, effRadius), 0, 1);
+        const domeMicro = (0.5 - radialT) * 0.04 + Math.sin(rec.phase * 3.7) * 0.022;
+        const candidate = clamp(targetRatio + domeMicro, 0.22, 1.0);
+        // Only trim taller plants down during a target-preset brush pass
+        if (prevRatio <= candidate + 0.008) continue;
+        nextRatio = candidate;
+      }
+
+      rec.trimHeightFactor = nextRatio;
+      this.computeGrowthMultipliers(rec);
+      const batch = this.batches.get(rec.speciesId);
+      if (batch) batch.dirty = true;
+
+      trimmed.push({ uid: rec.uid, prevRatio, nextRatio });
+    }
+
+    return trimmed;
   }
 
   public removePlant(uid: string): boolean {
@@ -611,7 +716,12 @@ export class PlantManager implements IPlantModule {
     const hitPt = new THREE.Vector3();
 
     for (const rec of this.orderedPlants) {
-      const h = rec.spec.maxHeight * 0.45 * rec.scale * rec.heightGrowthMul;
+      const h =
+        rec.spec.maxHeight *
+        0.45 *
+        rec.scale *
+        rec.heightGrowthMul *
+        rec.trimHeightFactor;
       sphere.center.copy(rec.position).addScaledVector(rec.worldNormal, h * 0.65);
       sphere.radius = Math.max(0.11, rec.spec.clumpRadius * 0.55 * rec.scale * rec.bushGrowthMul);
       if (raycaster.ray.intersectSphere(sphere, hitPt)) {
@@ -671,6 +781,7 @@ export class PlantManager implements IPlantModule {
     this.spatialGrid.clear();
     this.selectedUid = null;
     this.hoveredUid = null;
+    this.pearlingSystem.clear();
 
     for (const batch of this.batches.values()) {
       batch.records.length = 0;
@@ -762,10 +873,23 @@ export class PlantManager implements IPlantModule {
 
     // 6. Flush dirty InstancedMesh High/Low LOD buffers
     this.flushDirtyBatches();
+
+    // 7. Update photosynthetic oxygen pearling micro-bubbles on illuminated foliage
+    this.pearlingSystem.update(
+      safeDt,
+      elapsed,
+      this.orderedPlants,
+      waterState,
+      this.tankSpec,
+      (pos) => (this.ctx ? this.ctx.getLightFieldAt(pos) : 0.9),
+      this.timeAcceleration
+    );
   }
 
   public dispose(): void {
     this.clearAllPlants();
+    this.group.remove(this.pearlingSystem.mesh);
+    this.pearlingSystem.dispose();
     for (const batch of this.batches.values()) {
       this.group.remove(batch.high.mesh);
       this.group.remove(batch.low.mesh);
@@ -1019,8 +1143,10 @@ export class PlantManager implements IPlantModule {
     this._tmpQuatSpin.setFromAxisAngle(this._tmpAlignUp, rec.rotationY);
     this._tmpQuatFinal.multiplyQuaternions(this._tmpQuatSpin, this._tmpQuatAlign);
 
-    const sxz = rec.scale * rec.bushGrowthMul;
-    const sy = rec.scale * rec.heightGrowthMul;
+    const trimY = rec.trimHeightFactor;
+    const trimXZ = 0.65 + 0.35 * trimY;
+    const sxz = rec.scale * rec.bushGrowthMul * trimXZ;
+    const sy = rec.scale * rec.heightGrowthMul * trimY;
     this._tmpScale.set(sxz, sy, sxz);
 
     // Embed substrate roots 0.008 units (~0.8mm) into granular soil so zero gap appears on slopes
@@ -1072,7 +1198,8 @@ export class PlantManager implements IPlantModule {
       rec.heightGrowthMul = Math.min(rawHeightMul, maxReachMul);
       rec.bushGrowthMul = 0.65 + 0.42 * Math.min(1.45, Math.pow(m, 0.75));
 
-      const estCrownTop = rec.position.y + baseCrownH * rec.heightGrowthMul;
+      const estCrownTop =
+        rec.position.y + baseCrownH * rec.heightGrowthMul * rec.trimHeightFactor;
       const surfRef =
         waterState.waterSurfaceY > 0.25 ? waterState.waterSurfaceY : this.tankSpec.height * 0.88;
       rec.surfaceBend = clamp((estCrownTop - (surfRef - 0.35)) / 0.48, 0, 1);
@@ -1127,6 +1254,16 @@ export class PlantManager implements IPlantModule {
         const prevBend = rec.surfaceBend;
         this.computeGrowthMultipliers(rec);
         if (Math.abs(rec.surfaceBend - prevBend) > 0.005) {
+          changed = true;
+        }
+      }
+
+      // 1b. Regrow pruned midground/background bushes smoothly back toward full height (1.0)
+      if (rec.trimHeightFactor < 1.0) {
+        const prevTrim = rec.trimHeightFactor;
+        rec.trimHeightFactor = Math.min(1.0, rec.trimHeightFactor + deltaGrowth * 0.58);
+        if (Math.abs(rec.trimHeightFactor - prevTrim) > 0.0015) {
+          this.computeGrowthMultipliers(rec);
           changed = true;
         }
       }
@@ -1213,9 +1350,10 @@ export class PlantManager implements IPlantModule {
         continue;
       }
 
+      const mound = this.computeSpatialMoundFactor(nx, nz, spec.category);
       this._tmpCandidate.set(nx, ny, nz);
       const child = this.addPlant(spec.id, this._tmpCandidate, {
-        scale: clamp(parent.scale * (0.86 + Math.random() * 0.24), 0.55, 1.45),
+        scale: clamp(mound.scaleMul * (0.86 + Math.random() * 0.26), 0.52, 1.48),
         rotationY: Math.random() * Math.PI * 2,
         maturity: 0.18,
         colorFactor: parent.colorFactor * 0.7,
@@ -1325,6 +1463,38 @@ export class PlantManager implements IPlantModule {
     out.set(hx0 - hx1, 2 * eps, hz0 - hz1);
     if (out.lengthSq() < 1e-8) return out.set(0, 1, 0);
     return out.normalize();
+  }
+
+  /**
+   * Smooth 2D multi-octave botanical mounding wave + front-to-back depth perspective lift
+   * so planted zones form natural rolling hills (高低起伏层次) instead of uniform flat rows.
+   */
+  private computeSpatialMoundFactor(
+    x: number,
+    z: number,
+    category: PlantBotanicalSpec['category']
+  ): { scaleMul: number; maturityBase: number } {
+    const w1 = Math.sin(x * 1.42 + 0.55) * Math.cos(z * 1.58 - 0.32);
+    const w2 = Math.sin(x * 2.65 - z * 2.1 + 1.15);
+    const hill = 0.6 * w1 + 0.4 * w2; // -1..1
+    const depthBack = clamp(0.5 - z / Math.max(1.0, this.tankSpec.depth), 0, 1); // 0 front -> 1 back
+
+    if (category === 'background') {
+      return {
+        scaleMul: clamp(0.84 + 0.22 * depthBack + 0.16 * hill, 0.72, 1.24),
+        maturityBase: clamp(0.58 + 0.26 * depthBack + 0.14 * hill, 0.46, 1.02),
+      };
+    }
+    if (category === 'midground') {
+      return {
+        scaleMul: clamp(0.9 + 0.14 * depthBack + 0.17 * hill, 0.74, 1.22),
+        maturityBase: clamp(0.64 + 0.16 * depthBack + 0.14 * hill, 0.5, 0.98),
+      };
+    }
+    return {
+      scaleMul: clamp(0.92 + 0.1 * depthBack + 0.18 * hill, 0.74, 1.2),
+      maturityBase: clamp(0.66 + 0.12 * depthBack + 0.15 * hill, 0.5, 0.96),
+    };
   }
 
   private computeFoliageHorizontalReach(spec: PlantBotanicalSpec, scale = 1): number {

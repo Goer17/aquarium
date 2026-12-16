@@ -107,7 +107,15 @@ export type LanguageId = 'zh' | 'en';
 
 export type AppMode = 'scape' | 'view';
 
-export type ToolMode = 'select' | 'move' | 'rotate' | 'scale' | 'shovel' | 'glue' | 'delete';
+export type ToolMode =
+  | 'select'
+  | 'move'
+  | 'rotate'
+  | 'scale'
+  | 'shovel'
+  | 'scissors'
+  | 'glue'
+  | 'delete';
 
 export type ShovelAction = 'raise' | 'lower' | 'smooth';
 
@@ -180,6 +188,14 @@ export interface ShovelBrushConfig {
   radius: number;
   /** Strength factor 0..1 */
   strength: number;
+}
+
+export interface ScissorsBrushConfig {
+  mode: 'step' | 'target';
+  /** Target height ratio (0.22 .. 1.0, e.g. 0.35 / 0.55 / 0.75) when mode === 'target' */
+  targetRatio: number;
+  /** World units pruning brush radius (e.g. 0.3 .. 2.0) */
+  radius: number;
 }
 
 export type HardscapeCategory = 'rock' | 'driftwood' | 'custom';
@@ -276,6 +292,8 @@ export interface PlacedPlant {
   maturity: number;
   /** Reddening / high-light coloration progress 0..1 */
   colorFactor?: number;
+  /** Aquascape scissors pruned height multiplier (0.22..1.0, default 1.0) */
+  trimHeightFactor?: number;
   glueAnchor?: GlueAnchor;
   isRunnerChild?: boolean;
 }
@@ -445,6 +463,7 @@ export interface SerializedPlantItem {
   scale: number;
   maturity: number;
   colorFactor?: number;
+  trimHeightFactor?: number;
   glueAnchor?: SerializedGlueAnchor;
   isRunnerChild?: boolean;
 }
@@ -611,9 +630,19 @@ export interface IPlantModule {
       scale?: number;
       rotationY?: number;
       maturity?: number;
+      trimHeightFactor?: number;
       uid?: string;
     }
   ): PlacedPlant | null;
+  trimPlant?(
+    uid: string,
+    targetRatio?: number
+  ): { prevRatio: number; nextRatio: number } | null;
+  trimPlantsInRadius?(
+    worldCenter: THREE.Vector3,
+    radius: number,
+    targetRatio?: number
+  ): Array<{ uid: string; prevRatio: number; nextRatio: number }>;
   plantBrush?(
     speciesId: string,
     center: THREE.Vector3,

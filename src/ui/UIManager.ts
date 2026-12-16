@@ -15,6 +15,7 @@ import {
   type MainLightConfig,
   type PlantCategory,
   type PlantSpeciesDef,
+  type ScissorsBrushConfig,
   type ShovelAction,
   type ShovelBrushConfig,
   type SlopePresetId,
@@ -104,9 +105,10 @@ export interface UICallbacks {
   onResetTank?: () => void;
   onImmersiveChange?: (immersive: boolean) => void;
 
-  // Bottom Editing Toolbar, Shovel, Glue, Delete, Undo/Redo
+  // Bottom Editing Toolbar, Shovel, Scissors, Glue, Delete, Undo/Redo
   onToolModeChange?: (tool: ToolMode) => void;
   onShovelConfigChange?: (config: ShovelBrushConfig) => void;
+  onScissorsConfigChange?: (config: ScissorsBrushConfig) => void;
   onApplySlopePreset?: (preset: SlopePresetId) => void;
   onDeleteSelected?: () => void;
   onUndo?: () => void;
@@ -263,7 +265,7 @@ export class UIManager implements IUIModule {
   private activeTab: RightDrawerTabId = 'hardscape';
   private drawerCollapsed = false;
   private immersive = false;
-  private openPopover: 'camera' | 'scene' | null = null;
+  private openPopover: 'camera' | 'growth' | 'scene' | null = null;
   private lightAdvOpen = false;
   private faunaPopExpanded = false;
 
@@ -286,6 +288,11 @@ export class UIManager implements IUIModule {
     action: 'raise',
     radius: 0.9,
     strength: 0.45,
+  };
+  private scissorsConfig: ScissorsBrushConfig = {
+    mode: 'step',
+    targetRatio: 0.55,
+    radius: 0.75,
   };
   private plantBrush: PlantBrushConfig = {
     multiClump: false,
@@ -724,10 +731,11 @@ export class UIManager implements IUIModule {
 
   private renderRightIsland(): void {
     const t = this.t;
-    const normSpeed = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
-    const speedClass = normSpeed === 20 ? 'speed-20x' : normSpeed === 5 ? 'speed-5x' : '';
-    const growthText = normSpeed > 0 ? `${normSpeed}x` : t.timeLabel;
-    const showDays = normSpeed > 0 || this.simulatedGrowthDays >= 0.1;
+    const isGrowing = this.timeSpeed > 0;
+    const speedClass = isGrowing ? (this.timeSpeed >= 18 ? 'speed-20x' : 'speed-active') : '';
+    const growthText = isGrowing ? t.timeRunningLabel(this.timeSpeed) : t.timeLabel;
+    const growthTip = isGrowing ? t.timeRunningTip : t.timeTip;
+    const showDays = isGrowing || this.simulatedGrowthDays >= 0.1;
     const daysText =
       this.lang === 'en'
         ? `${this.simulatedGrowthDays.toFixed(1)}d`
@@ -769,17 +777,32 @@ export class UIManager implements IUIModule {
         }
       </div>
 
-      <!-- 2. Growth Speed Cycling Pill (Off -> 5x -> 20x -> Off) + 1-Click Stop -->
-      <div class="aq-growth-pill ${speedClass}" id="aq-growth-pill-wrap">
-        <button type="button" class="aq-growth-main-btn" id="aq-growth-cycle-btn" title="${escapeHtml(t.timeTip)}">
+      <!-- 2. Growth Button: Opens speed popover when OFF, stops immediately on 1 click when RUNNING -->
+      <div class="aq-popover-wrap">
+        <button type="button" class="aq-btn ghost aq-growth-btn ${speedClass} ${!isGrowing && this.openPopover === 'growth' ? 'active' : ''}" id="aq-growth-btn" title="${escapeHtml(growthTip)}">
           ${UI_ICONS.leafPulse}
           <span id="aq-growth-btn-label">${escapeHtml(growthText)}</span>
           <span class="aq-growth-day-tag ${showDays ? '' : 'aq-hidden'}" id="aq-growth-btn-days">${escapeHtml(daysText)}</span>
+          ${!isGrowing ? `<span class="aq-chevron-mini">${UI_ICONS.chevronDown}</span>` : ''}
         </button>
-        <button type="button" class="aq-growth-stop-btn ${normSpeed > 0 ? '' : 'aq-hidden'}" id="aq-growth-stop-btn" title="${escapeHtml(t.timeStopTip)}">
-          ${UI_ICONS.stopSquare}
-          <span>${escapeHtml(t.timeStopLabel)}</span>
-        </button>
+        ${
+          !isGrowing && this.openPopover === 'growth'
+            ? `<div class="aq-popover-menu" role="menu">
+                <button type="button" class="aq-menu-item" data-growth-speed="2">
+                  <span class="aq-menu-item-left">${UI_ICONS.leafPulse}<span>${escapeHtml(t.growthOpt2x)}</span></span>
+                </button>
+                <button type="button" class="aq-menu-item" data-growth-speed="5">
+                  <span class="aq-menu-item-left">${UI_ICONS.leafPulse}<span>${escapeHtml(t.growthOpt5x)}</span></span>
+                </button>
+                <button type="button" class="aq-menu-item" data-growth-speed="10">
+                  <span class="aq-menu-item-left">${UI_ICONS.leafPulse}<span>${escapeHtml(t.growthOpt10x)}</span></span>
+                </button>
+                <button type="button" class="aq-menu-item" data-growth-speed="20">
+                  <span class="aq-menu-item-left">${UI_ICONS.leafPulse}<span>${escapeHtml(t.growthOpt20x)}</span></span>
+                </button>
+              </div>`
+            : ''
+        }
       </div>
 
       <!-- 3. Scene Menu (⋯) Popover -->
@@ -856,27 +879,32 @@ export class UIManager implements IUIModule {
       this.setImmersive(true);
     });
 
-    // Growth Speed Cycling (reads live this.timeSpeed: 0 -> 5 -> 20 -> 0)
-    this.islandRightEl.querySelector('#aq-growth-cycle-btn')?.addEventListener('click', () => {
-      const cur = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
-      const nextSpd = cur === 0 ? 5 : cur === 5 ? 20 : 0;
-      this.setTimeAcceleration(nextSpd);
-      this.cb.onTimeAccelerationChange?.(nextSpd);
-      if (nextSpd > 0) {
-        this.showToast(this.t.toastSpeedOn(nextSpd), 'success');
-      } else {
+    // Growth Button: if running -> stop immediately in 1 click; if off -> toggle speed selection popover
+    this.islandRightEl.querySelector('#aq-growth-btn')?.addEventListener('click', () => {
+      if (this.timeSpeed > 0) {
+        this.openPopover = null;
+        this.setTimeAcceleration(0);
+        this.cb.onTimeAccelerationChange?.(0);
+        this.renderRightIsland();
         this.showToast(this.t.toastSpeedOff, 'info');
+      } else {
+        this.openPopover = this.openPopover === 'growth' ? null : 'growth';
+        this.renderRightIsland();
       }
     });
 
-    // 1-Click Direct Pause / Stop Growth Button
-    this.islandRightEl.querySelector('#aq-growth-stop-btn')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (this.timeSpeed !== 0) {
-        this.setTimeAcceleration(0);
-        this.cb.onTimeAccelerationChange?.(0);
-        this.showToast(this.t.toastSpeedOff, 'info');
-      }
+    // Growth Speed Selection Options (2x / 5x / 10x / 20x)
+    this.islandRightEl.querySelectorAll<HTMLButtonElement>('[data-growth-speed]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const spd = Number(btn.dataset.growthSpeed ?? 0);
+        if (spd > 0) {
+          this.openPopover = null;
+          this.setTimeAcceleration(spd);
+          this.cb.onTimeAccelerationChange?.(spd);
+          this.renderRightIsland();
+          this.showToast(this.t.toastSpeedOn(spd), 'success');
+        }
+      });
     });
 
     // Scene Menu Actions
@@ -1092,6 +1120,53 @@ export class UIManager implements IUIModule {
       this.subbarSlotEl.appendChild(shovelBar);
     }
 
+    // 1b) Aquascape Scissors Height-Trimming Sub-Bar
+    if (this.toolMode === 'scissors') {
+      const scisBar = document.createElement('div');
+      scisBar.className = 'aq-subbar';
+      const isStep = this.scissorsConfig.mode === 'step';
+      const curTarget = Math.round(this.scissorsConfig.targetRatio * 100);
+
+      scisBar.innerHTML = `
+        <span class="aq-subbar-label">${UI_ICONS.toolScissors} ${escapeHtml(t.scissorsBarTitle)}</span>
+        <div class="aq-segmented">
+          <button type="button" class="aq-seg-btn ${!isStep && curTarget === 35 ? 'active' : ''}" data-scis-preset="0.35">${escapeHtml(t.scissorsLow)}</button>
+          <button type="button" class="aq-seg-btn ${!isStep && curTarget === 55 ? 'active' : ''}" data-scis-preset="0.55">${escapeHtml(t.scissorsMid)}</button>
+          <button type="button" class="aq-seg-btn ${!isStep && curTarget === 75 ? 'active' : ''}" data-scis-preset="0.75">${escapeHtml(t.scissorsLight)}</button>
+          <button type="button" class="aq-seg-btn ${isStep ? 'active' : ''}" data-scis-preset="step" title="${escapeHtml(t.scissorsStepTip)}">${escapeHtml(t.scissorsStep)}</button>
+        </div>
+        <label class="aq-inline-slider">
+          <span>${escapeHtml(t.scissorsRadius)}</span>
+          <input type="range" class="aq-slider" id="aq-scis-radius" min="0.3" max="2.0" step="0.05" value="${this.scissorsConfig.radius}" />
+          <span id="aq-scis-radius-val">${Math.round(this.scissorsConfig.radius * 10)}cm</span>
+        </label>
+      `;
+
+      scisBar.querySelectorAll<HTMLButtonElement>('[data-scis-preset]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.scisPreset!;
+          if (val === 'step') {
+            this.scissorsConfig.mode = 'step';
+          } else {
+            this.scissorsConfig.mode = 'target';
+            this.scissorsConfig.targetRatio = parseFloat(val);
+          }
+          this.cb.onScissorsConfigChange?.({ ...this.scissorsConfig });
+          this.renderSubbar();
+        });
+      });
+
+      const scisRad = scisBar.querySelector<HTMLInputElement>('#aq-scis-radius');
+      const scisRadVal = scisBar.querySelector<HTMLElement>('#aq-scis-radius-val');
+      scisRad?.addEventListener('input', () => {
+        this.scissorsConfig.radius = parseFloat(scisRad.value);
+        if (scisRadVal) scisRadVal.textContent = `${Math.round(this.scissorsConfig.radius * 10)}cm`;
+        this.cb.onScissorsConfigChange?.({ ...this.scissorsConfig });
+      });
+
+      this.subbarSlotEl.appendChild(scisBar);
+    }
+
     // 2) Aquascape Glue Contextual Helper Banner
     if (this.toolMode === 'glue') {
       const glueBanner = document.createElement('div');
@@ -1160,7 +1235,12 @@ export class UIManager implements IUIModule {
         this.cb.onSelectCatalogItem?.(null);
       });
       this.subbarSlotEl.appendChild(placeBar);
-    } else if (this.stats.selectedLabel && this.toolMode !== 'shovel' && this.toolMode !== 'glue') {
+    } else if (
+      this.stats.selectedLabel &&
+      this.toolMode !== 'shovel' &&
+      this.toolMode !== 'scissors' &&
+      this.toolMode !== 'glue'
+    ) {
       const selBar = document.createElement('div');
       selBar.className = 'aq-subbar';
       const localizedSel = resolveLocalizedItemName(this.lang, {
@@ -1226,6 +1306,9 @@ export class UIManager implements IUIModule {
       <button type="button" class="aq-tool-btn ${this.toolMode === 'shovel' ? 'active' : ''}" data-tool="shovel" title="${escapeHtml(t.toolShovelTip)}">
         ${UI_ICONS.toolShovel}<span>${escapeHtml(t.toolShovel)}</span>
       </button>
+      <button type="button" class="aq-tool-btn ${this.toolMode === 'scissors' ? 'active' : ''}" data-tool="scissors" title="${escapeHtml(t.toolScissorsTip)}">
+        ${UI_ICONS.toolScissors}<span>${escapeHtml(t.toolScissors)}</span>
+      </button>
       <button type="button" class="aq-tool-btn ${this.toolMode === 'glue' ? 'active' : ''}" data-tool="glue" title="${escapeHtml(t.toolGlueTip)}">
         ${UI_ICONS.toolGlue}<span>${escapeHtml(t.toolGlue)}</span>
       </button>
@@ -1244,7 +1327,7 @@ export class UIManager implements IUIModule {
     this.bottomDockEl.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextTool = btn.dataset.tool as ToolMode;
-        if (nextTool === 'shovel' && this.activeCatalogItem) {
+        if ((nextTool === 'shovel' || nextTool === 'scissors') && this.activeCatalogItem) {
           this.activeCatalogItem = null;
           this.cb.onSelectCatalogItem?.(null);
         }
@@ -1770,7 +1853,11 @@ export class UIManager implements IUIModule {
             category: item.category,
             canGlue: Boolean(item.canGlue),
           };
-          if (this.toolMode === 'shovel' || (this.toolMode === 'glue' && !item.canGlue)) {
+          if (
+            this.toolMode === 'shovel' ||
+            this.toolMode === 'scissors' ||
+            (this.toolMode === 'glue' && !item.canGlue)
+          ) {
             this.setToolMode('move');
             this.cb.onToolModeChange?.('move');
           }
@@ -2001,7 +2088,11 @@ export class UIManager implements IUIModule {
             category: plant.category,
             canGlue: isEpiphyte,
           };
-          if (this.toolMode === 'shovel' || (this.toolMode === 'glue' && !isEpiphyte)) {
+          if (
+            this.toolMode === 'shovel' ||
+            this.toolMode === 'scissors' ||
+            (this.toolMode === 'glue' && !isEpiphyte)
+          ) {
             this.setToolMode('move');
             this.cb.onToolModeChange?.('move');
           }
@@ -2782,8 +2873,7 @@ export class UIManager implements IUIModule {
   private updateGrowthDayTagDOM(): void {
     const daysEl = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-btn-days');
     if (!daysEl) return;
-    const norm = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
-    const showDays = norm > 0 || this.simulatedGrowthDays >= 0.1;
+    const showDays = this.timeSpeed > 0 || this.simulatedGrowthDays >= 0.1;
     const txt =
       this.lang === 'en'
         ? `${this.simulatedGrowthDays.toFixed(1)}d`
@@ -2876,20 +2966,27 @@ export class UIManager implements IUIModule {
   }
 
   public setTimeAcceleration(speed: number): void {
-    this.timeSpeed = speed;
-    const norm = speed >= 15 ? 20 : speed >= 2 ? 5 : 0;
-    const pill = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-pill-wrap');
+    const prevRunning = this.timeSpeed > 0;
+    this.timeSpeed = Math.max(0, Number.isFinite(speed) ? speed : 0);
+    const nowRunning = this.timeSpeed > 0;
+    if (nowRunning && this.openPopover === 'growth') {
+      this.openPopover = null;
+    }
+
+    if (prevRunning !== nowRunning && this.islandRightEl) {
+      this.renderRightIsland();
+      return;
+    }
+
+    const btn = this.islandRightEl?.querySelector<HTMLButtonElement>('#aq-growth-btn');
     const lbl = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-btn-label');
-    const stopBtn = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-stop-btn');
-    if (pill) {
-      pill.classList.toggle('speed-5x', norm === 5);
-      pill.classList.toggle('speed-20x', norm === 20);
+    if (btn) {
+      btn.classList.toggle('speed-active', nowRunning && this.timeSpeed < 18);
+      btn.classList.toggle('speed-20x', this.timeSpeed >= 18);
+      btn.title = nowRunning ? this.t.timeRunningTip : this.t.timeTip;
     }
     if (lbl) {
-      lbl.textContent = norm > 0 ? `${norm}x` : this.t.timeLabel;
-    }
-    if (stopBtn) {
-      stopBtn.classList.toggle('aq-hidden', norm === 0);
+      lbl.textContent = nowRunning ? this.t.timeRunningLabel(this.timeSpeed) : this.t.timeLabel;
     }
     this.updateGrowthDayTagDOM();
   }
@@ -2924,6 +3021,15 @@ export class UIManager implements IUIModule {
 
   public getShovelConfig(): ShovelBrushConfig {
     return { ...this.shovelConfig };
+  }
+
+  public syncScissorsConfig(config: Partial<ScissorsBrushConfig>): void {
+    this.scissorsConfig = { ...this.scissorsConfig, ...config };
+    if (this.toolMode === 'scissors') this.renderSubbar();
+  }
+
+  public getScissorsConfig(): ScissorsBrushConfig {
+    return { ...this.scissorsConfig };
   }
 
   public getPlantBrushConfig(): PlantBrushConfig {

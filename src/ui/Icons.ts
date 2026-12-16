@@ -94,6 +94,14 @@ export const UI_ICONS = {
     <path d="M7.5 11.5l5 5-3.8 3.8a3.5 3.5 0 0 1-5-5l3.8-3.8z" fill="currentColor" fill-opacity="0.2"/>
   </svg>`,
 
+  toolScissors: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="6" cy="6" r="3"/>
+    <circle cx="6" cy="18" r="3"/>
+    <path d="M20 4L8.12 15.88"/>
+    <path d="M14.47 14.48L20 20"/>
+    <path d="M8.12 8.12L12 12"/>
+  </svg>`,
+
   toolGlue: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
     <path d="M15 3l6 6-8.5 8.5a3 3 0 0 1-4.2 0l-1.8-1.8a3 3 0 0 1 0-4.2L15 3z"/>
     <path d="M12.5 5.5l6 6"/>

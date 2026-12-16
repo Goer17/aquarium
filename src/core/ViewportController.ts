@@ -15,6 +15,7 @@ import type {
   PlacedPlant,
   PlantSpeciesDef,
   RaycastHitInfo,
+  ScissorsBrushConfig,
   ShovelBrushConfig,
   TankSpec,
   ToolMode,
@@ -31,6 +32,14 @@ export interface SelectionState {
 
 interface GluePulseFx {
   mesh: THREE.Mesh;
+  age: number;
+  duration: number;
+}
+
+interface LeafClippingFx {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  spin: THREE.Vector3;
   age: number;
   duration: number;
 }
@@ -72,6 +81,11 @@ export class ViewportController {
     radius: 0.75,
     strength: 0.55,
   };
+  private scissorsConfig: ScissorsBrushConfig = {
+    mode: 'target',
+    targetRatio: 0.55,
+    radius: 0.72,
+  };
 
   private selection: SelectionState | null = null;
   private readonly selectionProxy = new THREE.Object3D();
@@ -82,10 +96,14 @@ export class ViewportController {
   private readonly shovelRing: THREE.LineLoop;
   private readonly shovelDisc: THREE.Mesh;
   private readonly shovelRingSegments = 48;
+  private readonly scissorsRing: THREE.LineLoop;
+  private readonly scissorsDisc: THREE.Mesh;
+  private readonly leafClippingGeo: THREE.BufferGeometry;
   private readonly placementCursor: THREE.Group;
   private readonly placementRingMat: THREE.MeshBasicMaterial;
   private readonly selectionHalo: THREE.Mesh;
   private readonly gluePulses: GluePulseFx[] = [];
+  private readonly leafClippings: LeafClippingFx[] = [];
 
   // Pointer & drag state
   private isPointerDown = false;
@@ -93,6 +111,10 @@ export class ViewportController {
   private isShovelStroking = false;
   private shovelBeforeSnapshot: Float32Array | null = null;
   private lastShovelPoint: THREE.Vector3 | null = null;
+
+  private isScissorsStroking = false;
+  private scissorsStrokeRecords = new Map<string, { prevRatio: number; nextRatio: number }>();
+  private scissorsTouchedForegroundOnly = false;
 
   private isDirectDragging = false;
   private directDragPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -163,6 +185,38 @@ export class ViewportController {
     this.shovelDisc.visible = false;
     this.shovelDisc.renderOrder = 949;
     this.overlayGroup.add(this.shovelDisc);
+
+    // 1b. Aquascape Scissors canopy pruning halo + leaf clipping geometry
+    const scPositions = new Float32Array(this.shovelRingSegments * 3);
+    const scRingGeo = new THREE.BufferGeometry();
+    scRingGeo.setAttribute('position', new THREE.BufferAttribute(scPositions, 3));
+    const scRingMat = new THREE.LineBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.94,
+      depthTest: false,
+    });
+    this.scissorsRing = new THREE.LineLoop(scRingGeo, scRingMat);
+    this.scissorsRing.visible = false;
+    this.scissorsRing.renderOrder = 955;
+    this.overlayGroup.add(this.scissorsRing);
+
+    const scDiscGeo = new THREE.RingGeometry(0.06, 1.0, 40);
+    scDiscGeo.rotateX(-Math.PI / 2);
+    const scDiscMat = new THREE.MeshBasicMaterial({
+      color: 0xfbbf24,
+      transparent: true,
+      opacity: 0.13,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    this.scissorsDisc = new THREE.Mesh(scDiscGeo, scDiscMat);
+    this.scissorsDisc.visible = false;
+    this.scissorsDisc.renderOrder = 954;
+    this.overlayGroup.add(this.scissorsDisc);
+
+    const clipGeo = new THREE.PlaneGeometry(0.055, 0.024);
+    this.leafClippingGeo = clipGeo;
 
     // 2. Placement & Glue surface normal cursor
     this.placementCursor = new THREE.Group();
@@ -369,6 +423,8 @@ export class ViewportController {
       this.activeCatalogItem = null;
       this.shovelRing.visible = false;
       this.shovelDisc.visible = false;
+      this.scissorsRing.visible = false;
+      this.scissorsDisc.visible = false;
       this.placementCursor.visible = false;
       this.deps.getHardscape()?.setGluePreview?.(null);
     }
@@ -388,7 +444,7 @@ export class ViewportController {
       }
     }
     this.toolMode = tool;
-    if (tool === 'shovel') {
+    if (tool === 'shovel' || tool === 'scissors') {
       this.activeCatalogItem = null;
       this.deps.getUI()?.setActiveCatalogItem?.(null);
     }
@@ -398,6 +454,10 @@ export class ViewportController {
     if (tool !== 'shovel') {
       this.shovelRing.visible = false;
       this.shovelDisc.visible = false;
+    }
+    if (tool !== 'scissors') {
+      this.scissorsRing.visible = false;
+      this.scissorsDisc.visible = false;
     }
     this.refreshTransformGizmo();
     this.deps.onStateChanged();
@@ -414,7 +474,11 @@ export class ViewportController {
         this.appMode = 'scape';
         this.deps.getUI()?.setAppMode?.('scape');
       }
-      if (this.toolMode === 'shovel' || this.toolMode === 'delete') {
+      if (
+        this.toolMode === 'shovel' ||
+        this.toolMode === 'scissors' ||
+        this.toolMode === 'delete'
+      ) {
         this.toolMode = item.canGlue ? 'glue' : 'select';
         this.deps.getUI()?.setToolMode?.(this.toolMode);
       }
@@ -462,6 +526,14 @@ export class ViewportController {
 
   public getShovelConfig(): ShovelBrushConfig {
     return { ...this.shovelConfig };
+  }
+
+  public setScissorsConfig(patch: Partial<ScissorsBrushConfig>): void {
+    this.scissorsConfig = { ...this.scissorsConfig, ...patch };
+  }
+
+  public getScissorsConfig(): ScissorsBrushConfig {
+    return { ...this.scissorsConfig };
   }
 
   public getSelection(): SelectionState | null {
@@ -948,6 +1020,20 @@ export class ViewportController {
       return;
     }
 
+    // 2b. Aquascape Scissors Height-Trimming Mode
+    if (this.toolMode === 'scissors' && !this.activeCatalogItem) {
+      const targetPt = this.resolveScissorsCenter();
+      if (targetPt) {
+        this.isScissorsStroking = true;
+        this.scissorsStrokeRecords.clear();
+        this.scissorsTouchedForegroundOnly = false;
+        this.deps.cameraController.setOrbitEnabled(false);
+        this.applyScissorsAt(targetPt);
+        this.updateScissorsOverlay(targetPt.x, targetPt.z);
+      }
+      return;
+    }
+
     // 3. Active Catalog Item Placement (Hardscape / Plant / Fauna)
     if (this.activeCatalogItem) {
       const item = this.activeCatalogItem;
@@ -1097,6 +1183,16 @@ export class ViewportController {
       return;
     }
 
+    // 1b. Active Scissors Pruning Sweep
+    if (this.isScissorsStroking) {
+      const targetPt = this.resolveScissorsCenter();
+      if (targetPt) {
+        this.applyScissorsAt(targetPt);
+        this.updateScissorsOverlay(targetPt.x, targetPt.z);
+      }
+      return;
+    }
+
     // 2. Active Plant Brush Painting
     if (this.isPlantPainting && this.activeCatalogItem?.type === 'plant') {
       const hit = this.raycastTankInterior({ includeHardscape: true });
@@ -1136,8 +1232,13 @@ export class ViewportController {
           const targetPos = planeHit.add(this.directDragOffset);
           const hardscape = this.deps.getHardscape();
           if (hardscape) {
+            const startSubY = hardscape.getSubstrateHeightAt(
+              this.gizmoStartPos.x,
+              this.gizmoStartPos.z
+            );
+            const relOffsetY = this.gizmoStartPos.y - startSubY;
             const subY = hardscape.getSubstrateHeightAt(targetPos.x, targetPos.z);
-            targetPos.y = Math.max(subY + 0.04, this.gizmoStartPos.y);
+            targetPos.y = Math.max(0.015, subY + relOffsetY);
           }
           this.selectionProxy.position.copy(targetPos);
           this.clampProxyToTank();
@@ -1185,6 +1286,12 @@ export class ViewportController {
       this.deps.onStateChanged();
     }
 
+    if (this.isScissorsStroking) {
+      this.isScissorsStroking = false;
+      this.deps.cameraController.setOrbitEnabled(true);
+      this.commitScissorsStrokeUndo();
+    }
+
     if (this.isPlantPainting) {
       this.isPlantPainting = false;
       this.deps.cameraController.setOrbitEnabled(true);
@@ -1201,6 +1308,7 @@ export class ViewportController {
       clickDist < 4 &&
       !this.activeCatalogItem &&
       this.toolMode !== 'shovel' &&
+      this.toolMode !== 'scissors' &&
       this.toolMode !== 'glue' &&
       this.transformControls.axis === null
     ) {
@@ -1292,6 +1400,9 @@ export class ViewportController {
       } else if (k === 'b' || k === '5') {
         this.setToolMode('shovel');
         this.deps.getUI()?.setToolMode?.('shovel');
+      } else if (k === 'c' || k === '7') {
+        this.setToolMode('scissors');
+        this.deps.getUI()?.setToolMode?.('scissors');
       } else if (k === 'g' || k === '6') {
         this.setToolMode('glue');
         this.deps.getUI()?.setToolMode?.('glue');
@@ -1359,10 +1470,30 @@ export class ViewportController {
     if (this.appMode === 'view') {
       this.shovelRing.visible = false;
       this.shovelDisc.visible = false;
+      this.scissorsRing.visible = false;
+      this.scissorsDisc.visible = false;
       this.placementCursor.visible = false;
       hardscape?.setGluePreview?.(null);
       return;
     }
+
+    if (this.toolMode === 'scissors' && !this.activeCatalogItem) {
+      this.shovelRing.visible = false;
+      this.shovelDisc.visible = false;
+      this.placementCursor.visible = false;
+      hardscape?.setGluePreview?.(null);
+      const pt = this.resolveScissorsCenter();
+      if (pt) {
+        this.updateScissorsOverlay(pt.x, pt.z);
+      } else {
+        this.scissorsRing.visible = false;
+        this.scissorsDisc.visible = false;
+      }
+      return;
+    }
+
+    this.scissorsRing.visible = false;
+    this.scissorsDisc.visible = false;
 
     if (this.toolMode === 'shovel' && !this.activeCatalogItem) {
       this.placementCursor.visible = false;
@@ -1806,7 +1937,278 @@ export class ViewportController {
     }
   }
 
+  /* ==========================================================================
+   * Aquascape Scissors Canopy Pruning, Particles & Grouped Undo
+   * ======================================================================== */
+
+  private resolveScissorsCenter(): THREE.Vector3 | null {
+    const plants = this.deps.getPlants();
+    this.raycaster.setFromCamera(this.pointerNDC, this.deps.camera);
+    const ray = this.raycaster.ray;
+
+    // 1. Test midground/background plant canopies along the ray first so aiming at tall stems works!
+    if (plants) {
+      const all = plants.getPlacedPlants();
+      let bestPlant: PlacedPlant | null = null;
+      let bestRayDist = Infinity;
+      const samplePt = new THREE.Vector3();
+
+      for (const p of all) {
+        if (p.category !== 'midground' && p.category !== 'background') continue;
+        const sp = this.findPlantDef(p.speciesId);
+        const trim = p.trimHeightFactor ?? 1.0;
+        const maxH = (sp?.maxHeight ?? 1.2) * (p.scale || 1) * trim;
+        // Sample lower-mid and upper canopy centers
+        for (const frac of [0.35, 0.72]) {
+          samplePt.set(p.position.x, p.position.y + maxH * frac, p.position.z);
+          const pickR = Math.max(0.24, 0.34 * (p.scale || 1));
+          if (ray.distanceSqToPoint(samplePt) <= pickR * pickR) {
+            const d = samplePt.distanceTo(ray.origin);
+            if (d < bestRayDist) {
+              bestRayDist = d;
+              bestPlant = p;
+            }
+          }
+        }
+      }
+      if (bestPlant) {
+        return bestPlant.position.clone();
+      }
+    }
+
+    // 2. Fallback to interior substrate / hardscape raycast hit
+    const hit = this.raycastTankInterior({ includeHardscape: true });
+    return hit ? hit.point.clone() : null;
+  }
+
+  private updateScissorsOverlay(centerX: number, centerZ: number): void {
+    const hardscape = this.deps.getHardscape();
+    const spec = this.deps.getTankSpec();
+    if (!hardscape) return;
+
+    const r = this.scissorsConfig.radius;
+    const posAttr = this.scissorsRing.geometry.attributes.position as THREE.BufferAttribute;
+    const halfW = spec.width / 2 - 0.02;
+    const halfD = spec.depth / 2 - 0.02;
+    const targetH =
+      this.scissorsConfig.mode === 'target'
+        ? 0.25 + this.scissorsConfig.targetRatio * 0.85
+        : 0.65;
+
+    for (let i = 0; i < this.shovelRingSegments; i++) {
+      const angle = (i / this.shovelRingSegments) * Math.PI * 2;
+      const sx = THREE.MathUtils.clamp(centerX + Math.cos(angle) * r, -halfW, halfW);
+      const sz = THREE.MathUtils.clamp(centerZ + Math.sin(angle) * r, -halfD, halfD);
+      const sy = Math.min(
+        spec.height * 0.86,
+        hardscape.getSubstrateHeightAt(sx, sz) + targetH
+      );
+      posAttr.setXYZ(i, sx, sy, sz);
+    }
+    posAttr.needsUpdate = true;
+    this.scissorsRing.visible = true;
+
+    const centerY = Math.min(
+      spec.height * 0.86,
+      hardscape.getSubstrateHeightAt(centerX, centerZ) + targetH
+    );
+    this.scissorsDisc.position.set(centerX, centerY, centerZ);
+    this.scissorsDisc.scale.setScalar(r);
+    this.scissorsDisc.visible = true;
+  }
+
+  private spawnLeafClippingBurst(origin: THREE.Vector3, count = 4): void {
+    const colors = [0x4ade80, 0x86efac, 0x22c55e, 0xa3e635];
+    for (let i = 0; i < count; i++) {
+      if (this.leafClippings.length > 90) break;
+      const mat = new THREE.MeshBasicMaterial({
+        color: colors[i % colors.length],
+        transparent: true,
+        opacity: 0.92,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(this.leafClippingGeo, mat);
+      mesh.position.set(
+        origin.x + (Math.random() - 0.5) * 0.22,
+        origin.y + 0.18 + Math.random() * 0.35,
+        origin.z + (Math.random() - 0.5) * 0.22
+      );
+      mesh.rotation.set(
+        Math.random() * Math.PI,
+        Math.random() * Math.PI,
+        Math.random() * Math.PI
+      );
+      mesh.renderOrder = 975;
+      this.overlayGroup.add(mesh);
+      this.leafClippings.push({
+        mesh,
+        vel: new THREE.Vector3(
+          (Math.random() - 0.5) * 0.22,
+          0.26 + Math.random() * 0.24,
+          (Math.random() - 0.5) * 0.22
+        ),
+        spin: new THREE.Vector3(
+          (Math.random() - 0.5) * 5,
+          (Math.random() - 0.5) * 5,
+          (Math.random() - 0.5) * 5
+        ),
+        age: 0,
+        duration: 0.75 + Math.random() * 0.35,
+      });
+    }
+  }
+
+  private applyScissorsAt(center: THREE.Vector3): void {
+    const plants = this.deps.getPlants();
+    if (!plants) return;
+
+    const r = this.scissorsConfig.radius;
+    const isStep = this.scissorsConfig.mode === 'step';
+    const targetRatio = isStep ? undefined : this.scissorsConfig.targetRatio;
+
+    let trimmedBatch: Array<{ uid: string; prevRatio: number; nextRatio: number }> = [];
+
+    if (isStep && plants.trimPlant) {
+      // In step mode, trim each plant at most once per continuous drag sweep so 1 pass = 1 clean step cut
+      const rSq = r * r;
+      for (const p of plants.getPlacedPlants()) {
+        if (p.category !== 'midground' && p.category !== 'background') continue;
+        if (this.scissorsStrokeRecords.has(p.uid)) continue;
+        const dx = p.position.x - center.x;
+        const dz = p.position.z - center.z;
+        if (dx * dx + dz * dz <= rSq) {
+          const res = plants.trimPlant(p.uid, undefined);
+          if (res) {
+            trimmedBatch.push({ uid: p.uid, ...res });
+          }
+        }
+      }
+    } else if (plants.trimPlantsInRadius) {
+      trimmedBatch = plants.trimPlantsInRadius(center, r, targetRatio);
+    } else if (plants.trimPlant) {
+      const rSq = r * r;
+      for (const p of plants.getPlacedPlants()) {
+        if (p.category !== 'midground' && p.category !== 'background') continue;
+        const dx = p.position.x - center.x;
+        const dz = p.position.z - center.z;
+        if (dx * dx + dz * dz <= rSq) {
+          const res = plants.trimPlant(p.uid, targetRatio);
+          if (res) {
+            trimmedBatch.push({ uid: p.uid, ...res });
+          }
+        }
+      }
+    }
+
+    let cutCount = 0;
+    for (const item of trimmedBatch) {
+      if (Math.abs(item.nextRatio - item.prevRatio) < 0.004) continue;
+      const existing = this.scissorsStrokeRecords.get(item.uid);
+      if (existing) {
+        existing.nextRatio = item.nextRatio;
+      } else {
+        this.scissorsStrokeRecords.set(item.uid, {
+          prevRatio: item.prevRatio,
+          nextRatio: item.nextRatio,
+        });
+        const pObj = this.findPlantByUid(item.uid);
+        if (pObj) {
+          this.spawnLeafClippingBurst(pObj.position, 3);
+        }
+      }
+      cutCount++;
+    }
+
+    if (cutCount === 0 && this.scissorsStrokeRecords.size === 0) {
+      // Check if user clicked on foreground carpet so we can show a gentle hint on release
+      const rSq = (r + 0.15) * (r + 0.15);
+      for (const p of plants.getPlacedPlants()) {
+        if (p.category === 'foreground') {
+          const dx = p.position.x - center.x;
+          const dz = p.position.z - center.z;
+          if (dx * dx + dz * dz <= rSq) {
+            this.scissorsTouchedForegroundOnly = true;
+            break;
+          }
+        }
+      }
+    } else if (cutCount > 0) {
+      this.deps.onStateChanged();
+    }
+  }
+
+  private commitScissorsStrokeUndo(): void {
+    const plants = this.deps.getPlants();
+    if (!plants) return;
+
+    if (this.scissorsStrokeRecords.size === 0) {
+      if (this.scissorsTouchedForegroundOnly) {
+        const en = this.deps.getLanguage() === 'en';
+        this.deps
+          .getUI()
+          ?.showToast?.(
+            en
+              ? 'Aquascape Scissors trim midground & background plants'
+              : '水草剪刀仅修剪中景草与后景草高度',
+            'info'
+          );
+      }
+      this.scissorsTouchedForegroundOnly = false;
+      return;
+    }
+
+    const records = Array.from(this.scissorsStrokeRecords.entries()).map(
+      ([uid, rec]) => ({
+        uid,
+        prevRatio: rec.prevRatio,
+        nextRatio: rec.nextRatio,
+      })
+    );
+    this.scissorsStrokeRecords.clear();
+    this.scissorsTouchedForegroundOnly = false;
+
+    const en = this.deps.getLanguage() === 'en';
+    this.deps.undoManager.push({
+      label: en
+        ? `Trimmed ${records.length} plants`
+        : `修剪水草 ×${records.length}`,
+      undo: () => {
+        for (const r of records) {
+          plants.trimPlant?.(r.uid, r.prevRatio);
+        }
+      },
+      redo: () => {
+        for (const r of records) {
+          plants.trimPlant?.(r.uid, r.nextRatio);
+        }
+      },
+    });
+    this.deps.onStateChanged();
+  }
+
   public update(dt: number, elapsed: number): void {
+    // Animate floating pruned leaf clippings
+    const waterY = this.deps.getEnvironment()?.getWaterState().waterSurfaceY ?? 0;
+    for (let i = this.leafClippings.length - 1; i >= 0; i--) {
+      const fx = this.leafClippings[i];
+      fx.age += dt;
+      const t = Math.min(1, fx.age / fx.duration);
+      fx.mesh.position.addScaledVector(fx.vel, dt);
+      fx.mesh.position.x += Math.sin(elapsed * 7 + i) * 0.08 * dt;
+      if (waterY > 0.2 && fx.mesh.position.y > waterY - 0.03) {
+        fx.mesh.position.y = waterY - 0.03;
+      }
+      fx.mesh.rotation.x += fx.spin.x * dt;
+      fx.mesh.rotation.y += fx.spin.y * dt;
+      fx.mesh.rotation.z += fx.spin.z * dt;
+      (fx.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t * t) * 0.92;
+      if (t >= 1) {
+        this.overlayGroup.remove(fx.mesh);
+        (fx.mesh.material as THREE.Material).dispose();
+        this.leafClippings.splice(i, 1);
+      }
+    }
     // Animate glue bond pulses
     for (let i = this.gluePulses.length - 1; i >= 0; i--) {
       const fx = this.gluePulses[i];
@@ -1836,6 +2238,7 @@ export class ViewportController {
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('keydown', this.handleKeyDown);
+    this.leafClippingGeo.dispose();
     this.transformControls.dispose();
   }
 }

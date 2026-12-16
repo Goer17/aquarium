@@ -281,18 +281,18 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
   const colors = new Float32Array(vertCount * 3);
   const rng = mulberry32(params.seed);
 
-  // Generate fracture planes for angular rock types (Seiryu, Cloud Mist, Petrified Wood)
+  // Generate fracture planes for angular rock types (Seiryu, Lava, Cloud Mist, Petrified Wood)
   const planeNormals: Array<[number, number, number, number]> = [];
-  const planeCount = 7;
+  const planeCount = 9;
   for (let p = 0; p < planeCount; p++) {
     let nx = rng() * 2 - 1;
-    let ny = (rng() * 2 - 0.65) * 0.85;
+    let ny = (rng() * 2 - 0.62) * 0.88;
     let nz = rng() * 2 - 1;
     const len = Math.hypot(nx, ny, nz) || 1;
     nx /= len;
     ny /= len;
     nz /= len;
-    const dist = 0.68 + rng() * 0.28;
+    const dist = 0.64 + rng() * 0.28;
     planeNormals.push([nx, ny, nz, dist]);
   }
 
@@ -318,77 +318,110 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
       arch === 'seiryu_flat' ||
       arch === 'seiryu_cluster'
     ) {
-      // Angular planar facet clipping + sharp strata ridges + bright white calcite quartz veins
-      let facetClip = 1.18;
+      // Crisp angular planar facet cleavage + stepped strata ridges + raised white calcite quartz veins
+      let facetClip = 1.20;
+      let secondClip = 1.25;
       for (const [px, py, pz, pd] of planeNormals) {
         const dot = nx * px + ny * py + nz * pz;
-        if (dot > 0.15) {
-          facetClip = Math.min(facetClip, pd / (0.38 + 0.62 * dot));
+        if (dot > 0.08) {
+          const clipVal = pd / (0.30 + 0.70 * dot);
+          if (clipVal < facetClip) {
+            secondClip = facetClip;
+            facetClip = clipVal;
+          } else if (clipVal < secondClip) {
+            secondClip = clipVal;
+          }
         }
       }
-      const ridge = ridged3(nx * 2.1 + 3.1, ny * 2.6 + 1.4, nz * 2.1 - 2.3, 4, seed);
-      const strataCoord = ny * 3.8 + nx * 1.9 - nz * 0.9;
-      const strataLedge = Math.sin(strataCoord * 2.8 + ridge * 2.4) * 0.085;
-      const taper = ny > 0 ? lerp(1.0, arch === 'seiryu_peak' ? 0.42 : 0.64, ny ** 1.35) : 1.08;
+      // Sharp dihedral ridge boost where two fracture planes meet
+      const edgeCrease = clamp(1.0 - (secondClip - facetClip) * 3.8, 0, 1) * 0.055;
 
-      radius = clamp(facetClip * 0.76 + ridge * 0.34 + strataLedge, 0.42, 1.38) * taper;
+      const ridgeRaw = ridged3(nx * 2.35 + 3.1, ny * 2.85 + 1.4, nz * 2.35 - 2.3, 5, seed);
+      const ridge = Math.pow(ridgeRaw, 1.35);
+      const strataCoord = ny * 4.2 + nx * 2.15 - nz * 1.05 + ridgeRaw * 0.55;
+      const strataStepIdx = Math.floor(strataCoord * 2.6);
+      const strataFrac = strataCoord * 2.6 - strataStepIdx;
+      // Crisp sawtooth sedimentary cleavage terrace ledges
+      const strataTerrace =
+        (smoothstep(0.06, 0.24, strataFrac) - strataFrac * 0.65) * 0.13 +
+        Math.sin(strataCoord * 3.4 + ridge * 2.6) * 0.055;
 
-      // Quartz calcite veins
-      const veinField = Math.abs(
-        Math.sin(strataCoord * 2.15 + fbm3(nx * 3.2, ny * 3.2, nz * 3.2, 3, seed + 41) * 3.4)
+      const taper = ny > 0 ? lerp(1.0, arch === 'seiryu_peak' ? 0.38 : 0.60, ny ** 1.38) : 1.08;
+
+      radius =
+        clamp(facetClip * 0.74 + ridge * 0.38 + strataTerrace + edgeCrease, 0.40, 1.42) * taper;
+
+      // Crisp branching white calcite quartz vein network
+      const warpVein = fbm3(nx * 3.4, ny * 3.4, nz * 3.4, 4, seed + 41);
+      const veinField1 = Math.abs(Math.sin(strataCoord * 2.2 + warpVein * 3.6));
+      const veinField2 = Math.abs(
+        fbm3(nx * 5.2 + 7, ny * 5.2, nz * 5.2 - 3, 4, seed + 89) - 0.5
       );
-      const vein2 = Math.abs(
-        fbm3(nx * 4.5 + 7, ny * 4.5, nz * 4.5 - 3, 3, seed + 89) - 0.5
+      const veinField3 = Math.abs(
+        fbm3(nx * 8.5 - 2, ny * 7.5 + 4, nz * 8.5, 3, seed + 149) - 0.48
       );
       const veinMask = Math.max(
-        1.0 - smoothstep(0.0, 0.095, veinField),
-        (1.0 - smoothstep(0.0, 0.036, vein2)) * 0.85
+        1.0 - smoothstep(0.0, 0.068, veinField1),
+        (1.0 - smoothstep(0.0, 0.028, veinField2)) * 0.92,
+        (1.0 - smoothstep(0.0, 0.018, veinField3)) * 0.65
       );
 
-      const creviceAO = clamp(0.62 + 0.45 * ridge, 0.52, 1.08);
-      cr = lerp(0.82 * creviceAO, 1.18, veinMask);
-      cg = lerp(0.86 * creviceAO, 1.19, veinMask);
-      cb = lerp(0.92 * creviceAO, 1.22, veinMask);
-      radius += veinMask * 0.025;
+      // Dark fracture-seam ambient occlusion contrasting bright quartz ridges
+      const seamGroove = 1.0 - smoothstep(0.0, 0.14, strataFrac);
+      const creviceAO = clamp(0.54 + 0.52 * ridge - seamGroove * 0.22, 0.42, 1.10);
+      cr = lerp(0.78 * creviceAO, 1.24, veinMask);
+      cg = lerp(0.83 * creviceAO, 1.25, veinMask);
+      cb = lerp(0.90 * creviceAO, 1.28, veinMask);
+      radius += veinMask * 0.032 - seamGroove * 0.024;
     } else if (
       arch === 'ohko_spire' ||
       arch === 'ohko_overhang' ||
       arch === 'ohko_sub' ||
       arch === 'ohko_rubble'
     ) {
-      // Directional honeycomb tubular erosion cavities tilted ~55 deg
+      // Sharp directional 55-deg honeycomb Dragon Stone erosion tubes & raised clay septa ridges
       const tiltU = nx * 0.82 - ny * 0.57;
       const tiltV = nx * 0.57 + ny * 0.82;
-      const wBig = worley3(tiltU * 3.8, tiltV * 1.65, nz * 3.8, seed + 17);
-      const wSmall = worley3(tiltU * 7.2 + 4.1, tiltV * 3.1, nz * 7.2 - 1.9, seed + 59);
-      const macro = fbm3(nx * 1.8, ny * 2.0, nz * 1.8, 3, seed + 103);
+      const wBig = worley3(tiltU * 4.3, tiltV * 1.55, nz * 4.3, seed + 17);
+      const wMed = worley3(tiltU * 7.8 + 4.1, tiltV * 2.9, nz * 7.8 - 1.9, seed + 59);
+      const macro = ridged3(nx * 1.85, ny * 2.1, nz * 1.85, 4, seed + 103);
 
-      const holeBig = 1.0 - smoothstep(0.14, 0.38, wBig.f1);
-      const holeSmall = (1.0 - smoothstep(0.12, 0.33, wSmall.f1)) * 0.58;
-      const cavity = Math.max(holeBig, holeSmall);
+      // Steep-walled tubular cavities + crisp septa ridge walls between adjacent pores
+      const holeBig = Math.pow(1.0 - smoothstep(0.08, 0.31, wBig.f1), 0.78);
+      const septaRidge = smoothstep(0.0, 0.14, wBig.f2 - wBig.f1) * 0.065;
+      const holeMed = Math.pow(1.0 - smoothstep(0.08, 0.27, wMed.f1), 0.82) * 0.64;
+      const cavity = Math.max(holeBig, holeMed);
+      const fluting = Math.sin(tiltU * 15.0 + macro * 3.2) * 0.038;
 
-      const spireTaper = ny > 0 ? lerp(1.0, arch === 'ohko_spire' ? 0.38 : 0.58, ny ** 1.25) : 1.05;
-      radius = (0.78 + macro * 0.38 - cavity * 0.25) * spireTaper;
+      const spireTaper = ny > 0 ? lerp(1.0, arch === 'ohko_spire' ? 0.35 : 0.55, ny ** 1.28) : 1.06;
+      radius = (0.76 + macro * 0.38 + septaRidge + fluting - cavity * 0.31) * spireTaper;
 
-      const ao = lerp(1.04, 0.38, cavity);
-      cr = 1.05 * ao;
+      const ao = lerp(1.08, 0.26, cavity);
+      cr = 1.07 * ao;
       cg = 0.94 * ao;
-      cb = 0.80 * ao;
+      cb = 0.78 * ao;
     } else if (arch === 'lava_boulder' || arch === 'lava_peak' || arch === 'lava_accent') {
-      // Porous vesicular volcanic scoria
-      const crag = ridged3(nx * 2.0, ny * 2.2, nz * 2.0, 4, seed + 19);
-      const ves1 = worley3(nx * 5.2, ny * 5.2, nz * 5.2, seed + 73);
-      const ves2 = worley3(nx * 9.6 + 2.3, ny * 9.6, nz * 9.6 - 4.1, seed + 131);
+      // Crisp craggy volcanic scoria with raised crater rims & multi-scale vesicular pits
+      let lavaClip = 1.22;
+      for (let p = 0; p < 5; p++) {
+        const [px, py, pz, pd] = planeNormals[p];
+        const dot = nx * px + ny * py + nz * pz;
+        if (dot > 0.12) lavaClip = Math.min(lavaClip, (pd + 0.12) / (0.36 + 0.64 * dot));
+      }
+      const crag = Math.pow(ridged3(nx * 2.25, ny * 2.45, nz * 2.25, 5, seed + 19), 1.25);
+      const ves1 = worley3(nx * 5.8, ny * 5.8, nz * 5.8, seed + 73);
+      const ves2 = worley3(nx * 11.2 + 2.3, ny * 11.2, nz * 11.2 - 4.1, seed + 131);
+      const craterRim1 = smoothstep(0.24, 0.34, ves1.f1) * (1.0 - smoothstep(0.34, 0.44, ves1.f1)) * 0.045;
       const pit =
-        (1.0 - smoothstep(0.12, 0.34, ves1.f1)) * 0.16 +
-        (1.0 - smoothstep(0.12, 0.32, ves2.f1)) * 0.08;
-      const taper = arch === 'lava_peak' && ny > 0 ? lerp(1.0, 0.45, ny ** 1.3) : 1.0;
+        (1.0 - smoothstep(0.09, 0.30, ves1.f1)) * 0.19 +
+        (1.0 - smoothstep(0.09, 0.28, ves2.f1)) * 0.10;
+      const taper = arch === 'lava_peak' && ny > 0 ? lerp(1.0, 0.42, ny ** 1.32) : 1.0;
 
-      radius = (0.76 + crag * 0.38 - pit) * taper;
-      const ao = clamp(0.68 + crag * 0.38 - pit * 1.8, 0.38, 1.08);
-      cr = ao * 1.04;
+      radius = (clamp(lavaClip * 0.55 + 0.32, 0.58, 0.96) + crag * 0.42 + craterRim1 - pit) * taper;
+      const ao = clamp(0.64 + crag * 0.42 - pit * 2.0, 0.30, 1.10);
+      cr = ao * 1.05;
       cg = ao * 0.96;
-      cb = ao * 0.95;
+      cb = ao * 0.94;
     } else if (arch === 'layered_slate') {
       // Horizontal sedimentary pancake wafer terraces (千层石)
       const warp = (fbm3(nx * 2.2, ny * 2.2, nz * 2.2, 3, seed + 29) - 0.5) * 0.16;
@@ -501,8 +534,8 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
  * Builds a true open 3D volcanic arch rock geometry so fish & crabs can pass underneath.
  */
 function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
-  const spineSteps = 34;
-  const radialSegs = 20;
+  const spineSteps = 44;
+  const radialSegs = 28;
   const vertCount = (spineSteps + 1) * (radialSegs + 1);
 
   const positions = new Float32Array(vertCount * 3);
@@ -1365,78 +1398,215 @@ function buildDriftwoodGeometry(
     }
 
     case 'bonsai_tree': {
-      // S-curved bonsai trunk with surface roots and 4 spreading horizontal canopy branch pads
+      // Handcrafted ADA-style Bonsai Moss Tree:
+      // 1) Solid buried taproot core at y=0 curving into a gnarled, twisted multi-bend S-trunk
       const trunkPts = [
-        new THREE.Vector3(0, 0.05, 0),
-        new THREE.Vector3(-0.22, 0.52, 0.08),
-        new THREE.Vector3(0.16, 1.05, -0.06),
-        new THREE.Vector3(-0.05, 1.48, 0.02),
+        new THREE.Vector3(0, 0.0, 0),
+        new THREE.Vector3(0, 0.24, 0),
+        new THREE.Vector3(-0.18, 0.54, 0.08),
+        new THREE.Vector3(-0.24, 0.84, 0.02),
+        new THREE.Vector3(0.12, 1.14, -0.07),
+        new THREE.Vector3(0.06, 1.38, 0.03),
+        new THREE.Vector3(-0.04, 1.58, 0.01),
       ];
       parts.push(
         buildSplineBranchGeometry({
           points: trunkPts,
-          rStart: 0.20,
-          rEnd: 0.085,
-          tubularSegments: 22,
-          radialSegments: 11,
-          flutes: 8,
-          fluteAmp: 0.20,
-          twist: 3.0,
-          flareBase: 0.7,
+          rStart: 0.195,
+          rEnd: 0.072,
+          tubularSegments: 32,
+          radialSegments: 14,
+          flutes: 10,
+          fluteAmp: 0.23,
+          twist: 4.8,
+          flareBase: 0.32,
           seed,
         })
       );
 
-      // Spreading nebari surface roots
-      for (let r = 0; r < 4; r++) {
-        const ang = (r / 4) * Math.PI * 2 + 0.4;
+      // Sculpted weathered deadwood 'jin' snag on mid-trunk bend for authentic aged bonsai character
+      parts.push(
+        buildSplineBranchGeometry({
+          points: [
+            new THREE.Vector3(-0.21, 0.78, 0.04),
+            new THREE.Vector3(-0.33, 0.92, -0.08),
+            new THREE.Vector3(-0.39, 1.03, -0.14),
+          ],
+          rStart: 0.055,
+          rEnd: 0.014,
+          tubularSegments: 9,
+          radialSegments: 7,
+          flutes: 6,
+          fluteAmp: 0.22,
+          twist: 2.2,
+          brokenTip: true,
+          seed: seed + 77,
+        })
+      );
+
+      // 2) 6 tight gnarled buttress roots arching out from the collar and plunging steeply straight down to y=0
+      for (let r = 0; r < 6; r++) {
+        const ang = (r / 6) * Math.PI * 2 + 0.28 + (rng() - 0.5) * 0.18;
+        const midRad = 0.125 + (r % 2) * 0.025;
+        const footRad = 0.165 + (r % 3) * 0.018;
         parts.push(
           buildSplineBranchGeometry({
             points: [
-              new THREE.Vector3(0, 0.18, 0),
-              new THREE.Vector3(Math.cos(ang) * 0.48, 0.04, Math.sin(ang) * 0.48),
+              new THREE.Vector3(0, 0.35, 0),
+              new THREE.Vector3(Math.cos(ang) * midRad, 0.18, Math.sin(ang) * midRad),
+              new THREE.Vector3(Math.cos(ang + 0.07) * footRad, 0.0, Math.sin(ang + 0.07) * footRad),
             ],
-            rStart: 0.095,
-            rEnd: 0.022,
-            tubularSegments: 8,
-            radialSegments: 7,
-            flutes: 5,
-            fluteAmp: 0.16,
-            twist: 1.4,
+            rStart: 0.10,
+            rEnd: 0.036,
+            tubularSegments: 11,
+            radialSegments: 8,
+            flutes: 6,
+            fluteAmp: 0.20,
+            twist: 1.8,
             seed: seed + r * 31,
           })
         );
       }
 
-      // Horizontal canopy branch pads ready for gluing moss!
-      const pads: Array<[THREE.Vector3, THREE.Vector3]> = [
-        [new THREE.Vector3(-0.14, 0.76, 0.04), new THREE.Vector3(-0.75, 0.96, 0.25)],
-        [new THREE.Vector3(0.12, 1.08, -0.05), new THREE.Vector3(0.76, 1.24, -0.18)],
-        [new THREE.Vector3(0.04, 1.28, -0.02), new THREE.Vector3(0.18, 1.44, 0.66)],
-        [new THREE.Vector3(-0.05, 1.46, 0.02), new THREE.Vector3(-0.32, 1.66, -0.42)],
+      // 3) 6 distinct layered horizontal bonsai branch-cloud twig pads (云片枝托) with secondary & tertiary forking twigs
+      const cloudPads: Array<{
+        origin: THREE.Vector3;
+        elbow: THREE.Vector3;
+        center: THREE.Vector3;
+        radius: number;
+        boughR: number;
+        fanCount: number;
+      }> = [
+        // Tier 1: Lower-left sweeping welcome bough (迎客主枝)
+        {
+          origin: new THREE.Vector3(-0.19, 0.72, 0.05),
+          elbow: new THREE.Vector3(-0.52, 0.80, 0.16),
+          center: new THREE.Vector3(-0.80, 0.88, 0.22),
+          radius: 0.34,
+          boughR: 0.082,
+          fanCount: 5,
+        },
+        // Tier 2: Lower-right counter-balance cloud pad
+        {
+          origin: new THREE.Vector3(-0.04, 0.96, -0.02),
+          elbow: new THREE.Vector3(0.38, 1.03, 0.06),
+          center: new THREE.Vector3(0.72, 1.10, 0.12),
+          radius: 0.32,
+          boughR: 0.074,
+          fanCount: 5,
+        },
+        // Tier 3: Mid-back depth cloud pad
+        {
+          origin: new THREE.Vector3(0.08, 1.12, -0.06),
+          elbow: new THREE.Vector3(-0.04, 1.19, -0.36),
+          center: new THREE.Vector3(-0.16, 1.25, -0.64),
+          radius: 0.29,
+          boughR: 0.066,
+          fanCount: 4,
+        },
+        // Tier 4: Mid-front accent cloud pad
+        {
+          origin: new THREE.Vector3(0.10, 1.24, 0.0),
+          elbow: new THREE.Vector3(0.18, 1.31, 0.32),
+          center: new THREE.Vector3(0.26, 1.37, 0.58),
+          radius: 0.27,
+          boughR: 0.060,
+          fanCount: 4,
+        },
+        // Tier 5: Upper-left sub-crown cloud pad
+        {
+          origin: new THREE.Vector3(0.03, 1.40, 0.01),
+          elbow: new THREE.Vector3(-0.24, 1.47, -0.10),
+          center: new THREE.Vector3(-0.48, 1.53, -0.18),
+          radius: 0.28,
+          boughR: 0.056,
+          fanCount: 4,
+        },
+        // Tier 6: Apex umbrella crown cloud pad (树冠顶托)
+        {
+          origin: new THREE.Vector3(-0.04, 1.56, 0.01),
+          elbow: new THREE.Vector3(0.02, 1.63, 0.02),
+          center: new THREE.Vector3(0.06, 1.68, -0.02),
+          radius: 0.34,
+          boughR: 0.058,
+          fanCount: 6,
+        },
       ];
-      pads.forEach(([pStart, pEnd], idx) => {
-        const dir = pEnd.clone().sub(pStart).normalize();
-        const len = pStart.distanceTo(pEnd);
-        addRecursiveBranches(pStart, dir, len, 0.075, 1, 3, 0.36, 0.02, 0.15, false);
-        // Flat horizontal sub-fan twigs at pad end
-        for (let f = -1; f <= 1; f += 2) {
+
+      cloudPads.forEach((pad, idx) => {
+        // Gnarled sweeping primary bough supporting the horizontal cloud pad
+        parts.push(
+          buildSplineBranchGeometry({
+            points: [pad.origin, pad.elbow, pad.center],
+            rStart: pad.boughR,
+            rEnd: pad.boughR * 0.46,
+            tubularSegments: 14,
+            radialSegments: 9,
+            flutes: 7,
+            fluteAmp: 0.18,
+            twist: 2.2,
+            seed: seed + 200 + idx * 41,
+          })
+        );
+
+        const outDir = pad.center.clone().sub(pad.origin);
+        outDir.y = 0;
+        if (outDir.lengthSq() < 1e-4) outDir.set(1, 0, 0);
+        outDir.normalize();
+        const baseAz = Math.atan2(outDir.z, outDir.x);
+
+        // Secondary horizontal radiating branches forming a flat slightly-domed cloud pad
+        const arcSpan = idx === 5 ? Math.PI * 2.0 : Math.PI * 1.25;
+        for (let s = 0; s < pad.fanCount; s++) {
+          const frac = idx === 5 ? s / pad.fanCount : pad.fanCount > 1 ? s / (pad.fanCount - 1) - 0.5 : 0;
+          const az = baseAz + frac * arcSpan + (rng() - 0.5) * 0.16;
+          const secLen = pad.radius * (0.82 + rng() * 0.30);
+
+          const secStart = pad.elbow.clone().lerp(pad.center, 0.65 + (s % 2) * 0.25);
+          const secMid = secStart
+            .clone()
+            .add(new THREE.Vector3(Math.cos(az) * secLen * 0.52, 0.028, Math.sin(az) * secLen * 0.52));
+          const secTip = secStart
+            .clone()
+            .add(new THREE.Vector3(Math.cos(az) * secLen, 0.015 + (rng() - 0.5) * 0.02, Math.sin(az) * secLen));
+
           parts.push(
             buildSplineBranchGeometry({
-              points: [
-                pStart.clone().lerp(pEnd, 0.65),
-                pEnd.clone().add(new THREE.Vector3(f * 0.22, 0.03, -f * 0.18)),
-              ],
-              rStart: 0.036,
-              rEnd: 0.012,
-              tubularSegments: 7,
+              points: [secStart, secMid, secTip],
+              rStart: pad.boughR * 0.48,
+              rEnd: 0.011,
+              tubularSegments: 9,
               radialSegments: 6,
-              flutes: 4,
-              fluteAmp: 0.1,
-              twist: 1.0,
-              seed: seed + 300 + idx * 17 + f,
+              flutes: 5,
+              fluteAmp: 0.13,
+              twist: 1.4,
+              seed: seed + 400 + idx * 53 + s * 7,
             })
           );
+
+          // Tertiary bifurcating fine twiglets creating a lush flat ADA moss-pad lattice
+          for (let side = -1; side <= 1; side += 2) {
+            const forkAz = az + side * (0.42 + rng() * 0.18);
+            const twigLen = secLen * (0.44 + rng() * 0.16);
+            const twigOrigin = secMid.clone();
+            const twigTip = twigOrigin
+              .clone()
+              .add(new THREE.Vector3(Math.cos(forkAz) * twigLen, 0.012, Math.sin(forkAz) * twigLen));
+
+            parts.push(
+              buildSplineBranchGeometry({
+                points: [twigOrigin, twigTip],
+                rStart: pad.boughR * 0.25,
+                rEnd: 0.0075,
+                tubularSegments: 6,
+                radialSegments: 5,
+                flutes: 4,
+                fluteAmp: 0.09,
+                twist: 0.9,
+                seed: seed + 700 + idx * 71 + s * 13 + side,
+              })
+            );
+          }
         }
       });
       break;
@@ -1603,7 +1773,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
   if (!spec) return null;
 
   const seed = spec.seed ?? 1001;
-  const sub = spec.detailLevel >= 4 ? 4 : 3;
+  const sub = spec.detailLevel >= 4 ? 5 : 4;
   let geometry: THREE.BufferGeometry;
 
   if (spec.category === 'rock' && spec.rockArchetype) {
@@ -1614,7 +1784,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
       // 3-peak mountain cluster
       geometry = mergeGeometries([
         buildSingleRockLobe({
-          subdivisions: sub,
+          subdivisions: 4,
           seed,
           archetype: 'seiryu_peak',
           scale: [0.68, 1.05, 0.62],
@@ -1622,7 +1792,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
           shearX: -0.14,
         }),
         buildSingleRockLobe({
-          subdivisions: 3,
+          subdivisions: 4,
           seed: seed + 71,
           archetype: 'seiryu_leaning',
           scale: [0.56, 0.78, 0.54],
@@ -1630,7 +1800,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
           shearX: 0.24,
         }),
         buildSingleRockLobe({
-          subdivisions: 3,
+          subdivisions: 4,
           seed: seed + 137,
           archetype: 'seiryu_cliff',
           scale: [0.52, 0.52, 0.48],

@@ -24,6 +24,35 @@ const _tmpQuat2 = new THREE.Quaternion();
 const _tmpEuler = new THREE.Euler();
 const _tmpVec = new THREE.Vector3();
 
+/**
+ * Samples the minimum substrate height across (x, z) and 8 perimeter points around the root footprint
+ * so even on steep slopes zero downhill roots float above the soil, while clamping safely above y = 0.015.
+ */
+export function computeSoilInsertionY(
+  x: number,
+  z: number,
+  soilEmbedDepth: number,
+  scaleXZ: number,
+  getHeightAt: (wx: number, wz: number) => number
+): { plantedY: number; minFootprintY: number; actualEmbed: number } {
+  let minFootprintY = getHeightAt(x, z);
+  const footprintRadius = 0.32 * Math.max(0.35, scaleXZ);
+  for (let k = 0; k < 8; k++) {
+    const ang = (k / 8) * Math.PI * 2;
+    const h = getHeightAt(
+      x + Math.cos(ang) * footprintRadius,
+      z + Math.sin(ang) * footprintRadius
+    );
+    if (h < minFootprintY) {
+      minFootprintY = h;
+    }
+  }
+  const maxSafeEmbed = Math.max(0.02, minFootprintY - 0.015);
+  const actualEmbed = Math.min(soilEmbedDepth, maxSafeEmbed * 0.78);
+  const plantedY = Math.max(0.015, minFootprintY - actualEmbed);
+  return { plantedY, minFootprintY, actualEmbed };
+}
+
 export class PhysicsManager {
   public readonly world: CANNON.World;
 
@@ -262,12 +291,22 @@ export class PhysicsManager {
 
       const groundY = getHeightAt(meshPos.x, meshPos.z);
       if (rec.isPinned) {
-        // Keep showcase/pinned/planted rocks & trees seated smoothly if terrain rises above their base
-        const targetEmbed = rec.uprightInSoil
-          ? rec.soilEmbedDepth * Math.min(1.25, rec.scale.y)
-          : 0.02;
-        if (groundY > meshPos.y + targetEmbed + 0.02) {
-          meshPos.y = Math.max(0.02, groundY - targetEmbed);
+        if (rec.uprightInSoil) {
+          const { plantedY, minFootprintY } = computeSoilInsertionY(
+            meshPos.x,
+            meshPos.z,
+            rec.soilEmbedDepth * Math.min(1.25, rec.scale.y),
+            Math.max(rec.scale.x, rec.scale.z),
+            getHeightAt
+          );
+          // Re-seat planted upright roots if soil rose over trunk or was dug lower beneath roots
+          if (meshPos.y > minFootprintY - 0.03 || groundY > meshPos.y + 0.36) {
+            meshPos.y = plantedY;
+            this.setMeshTransformToBody(rec, meshPos, this.getBodyQuaternion(rec, _tmpQuat));
+            rec.needsVisualSync = true;
+          }
+        } else if (groundY > meshPos.y + 0.02) {
+          meshPos.y = groundY - 0.02;
           this.setMeshTransformToBody(rec, meshPos, this.getBodyQuaternion(rec, _tmpQuat));
           rec.needsVisualSync = true;
         }
@@ -597,10 +636,16 @@ export class PhysicsManager {
         if (getSubstrateHeightAt) {
           const basePos = this.getBodyBasePosition(rec, _tmpVec);
           const groundY = getSubstrateHeightAt(basePos.x, basePos.z);
-          if (basePos.y <= groundY + 0.035 && rec.body.velocity.y <= 0.25) {
-            const embed = rec.soilEmbedDepth * Math.min(1.25, rec.scale.y);
-            basePos.y = Math.max(0.02, groundY - embed);
-            _tmpQuat.slerp(_tmpQuat2, 0.92);
+          if (basePos.y <= groundY + 0.04 && rec.body.velocity.y <= 0.25) {
+            const { plantedY } = computeSoilInsertionY(
+              basePos.x,
+              basePos.z,
+              rec.soilEmbedDepth * Math.min(1.25, rec.scale.y),
+              Math.max(rec.scale.x, rec.scale.z),
+              getSubstrateHeightAt
+            );
+            basePos.y = plantedY;
+            _tmpQuat.slerp(_tmpQuat2, 0.94);
             this.setMeshTransformToBody(rec, basePos, _tmpQuat);
             rec.isPinned = true;
             rec.body.type = CANNON.Body.KINEMATIC;

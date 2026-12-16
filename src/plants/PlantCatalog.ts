@@ -12,6 +12,7 @@ export type PlantArchetype =
 
 export type LeafSubShape =
   | 'tiny_ovate'
+  | 'pillow_orbicular'
   | 'spatulate'
   | 'clover_3'
   | 'clover_4'
@@ -104,6 +105,8 @@ export interface PlantBotanicalSpec extends PlantSpeciesDef {
   spreadRadius: number;
   /** Sensitivity of apical foliage to bright light reddening 0..1 */
   reddeningSensitivity: number;
+  /** Photosynthetic oxygen pearling affinity under strong illumination (0..1) */
+  pearlingAffinity?: number;
   /** Deterministic procedural geometry seed */
   seed: number;
   aliases?: string[];
@@ -111,7 +114,7 @@ export interface PlantBotanicalSpec extends PlantSpeciesDef {
 
 export const PLANT_CATALOG: PlantBotanicalSpec[] = [
   /* ==========================================================================
-   * 1. 前景草 (FOREGROUND — 17 Species)
+   * 1. 前景草 (FOREGROUND — 18 Species)
    * ======================================================================== */
   {
     id: 'hc_cuba',
@@ -137,8 +140,8 @@ export const PLANT_CATALOG: PlantBotanicalSpec[] = [
     minHeight: 0.12,
     maxHeight: 0.24,
     clumpRadius: 0.26,
-    stemCount: 9,
-    nodesPerStem: 3,
+    stemCount: 11,
+    nodesPerStem: 4,
     leafLength: 0.052,
     leafWidth: 0.042,
     leafCurvature: 0.35,
@@ -180,8 +183,8 @@ export const PLANT_CATALOG: PlantBotanicalSpec[] = [
     minHeight: 0.16,
     maxHeight: 0.32,
     clumpRadius: 0.32,
-    stemCount: 9,
-    nodesPerStem: 3,
+    stemCount: 11,
+    nodesPerStem: 4,
     leafLength: 0.076,
     leafWidth: 0.066,
     leafCurvature: 0.42,
@@ -841,6 +844,50 @@ export const PLANT_CATALOG: PlantBotanicalSpec[] = [
     seed: 117,
     tags: ['四叶幸运草', '耐阴成坪', '原生自然感'],
     aliases: ['marsilea'],
+  },
+  {
+    id: 'micranthemum_umbrosum',
+    name: '微果草',
+    scientificName: 'Micranthemum umbrosum',
+    category: 'foreground',
+    archetype: 'creeping_carpet',
+    leafShape: 'pillow_orbicular',
+    spreadHabit: 'runner_carpet',
+    description: '纤细柔枝交互对生晶莹圆润的嫩翠绿小圆叶，丛生成饱满高低起伏的翡翠绒垫草丘，强光下极易挂满璀璨氧气珍珠泡。',
+    canGlue: false,
+    epiphyte: false,
+    baseColor: '#58de3e',
+    stemColor: '#76eb59',
+    undersideColor: '#3fb32b',
+    matureColor: '#48c932',
+    highLightColor: '#86f759',
+    sssColor: '#c6ff6e',
+    sssStrength: 0.92,
+    variegation: 'none',
+    pearlSparkle: 0.0,
+    roughness: 0.34,
+    minHeight: 0.24,
+    maxHeight: 0.54,
+    clumpRadius: 0.36,
+    stemCount: 14,
+    nodesPerStem: 5,
+    leafLength: 0.066,
+    leafWidth: 0.064,
+    leafCurvature: 0.34,
+    leafWave: 0.08,
+    leafTwist: 0.08,
+    leafSerration: 0,
+    bullatePucker: 0,
+    whorlCount: 2,
+    flexibility: 0.62,
+    spreadRadius: 0.34,
+    growthRate: 1.08,
+    lightDemand: 'medium',
+    reddeningSensitivity: 0.12,
+    pearlingAffinity: 1.0,
+    seed: 118,
+    tags: ['圆叶翡翠绒垫', '强光璀璨吐泡', '高低起伏草丘'],
+    aliases: ['baby_tears', 'umbrosum', '圆叶微果草'],
   },
 
   /* ==========================================================================
@@ -1967,37 +2014,38 @@ export const PLANT_CATALOG: PlantBotanicalSpec[] = [
     archetype: 'feathery_whorl',
     leafShape: 'whorl_pagoda',
     spreadHabit: 'vertical_stem',
-    description: '每一茎节水平环生细裂羽叶圆盘，层层叠叠直指水面犹如翠绿玲珑宝塔，顶冠在强光下微泛暖棕粉。',
+    description: '每一茎节水平舒展环生9至10枚细裂羽叶伞轮，层层叠叠水平撑开犹如翠绿玲珑宝塔，顶冠绽放如菊花星盘。',
     canGlue: false,
     epiphyte: false,
     baseColor: '#54c940',
     stemColor: '#6ed658',
     undersideColor: '#3fa62e',
     matureColor: '#48ba36',
-    highLightColor: '#b89448',
+    highLightColor: '#c49b45',
     sssColor: '#adff69',
-    sssStrength: 0.86,
+    sssStrength: 0.88,
     variegation: 'none',
     pearlSparkle: 0.0,
-    roughness: 0.48,
+    roughness: 0.46,
     minHeight: 1.45,
     maxHeight: 3.4,
-    clumpRadius: 0.38,
-    stemCount: 4,
+    clumpRadius: 0.46,
+    stemCount: 5,
     nodesPerStem: 11,
-    leafLength: 0.21,
-    leafWidth: 0.085,
-    leafCurvature: 0.2,
+    leafLength: 0.25,
+    leafWidth: 0.11,
+    leafCurvature: 0.18,
     leafWave: 0.08,
     leafTwist: 0.04,
     leafSerration: 0.9,
     bullatePucker: 0,
-    whorlCount: 7,
+    whorlCount: 9,
     flexibility: 0.88,
-    spreadRadius: 0.3,
+    spreadRadius: 0.32,
     growthRate: 1.22,
     lightDemand: 'low',
-    reddeningSensitivity: 0.32,
+    reddeningSensitivity: 0.34,
+    pearlingAffinity: 0.88,
     seed: 308,
     tags: ['层叠玲珑宝塔', '羽裂轮生叶', '飘逸后景'],
     aliases: ['ambulia', 'limnophila'],

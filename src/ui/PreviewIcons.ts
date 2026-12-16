@@ -307,7 +307,48 @@ export function renderPlantPreviewSvg(plant: PlantSpeciesDef): string {
 
   let foliage = '';
 
-  if (/螺旋|corkscrew/.test(text)) {
+  if (/微果草|umbrosum/.test(text)) {
+    // Lush dome cushion of slender arching stems with bright emerald paired round leaflets + O2 pearls
+    for (let i = 0; i < 11; i++) {
+      const sx = 24 + i * 5.2;
+      const tx = sx + (i - 5) * 2.1;
+      const ty = 32 + Math.abs(i - 5) * 3.2;
+      foliage += `<path d="M${sx.toFixed(1)} 64 Q${((sx + tx) * 0.5).toFixed(1)} 48 ${tx.toFixed(1)} ${ty.toFixed(1)}" stroke="${cBase}" stroke-width="1.3" fill="none"/>`;
+      for (let n = 0; n < 4; n++) {
+        const t = (n + 1) / 4;
+        const lx = sx + (tx - sx) * t;
+        const ly = 62 - (62 - ty) * t;
+        const col = n >= 2 ? cTop : cBase;
+        foliage += `
+          <circle cx="${(lx - 2.4).toFixed(1)}" cy="${ly.toFixed(1)}" r="2.2" fill="${col}"/>
+          <circle cx="${(lx + 2.4).toFixed(1)}" cy="${ly.toFixed(1)}" r="2.2" fill="${col}"/>
+        `;
+      }
+    }
+    foliage += `
+      <circle cx="38" cy="30" r="1.4" fill="#e0f2fe" fill-opacity="0.9"/>
+      <circle cx="52" cy="27" r="1.6" fill="#e0f2fe" fill-opacity="0.92"/>
+      <circle cx="63" cy="32" r="1.3" fill="#e0f2fe" fill-opacity="0.88"/>
+    `;
+  } else if (/宝塔|limnophila/.test(text)) {
+    // Wide-open horizontal umbrella whorls + flat star apical rosette
+    const cols = [34, 50, 66];
+    for (let s = 0; s < cols.length; s++) {
+      const sx = cols[s];
+      const topY = s === 1 ? 15 : 21;
+      foliage += `<line x1="${sx}" y1="64" x2="${sx}" y2="${topY}" stroke="${cBase}" stroke-width="1.8"/>`;
+      for (let w = 0; w < 5; w++) {
+        const wy = 56 - w * ((56 - topY) / 4);
+        const span = 12 - w * 0.8;
+        const col = w >= 3 ? cTop : cBase;
+        foliage += `
+          <line x1="${(sx - span).toFixed(1)}" y1="${wy.toFixed(1)}" x2="${(sx + span).toFixed(1)}" y2="${wy.toFixed(1)}" stroke="${col}" stroke-width="2.1" stroke-linecap="round"/>
+          <line x1="${(sx - span * 0.72).toFixed(1)}" y1="${(wy - 1.8).toFixed(1)}" x2="${(sx + span * 0.72).toFixed(1)}" y2="${(wy + 1.8).toFixed(1)}" stroke="${col}" stroke-width="1.4" stroke-linecap="round"/>
+        `;
+      }
+      foliage += `<ellipse cx="${sx}" cy="${topY}" rx="10.5" ry="3.2" fill="${cTop}" fill-opacity="0.9"/>`;
+    }
+  } else if (/螺旋|corkscrew/.test(text)) {
     // Corkscrew helical ribbons
     for (let i = 0; i < 6; i++) {
       const x = 30 + i * 8;

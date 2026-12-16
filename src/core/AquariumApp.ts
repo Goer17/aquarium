@@ -18,6 +18,7 @@ import {
   type LanguageId,
   type MainLightConfig,
   type PlacedHardscape,
+  type ScissorsBrushConfig,
   type SerializedCustomModelAsset,
   type ShovelBrushConfig,
   type SlopePresetId,
@@ -503,6 +504,10 @@ export class AquariumApp {
     this.viewport.setShovelConfig(patch);
   }
 
+  public setScissorsConfig(patch: Partial<ScissorsBrushConfig>): void {
+    this.viewport.setScissorsConfig(patch);
+  }
+
   public setSubstrateType(type: SubstrateTypeId): void {
     if (!this.hardscapeModule) return;
     const prev = this.hardscapeModule.getSubstrateType();
@@ -944,12 +949,16 @@ export class AquariumApp {
         rotationY: p.rotationY,
         scale: p.scale,
         maturity: p.maturity,
+        trimHeightFactor: p.trimHeightFactor,
         normal,
         glueAnchor,
       });
       if (restored) {
         if (typeof p.colorFactor === 'number') {
           restored.colorFactor = p.colorFactor;
+        }
+        if (typeof p.trimHeightFactor === 'number') {
+          restored.trimHeightFactor = p.trimHeightFactor;
         }
         if (typeof p.isRunnerChild === 'boolean') {
           restored.isRunnerChild = p.isRunnerChild;

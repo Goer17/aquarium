@@ -25,4 +25,10 @@ export {
   type PlantGlobalUniforms,
 } from './PlantMaterial';
 
+export {
+  PlantPearlingSystem,
+  getSpeciesPearlingAffinity,
+  type PearlingHostPlant,
+} from './PlantPearlingSystem';
+
 export { PlantManager } from './PlantManager';

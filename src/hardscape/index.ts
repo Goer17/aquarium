@@ -9,7 +9,11 @@ export {
   type RockArchetype,
 } from './HardscapeCatalog';
 export { SubstrateSystem } from './SubstrateSystem';
-export { PhysicsManager, type PhysicsBodyRecord } from './PhysicsManager';
+export {
+  PhysicsManager,
+  computeSoilInsertionY,
+  type PhysicsBodyRecord,
+} from './PhysicsManager';
 export { GlueSystem, type HardscapeGlueHit } from './GlueSystem';
 export { CustomModelImporter, type ImportedCustomPrototype } from './CustomModelImporter';
 export {

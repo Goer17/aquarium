@@ -10,6 +10,8 @@ export interface PlantGeometryPair {
   boundingRadius: number;
 }
 
+const WORLD_UP_REF = new THREE.Vector3(0, 1, 0);
+
 /** Deterministic PRNG (Mulberry32) so High & Low LOD share identical clump silhouettes */
 function createRng(seed: number): () => number {
   let a = (seed * 2654435761) >>> 0;
@@ -574,44 +576,51 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
   const pal = buildPalette(spec);
   const isHigh = lod === 'high';
 
-  if (spec.leafShape === 'decussate_carpet') {
-    // Staurogyne repens: compact bush of decussate opposite ovate-lance shoots
-    const shootCount = isHigh ? spec.stemCount : Math.max(4, Math.round(spec.stemCount * 0.55));
+  if (spec.leafShape === 'decussate_carpet' || spec.leafShape === 'pillow_orbicular') {
+    // Staurogyne repens & 微果草 (Micranthemum umbrosum): pillowy dome bush of 90° decussate opposite shoots
+    const isOrbicular = spec.leafShape === 'pillow_orbicular';
+    const shootCount = isHigh ? spec.stemCount : Math.max(5, Math.round(spec.stemCount * 0.58));
     const nodes = isHigh ? spec.nodesPerStem : Math.max(3, spec.nodesPerStem - 1);
     const leafCols = isHigh ? 4 : 2;
-    const leafRows = isHigh ? 5 : 3;
+    const leafRows = isHigh ? (isOrbicular ? 4 : 5) : 3;
+    const goldenAngle = 2.39996323;
 
     for (let s = 0; s < shootCount; s++) {
-      const angle = (s / shootCount) * Math.PI * 2 + (rng() - 0.5) * 0.45;
-      const dist = (0.15 + 0.85 * Math.sqrt(rng())) * spec.clumpRadius * 0.65;
+      // Concentric dome ordering: s=0..center peak (1.16x), mid ring (0.82x), outer perimeter (0.46x)
+      const ringFrac = shootCount <= 1 ? 0 : s / (shootCount - 1);
+      const angle = s * goldenAngle + (rng() - 0.5) * 0.28;
+      const dist = Math.pow(ringFrac, 0.72) * spec.clumpRadius * (isOrbicular ? 0.78 : 0.68);
       const sx = Math.cos(angle) * dist;
       const sz = Math.sin(angle) * dist;
-      const shootH = spec.maxHeight * (0.68 + 0.32 * rng());
-      const lean = 0.16 + 0.22 * (dist / Math.max(0.05, spec.clumpRadius));
+
+      const domeMul = lerp(1.16, 0.46, Math.pow(ringFrac, 0.88)) * (0.94 + 0.12 * rng());
+      const shootH = spec.maxHeight * 0.86 * domeMul;
+      const lean = (isOrbicular ? 0.28 : 0.16) + 0.36 * ringFrac;
 
       const pts: THREE.Vector3[] = [];
       for (let k = 0; k <= nodes; k++) {
         const t = k / nodes;
+        const sArch = Math.sin(t * Math.PI * 0.85) * 0.35 + t * t * 0.65;
         pts.push(
           new THREE.Vector3(
-            sx + Math.cos(angle) * lean * shootH * t * t,
-            shootH * t,
-            sz + Math.sin(angle) * lean * shootH * t * t
+            sx + Math.cos(angle) * lean * shootH * sArch,
+            shootH * t * (1 - 0.08 * ringFrac * t),
+            sz + Math.sin(angle) * lean * shootH * sArch
           )
         );
       }
       addSplineTube(
         mb,
         pts,
-        0.015,
-        0.008,
-        isHigh ? 5 : 3,
+        isOrbicular ? 0.008 : 0.015,
+        isOrbicular ? 0.0045 : 0.008,
+        isHigh ? 4 : 3,
         pal.stem,
         pal.base,
         0,
-        0.85,
+        0.88,
         0.1,
-        0.8,
+        0.85,
         spec.flexibility
       );
 
@@ -619,44 +628,56 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
       for (let k = 1; k <= nodes; k++) {
         const t = k / nodes;
         const nodePos = pts[k];
-        // Decussate 90-degree alternation per node
-        const pairYaw = baseYaw + k * (Math.PI * 0.5) + (rng() - 0.5) * 0.18;
-        const sizeScale = 0.72 + 0.36 * Math.sin(t * Math.PI * 0.85);
+        const tang = new THREE.Vector3().subVectors(pts[k], pts[k - 1]).normalize();
+        // True 90-degree decussate alternating leaf pairs along stem
+        const pairYaw = baseYaw + k * (Math.PI * 0.5);
+        const sizeScale =
+          k === nodes
+            ? 0.78
+            : 0.76 + 0.36 * Math.sin(t * Math.PI * 0.85);
+        const leavesAtNode = k === nodes ? 4 : 2;
 
-        for (let side = 0; side < 2; side++) {
-          const yaw = pairYaw + side * Math.PI;
-          const pitch = lerp(0.22, 0.58, t);
-          const fwd = new THREE.Vector3(
-            Math.cos(yaw) * Math.cos(pitch),
-            Math.sin(pitch),
-            Math.sin(yaw) * Math.cos(pitch)
-          );
+        for (let side = 0; side < leavesAtNode; side++) {
+          const yaw =
+            leavesAtNode === 4
+              ? pairYaw + side * (Math.PI * 0.5) + 0.35
+              : pairYaw + side * Math.PI;
+          const pitch =
+            k === nodes
+              ? 0.24 + (side % 2) * 0.18
+              : lerp(0.14, 0.44, t);
+          const radial = new THREE.Vector3(Math.cos(yaw), 0, Math.sin(yaw));
+          const fwd = radial
+            .multiplyScalar(Math.cos(pitch))
+            .addScaledVector(tang, Math.sin(pitch))
+            .normalize();
+
           addSculptedLeaf(mb, {
             origin: nodePos,
             forward: fwd,
-            up: new THREE.Vector3(0, 1, 0),
+            up: tang,
             length: spec.leafLength * sizeScale,
-            width: spec.leafWidth * sizeScale,
+            width: spec.leafWidth * sizeScale * (isOrbicular ? 1.08 : 1.0),
             cols: leafCols,
             rows: leafRows,
-            profile: 'lance',
+            profile: isOrbicular ? 'ovate' : 'lance',
             curvature: spec.leafCurvature,
-            cupDepth: 0.12,
+            cupDepth: isOrbicular ? 0.22 : 0.14,
             waveAmp: spec.leafWave,
-            waveFreq: 3,
-            twistRad: (rng() - 0.5) * 0.16,
+            waveFreq: isOrbicular ? 2 : 3,
+            twistRad: (rng() - 0.5) * 0.14,
             serration: 0,
             bullate: 0,
-            baseColor: pal.mature,
-            tipColor: pal.base,
+            baseColor: k === nodes ? pal.base : pal.mature,
+            tipColor: t > 0.72 ? pal.highLight : pal.base,
             veinColor: pal.stem,
             variegation: spec.variegation,
             leafSeed: rng() * 10,
-            normHeightBase: t * 0.8,
-            normHeightSpan: 0.2,
-            apicalFactor: t,
+            normHeightBase: t * 0.82,
+            normHeightSpan: 0.18,
+            apicalFactor: Math.pow(t, 0.85),
             flexibility: spec.flexibility,
-            thinness: 0.78,
+            thinness: isOrbicular ? 0.94 : 0.78,
           });
         }
       }
@@ -664,21 +685,23 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
     return;
   }
 
-  // Creeping stolon/runner tuft (HC Cuba, Monte Carlo, Glosso, Hydrocotyle tripartita, Marsilea)
-  const runnerCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.5));
+  // Creeping stolon/runner cushion tuft (HC Cuba, Monte Carlo, Glosso, Hydrocotyle tripartita, Marsilea)
+  const runnerCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.55));
   const nodesPerRunner = isHigh ? spec.nodesPerStem : Math.max(2, spec.nodesPerStem - 1);
 
   for (let r = 0; r < runnerCount; r++) {
-    const baseAngle = (r / runnerCount) * Math.PI * 2 + (rng() - 0.5) * 0.5;
-    const runnerLen = spec.clumpRadius * (0.55 + 0.5 * rng());
+    const ringFrac = runnerCount <= 1 ? 0 : r / (runnerCount - 1);
+    const baseAngle = (r / runnerCount) * Math.PI * 2 + (rng() - 0.5) * 0.45;
+    const runnerLen = spec.clumpRadius * (0.42 + 0.65 * Math.pow(ringFrac, 0.65));
     const runnerPts: THREE.Vector3[] = [];
-    const curveDrift = (rng() - 0.5) * 0.6;
+    const curveDrift = (rng() - 0.5) * 0.58;
 
     for (let n = 0; n <= nodesPerRunner; n++) {
       const t = n / nodesPerRunner;
       const a = baseAngle + curveDrift * t;
       const rad = runnerLen * t;
-      const archY = 0.012 + Math.sin(t * Math.PI) * 0.025;
+      // Gentle mounding arch along stolon: taller in center, hugging soil at perimeter
+      const archY = 0.012 + (1 - t * 0.75) * spec.maxHeight * 0.16 * (1 - ringFrac * 0.45) + Math.sin(t * Math.PI) * 0.022;
       runnerPts.push(new THREE.Vector3(Math.cos(a) * rad, archY, Math.sin(a) * rad));
     }
 
@@ -692,19 +715,23 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
         pal.stem,
         pal.stem,
         0.0,
-        0.12,
+        0.15,
         0.05,
-        0.2,
+        0.25,
         spec.flexibility * 0.4
       );
     }
 
     for (let n = 0; n <= nodesPerRunner; n++) {
-      if (n === 0 && r % 2 === 1) continue;
+      if (n === 0 && r > 2 && r % 2 === 1) continue;
+      const nodeFrac = n / nodesPerRunner;
       const nodeBase = runnerPts[n];
-      const petioleH = spec.maxHeight * (0.48 + 0.52 * rng()) * (1 - 0.22 * (n / nodesPerRunner));
-      const tiltX = (rng() - 0.5) * 0.28;
-      const tiltZ = (rng() - 0.5) * 0.28;
+      // Strong cushion dome height gradation: center 1.15x -> mid 0.80x -> outer perimeter 0.44x
+      const radialNorm = clamp((nodeBase.length() / Math.max(0.08, spec.clumpRadius)), 0, 1.15);
+      const domeHeightMul = lerp(1.16, 0.44, clamp(Math.pow(radialNorm, 0.85), 0, 1));
+      const petioleH = spec.maxHeight * domeHeightMul * (0.72 + 0.34 * rng());
+      const tiltX = Math.cos(baseAngle) * 0.18 * nodeFrac + (rng() - 0.5) * 0.22;
+      const tiltZ = Math.sin(baseAngle) * 0.18 * nodeFrac + (rng() - 0.5) * 0.22;
       const crown = new THREE.Vector3(
         nodeBase.x + tiltX * petioleH,
         nodeBase.y + petioleH,
@@ -808,38 +835,43 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
           });
         }
       } else {
-        // HC Cuba, Monte Carlo, Glossostigma: paired opposite cupped ovate or spatulate leaves
+        // HC Cuba, Monte Carlo, Glossostigma: 90° decussate paired cupped ovate or spatulate cushion leaflets
         const profile = spec.leafShape === 'spatulate' ? 'spatulate' : 'ovate';
-        for (let side = 0; side < 2; side++) {
-          const a = yawBase + side * Math.PI + (rng() - 0.5) * 0.25;
-          const pitch = 0.18 + rng() * 0.25;
+        const decussateYaw = yawBase + n * (Math.PI * 0.5);
+        const pairs = isHigh && n === 0 && r < 4 ? 4 : 2;
+        for (let side = 0; side < pairs; side++) {
+          const a =
+            pairs === 4
+              ? decussateYaw + side * (Math.PI * 0.5)
+              : decussateYaw + side * Math.PI + (rng() - 0.5) * 0.18;
+          const pitch = 0.14 + rng() * 0.24;
           const fwd = new THREE.Vector3(Math.cos(a), pitch, Math.sin(a)).normalize();
           addSculptedLeaf(mb, {
             origin: crown,
             forward: fwd,
             up: new THREE.Vector3(0, 1, 0),
-            length: spec.leafLength * leafScale,
-            width: spec.leafWidth * leafScale,
-            cols: 2,
+            length: spec.leafLength * leafScale * (pairs === 4 && side >= 2 ? 0.82 : 1.0),
+            width: spec.leafWidth * leafScale * (pairs === 4 && side >= 2 ? 0.82 : 1.0),
+            cols: isHigh ? 3 : 2,
             rows: isHigh ? 3 : 2,
             profile,
             curvature: spec.leafCurvature,
-            cupDepth: 0.18,
+            cupDepth: 0.2,
             waveAmp: spec.leafWave,
             waveFreq: 2,
-            twistRad: (rng() - 0.5) * 0.2,
+            twistRad: (rng() - 0.5) * 0.16,
             serration: 0,
             bullate: 0,
             baseColor: pal.mature,
-            tipColor: pal.base,
+            tipColor: nodeFrac < 0.35 ? pal.highLight : pal.base,
             veinColor: pal.stem,
             variegation: 'none',
             leafSeed: rng() * 10,
-            normHeightBase: 0.6,
-            normHeightSpan: 0.4,
-            apicalFactor: 0.8,
+            normHeightBase: 0.58,
+            normHeightSpan: 0.42,
+            apicalFactor: 0.82,
             flexibility: spec.flexibility,
-            thinness: 0.88,
+            thinness: 0.9,
           });
         }
       }
@@ -859,15 +891,19 @@ function buildGrassTuft(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLod
   const segs = isHigh ? spec.nodesPerStem + 1 : 3;
   const cols = isHigh && spec.leafWidth > 0.025 ? 2 : 1;
 
+  const goldenAngle = 2.39996323;
   for (let b = 0; b < bladeCount; b++) {
-    const azimuth = (b / bladeCount) * Math.PI * 2 + (rng() - 0.5) * 0.35;
-    const radialFrac = Math.sqrt(rng());
-    const baseR = radialFrac * spec.clumpRadius * 0.48;
+    const tierFrac = bladeCount <= 1 ? 0 : b / (bladeCount - 1);
+    const azimuth = b * goldenAngle + (rng() - 0.5) * 0.28;
+    const radialFrac = Math.pow(tierFrac, 0.68);
+    const baseR = radialFrac * spec.clumpRadius * 0.52;
     const bx = Math.cos(azimuth) * baseR;
     const bz = Math.sin(azimuth) * baseR;
 
-    const len = spec.leafLength * (0.68 + 0.42 * rng());
-    const arch = spec.leafCurvature * (0.45 + 0.75 * radialFrac);
+    // Dome height gradation: tall central crown (1.16x) -> mid ring (0.82x) -> low outer blades (0.46x)
+    const domeMul = lerp(1.16, 0.46, Math.pow(radialFrac, 0.9)) * (0.9 + 0.2 * rng());
+    const len = spec.leafLength * domeMul;
+    const arch = spec.leafCurvature * (0.34 + 0.88 * radialFrac);
     const yaw = azimuth + (rng() - 0.5) * 0.55;
     const dirX = Math.cos(yaw);
     const dirZ = Math.sin(yaw);
@@ -1644,8 +1680,8 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
     for (let i = 0; i < leafCount; i++) {
       const frac = i / Math.max(1, leafCount - 1);
       const az = i * goldenAngle + (rng() - 0.5) * 0.3;
-      const petioleH = lerp(spec.minHeight * 0.55, spec.maxHeight * 0.96, Math.pow(frac, 0.8));
-      const reach = spec.clumpRadius * (0.28 + 0.65 * (1 - frac * 0.42));
+      const petioleH = lerp(spec.minHeight * 0.44, spec.maxHeight * 1.06, Math.pow(frac, 0.85));
+      const reach = spec.clumpRadius * (0.22 + 0.72 * (1 - frac * 0.52));
 
       const p0 = new THREE.Vector3(Math.cos(az) * 0.03, 0.01, Math.sin(az) * 0.03);
       const p1 = new THREE.Vector3(
@@ -1806,13 +1842,20 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
   const isStrap = spec.leafWidth < 0.09;
 
   for (let i = 0; i < leafCount; i++) {
-    const frac = i / Math.max(1, leafCount - 1); // 0 = outer older ring, 1 = inner young crown
-    const az = i * goldenAngle + (rng() - 0.5) * 0.25;
-    const elev = lerp(0.32, 1.24, frac);
-    const sizeScale = 0.72 + 0.36 * Math.sin(frac * Math.PI * 0.78 + 0.35);
+    const frac = i / Math.max(1, leafCount - 1); // 0 = low wide outer basal ring, 1 = tall inner young crown
+    const az = i * goldenAngle + (rng() - 0.5) * 0.22;
+    const elev = lerp(0.24, 1.28, Math.pow(frac, 0.88));
+    // Strong dome height & size layering from outer perimeter up to central crown peak
+    const domeScale = lerp(0.52, 1.14, Math.pow(frac, 0.75)) * (0.92 + 0.14 * Math.sin(i * 1.9));
+    const sizeScale = domeScale;
 
-    const petioleLen = spec.maxHeight * (isStrap ? 0.08 : 0.24) * sizeScale;
-    const rootPt = new THREE.Vector3(Math.cos(az) * 0.025, 0.008, Math.sin(az) * 0.025);
+    const petioleLen = spec.maxHeight * (isStrap ? 0.08 : 0.25) * sizeScale;
+    const rootPt = new THREE.Vector3(Math.cos(az) * 0.028 * (1.2 - frac), 0.008, Math.sin(az) * 0.028 * (1.2 - frac));
+    const midPetiole = new THREE.Vector3(
+      rootPt.x + Math.cos(az) * petioleLen * Math.cos(elev) * 0.46,
+      rootPt.y + petioleLen * Math.sin(elev) * 0.58,
+      rootPt.z + Math.sin(az) * petioleLen * Math.cos(elev) * 0.46
+    );
     const bladeStart = new THREE.Vector3(
       rootPt.x + Math.cos(az) * petioleLen * Math.cos(elev),
       rootPt.y + petioleLen * Math.sin(elev),
@@ -1822,10 +1865,10 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
     if (!isStrap) {
       addSplineTube(
         mb,
-        [rootPt, bladeStart],
+        [rootPt, midPetiole, bladeStart],
         0.015,
         0.011,
-        isHigh ? 4 : 3,
+        isHigh ? 5 : 3,
         pal.stem,
         pal.underside,
         0.0,
@@ -1880,28 +1923,33 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   const pal = buildPalette(spec);
   const isHigh = lod === 'high';
 
-  const stemCount = isHigh ? spec.stemCount : Math.max(3, Math.round(spec.stemCount * 0.6));
-  const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.55));
+  const baseStems = spec.stemCount + (isHigh ? 1 : 0);
+  const stemCount = isHigh ? baseStems : Math.max(3, Math.round(spec.stemCount * 0.65));
+  const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.58));
   const isNeedle = spec.leafShape === 'stem_needle';
   const isSerrated = spec.leafShape === 'stem_serrated';
   const isBroad = spec.leafShape === 'stem_broad';
+  const goldenAngle = 2.39996323;
 
   for (let s = 0; s < stemCount; s++) {
-    const az = (s / stemCount) * Math.PI * 2 + (rng() - 0.5) * 0.5;
-    const baseDist = (s === 0 ? 0.1 : 0.45 + 0.55 * rng()) * spec.clumpRadius * 0.48;
+    // Concentric dome layering: s=0 central focal peak (1.15x) -> mid ring (0.84x) -> outer side-shoots (0.48x)
+    const ringFrac = stemCount <= 1 ? 0 : s / (stemCount - 1);
+    const az = s * goldenAngle + (rng() - 0.5) * 0.32;
+    const baseDist = (s === 0 ? 0.04 : 0.25 + 0.75 * Math.pow(ringFrac, 0.7)) * spec.clumpRadius * 0.54;
     const bx = Math.cos(az) * baseDist;
     const bz = Math.sin(az) * baseDist;
 
-    // Varied stem heights within the bush for organic planted clump depth
-    const stemH = lerp(spec.minHeight * 0.85, spec.maxHeight * 0.72, 0.45 + 0.55 * ((s * 0.618 + rng() * 0.25) % 1));
-    const swayCurveX = Math.cos(az) * spec.clumpRadius * 0.38 + (rng() - 0.5) * 0.14;
-    const swayCurveZ = Math.sin(az) * spec.clumpRadius * 0.38 + (rng() - 0.5) * 0.14;
+    const domeHeightMul = lerp(1.15, 0.48, Math.pow(ringFrac, 0.92)) * (0.95 + 0.1 * rng());
+    const stemH = spec.maxHeight * 0.7 * domeHeightMul;
+    const archSpread = (0.18 + 0.44 * ringFrac) * spec.clumpRadius;
+    const swayCurveX = Math.cos(az) * archSpread + (rng() - 0.5) * 0.09;
+    const swayCurveZ = Math.sin(az) * archSpread + (rng() - 0.5) * 0.09;
 
     const stemPts: THREE.Vector3[] = [];
     for (let n = 0; n <= nodes; n++) {
       const t = n / nodes;
-      // Gentle S-curve ascending toward light
-      const sCurve = Math.sin(t * Math.PI * 1.15) * 0.65 + t * t * 0.35;
+      // Smooth organic S-curve ascending toward light
+      const sCurve = Math.sin(t * Math.PI * 1.08) * 0.58 + t * t * 0.42;
       stemPts.push(
         new THREE.Vector3(bx + swayCurveX * sCurve, stemH * t, bz + swayCurveZ * sCurve)
       );
@@ -1912,7 +1960,7 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
       mb,
       stemPts,
       stemRadiusBase,
-      stemRadiusBase * 0.52,
+      stemRadiusBase * 0.48,
       isHigh ? 5 : 3,
       pal.underside,
       pal.stem,
@@ -1923,44 +1971,56 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
       spec.flexibility
     );
 
-    const whorlN = isHigh ? spec.whorlCount : Math.max(2, Math.ceil(spec.whorlCount * 0.6));
+    // Opposite-leaved stems keep exact 2-leaf decussate pairs in both LODs!
+    const isOpposite = spec.whorlCount === 2;
+    const whorlN = isOpposite
+      ? 2
+      : isHigh
+        ? spec.whorlCount
+        : Math.max(3, Math.ceil(spec.whorlCount * 0.65));
     const stemPhaseYaw = rng() * Math.PI * 2;
     const leafColBase: ColorTriple = { r: 0, g: 0, b: 0 };
     const leafColTip: ColorTriple = { r: 0, g: 0, b: 0 };
 
-    // Populate leaf whorls from lower node 2 up to dense apical rosette crown!
+    // Populate leaf whorls from lower node 2 up to dense 2-tier apical rosette crown!
     for (let n = 2; n <= nodes; n++) {
       const t = n / nodes; // 0..1 along stem
       const nodePos = stemPts[n];
       const tang = new THREE.Vector3().subVectors(stemPts[n], stemPts[n - 1]).normalize();
 
-      // Decussate / spiral offset per node
-      const nodeYawOffset =
-        whorlN === 2
-          ? n * (Math.PI * 0.5)
-          : n * (Math.PI / whorlN + 0.37);
+      // Exact 90-degree decussate alternation on opposite-leaved species
+      const nodeYawOffset = isOpposite
+        ? n * (Math.PI * 0.5)
+        : n * (Math.PI / whorlN + 0.37);
 
-      // Internode leaf sizing: lush middle-upper foliage, compact rosettes right at the apical bud
       const sizeScale =
         n === nodes
-          ? 0.68
-          : 0.72 + 0.38 * Math.sin(Math.pow(t, 0.75) * Math.PI * 0.88);
+          ? 0.72
+          : n === nodes - 1
+            ? 0.9
+            : 0.72 + 0.4 * Math.sin(Math.pow(t, 0.72) * Math.PI * 0.88);
 
-      // Natural vertical gradient from baseColor (lower shaded nodes) -> matureColor -> subtle highLight tint at crown
-      mixColor(pal.base, pal.mature, Math.pow(t, 1.25), leafColBase);
-      mixColor(leafColBase, pal.highLight, Math.pow(t, 2.4) * 0.35, leafColTip);
+      mixColor(pal.base, pal.mature, Math.pow(t, 1.22), leafColBase);
+      mixColor(leafColBase, pal.highLight, Math.pow(t, 2.2) * 0.42, leafColTip);
 
-      const crownCount = n === nodes && !isNeedle ? whorlN * 2 : whorlN;
+      // Lush apical rosette crown at stem tip (open multi-leaf star bud!)
+      const crownCount =
+        n === nodes
+          ? isNeedle
+            ? whorlN + 2
+            : Math.max(6, whorlN * 3)
+          : n === nodes - 1 && !isNeedle
+            ? whorlN * 2
+            : whorlN;
 
       for (let w = 0; w < crownCount; w++) {
         const yaw = stemPhaseYaw + nodeYawOffset + (w / crownCount) * Math.PI * 2;
         const radialDir = new THREE.Vector3(Math.cos(yaw), 0, Math.sin(yaw));
-        // Leaves angle upward more tightly near the apical bud, open outward along mid-stem
         const pitch = isNeedle
-          ? lerp(0.32, 0.88, t)
+          ? lerp(0.24, 0.72, t)
           : n === nodes
-            ? 0.62 + (w % 2) * 0.28
-            : lerp(0.12, 0.48, t);
+            ? 0.16 + (w % 2) * 0.24 // Open apical star rosette rather than closed spike!
+            : lerp(0.1, 0.38, t);
 
         const fwd = radialDir
           .clone()
@@ -1968,14 +2028,16 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
           .addScaledVector(tang, Math.sin(pitch))
           .normalize();
 
+        const crownLeafScale = n === nodes && w % 2 === 1 ? sizeScale * 0.72 : sizeScale;
+
         addSculptedLeaf(mb, {
           origin: nodePos,
           forward: fwd,
           up: tang,
-          length: spec.leafLength * sizeScale,
-          width: spec.leafWidth * sizeScale,
-          cols: isHigh ? (isNeedle ? 1 : isBroad ? 6 : 2) : isNeedle ? 1 : isBroad ? 4 : 2,
-          rows: isHigh ? (isSerrated ? 10 : isBroad ? 8 : 3) : isSerrated ? 6 : isBroad ? 5 : 2,
+          length: spec.leafLength * crownLeafScale,
+          width: spec.leafWidth * crownLeafScale,
+          cols: isHigh ? (isNeedle ? 1 : isBroad ? 6 : 3) : isNeedle ? 1 : isBroad ? 4 : 2,
+          rows: isHigh ? (isSerrated ? 10 : isBroad ? 8 : 4) : isSerrated ? 6 : isBroad ? 5 : 2,
           profile: isSerrated
             ? 'serrated'
             : isNeedle
@@ -2088,20 +2150,25 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
   // Pagoda Whorl (宝塔草 Limnophila), Fan Whorl (绿菊花草 Cabomba), Plumose Whorl (羽毛草 Myriophyllum)
   const stemCount = isHigh ? spec.stemCount : Math.max(3, Math.round(spec.stemCount * 0.65));
   const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.6));
+  const goldenAngle = 2.39996323;
 
   for (let s = 0; s < stemCount; s++) {
-    const az = (s / stemCount) * Math.PI * 2 + (rng() - 0.5) * 0.45;
-    const baseDist = (s === 0 ? 0.08 : 0.45 + 0.55 * rng()) * spec.clumpRadius * 0.48;
+    // Concentric dome stem heights: central pagoda tower (1.16x) -> mid ring (0.84x) -> outer shoots (0.50x)
+    const ringFrac = stemCount <= 1 ? 0 : s / (stemCount - 1);
+    const az = s * goldenAngle + (rng() - 0.5) * 0.35;
+    const baseDist = (s === 0 ? 0.04 : 0.3 + 0.7 * Math.pow(ringFrac, 0.72)) * spec.clumpRadius * 0.52;
     const bx = Math.cos(az) * baseDist;
     const bz = Math.sin(az) * baseDist;
-    const stemH = lerp(spec.minHeight * 0.85, spec.maxHeight * 0.72, 0.45 + 0.55 * ((s * 0.618 + 0.2) % 1));
-    const driftX = Math.cos(az) * spec.clumpRadius * 0.32;
-    const driftZ = Math.sin(az) * spec.clumpRadius * 0.32;
+    const domeMul = lerp(1.16, 0.5, Math.pow(ringFrac, 0.9)) * (0.94 + 0.12 * rng());
+    const stemH = spec.maxHeight * 0.71 * domeMul;
+    const driftX = Math.cos(az) * spec.clumpRadius * (0.14 + 0.32 * ringFrac);
+    const driftZ = Math.sin(az) * spec.clumpRadius * (0.14 + 0.32 * ringFrac);
 
     const stemPts: THREE.Vector3[] = [];
     for (let n = 0; n <= nodes; n++) {
       const t = n / nodes;
-      stemPts.push(new THREE.Vector3(bx + driftX * t * t, stemH * t, bz + driftZ * t * t));
+      const sCurve = Math.sin(t * Math.PI * 0.95) * 0.45 + t * t * 0.55;
+      stemPts.push(new THREE.Vector3(bx + driftX * sCurve, stemH * t, bz + driftZ * sCurve));
     }
 
     addSplineTube(
@@ -2123,8 +2190,11 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
       const t = n / nodes;
       const node = stemPts[n];
       const tang = new THREE.Vector3().subVectors(stemPts[n], stemPts[n - 1]).normalize();
-      const tierScale = 0.72 + 0.35 * Math.sin(Math.pow(t, 0.7) * Math.PI * 0.9);
-      const baseYaw = n * 0.95 + s * 1.3;
+      const tierScale =
+        n === nodes
+          ? 0.96
+          : 0.76 + 0.34 * Math.sin(Math.pow(t, 0.68) * Math.PI * 0.88);
+      const baseYaw = n * 0.52 + s * 1.3;
 
       if (spec.leafShape === 'whorl_fan') {
         // 绿菊花草 (Cabomba aquatica): opposite semicircular fan-dissected thread whorls
@@ -2149,7 +2219,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
               petioleTip,
               rayDir,
               tang,
-              spec.leafLength * 0.56 * tierScale,
+              spec.leafLength * 0.58 * tierScale,
               0.018,
               isHigh ? 2 : 1,
               isHigh ? 2 : 1,
@@ -2161,29 +2231,109 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
           }
         }
       } else if (spec.leafShape === 'whorl_pagoda') {
-        // 宝塔草 (Limnophila sessiliflora): horizontal tiered pagoda rings of Y-forked feathery segments
-        const whorlSegs = isHigh ? spec.whorlCount : 5;
-        for (let w = 0; w < whorlSegs; w++) {
-          const yaw = baseYaw + (w / whorlSegs) * Math.PI * 2;
-          const dir = new THREE.Vector3(
-            Math.cos(yaw),
-            n === nodes ? 0.55 : 0.12,
-            Math.sin(yaw)
+        // 宝塔草 (Limnophila sessiliflora): wide-open horizontal tiered umbrella wheels + flat open apical chrysanthemum star!
+        const renderPagodaLeaflet = (
+          originPt: THREE.Vector3,
+          yawAngle: number,
+          pitchAngle: number,
+          radialReach: number,
+          isCrownRay: boolean
+        ) => {
+          const radDir = new THREE.Vector3(
+            Math.cos(yawAngle) * Math.cos(pitchAngle),
+            Math.sin(pitchAngle),
+            Math.sin(yawAngle) * Math.cos(pitchAngle)
           ).normalize();
-          addDichotomousThallus(
-            mb,
-            node,
-            dir,
-            tang,
-            spec.leafLength * 0.56 * tierScale,
-            0.024,
-            isHigh ? 2 : 1,
-            isHigh ? 2 : 1,
-            pal.mature,
-            t > 0.82 ? pal.highLight : pal.base,
-            spec.flexibility,
-            rng
-          );
+          const sideVec = new THREE.Vector3(-Math.sin(yawAngle), 0, Math.cos(yawAngle));
+          const tipColor = isCrownRay || t > 0.84 ? pal.highLight : pal.base;
+
+          // Horizontal primary pinnate rachis blade reaching full radial span
+          addSculptedLeaf(mb, {
+            origin: originPt,
+            forward: radDir,
+            up: WORLD_UP_REF,
+            length: radialReach,
+            width: radialReach * 0.16,
+            cols: 1,
+            rows: isHigh ? 3 : 2,
+            profile: 'narrow_strap',
+            curvature: 0.14,
+            cupDepth: 0.04,
+            waveAmp: 0.06,
+            waveFreq: 2,
+            twistRad: 0,
+            serration: 0,
+            bullate: 0,
+            baseColor: pal.stem,
+            tipColor,
+            veinColor: pal.mature,
+            variegation: 'none',
+            leafSeed: yawAngle,
+            normHeightBase: t * 0.9,
+            normHeightSpan: 0.08,
+            apicalFactor: Math.pow(t, 1.25),
+            flexibility: spec.flexibility,
+            thinness: 0.96,
+          });
+
+          // Wide-fanned horizontal feathery side pinnae pairs along each leaflet!
+          const pinnaStations = isHigh ? [0.38, 0.72] : [0.55];
+          for (let ps = 0; ps < pinnaStations.length; ps++) {
+            const st = pinnaStations[ps];
+            const attachPt = originPt
+              .clone()
+              .addScaledVector(radDir, radialReach * st)
+              .add(new THREE.Vector3(0, -radialReach * 0.04 * st * st, 0));
+            const subLen = radialReach * (0.44 - 0.18 * st);
+
+            for (let side = -1; side <= 1; side += 2) {
+              const pinnaDir = radDir
+                .clone()
+                .multiplyScalar(0.74)
+                .addScaledVector(sideVec, side * 0.67)
+                .add(new THREE.Vector3(0, -0.04, 0))
+                .normalize();
+
+              addDichotomousThallus(
+                mb,
+                attachPt,
+                pinnaDir,
+                WORLD_UP_REF,
+                subLen,
+                isHigh ? 0.016 : 0.019,
+                1,
+                1,
+                pal.mature,
+                tipColor,
+                spec.flexibility,
+                rng
+              );
+            }
+          }
+        };
+
+        const fullReach = spec.leafLength * 1.16 * tierScale;
+        if (n === nodes) {
+          // Flat wide-open apical chrysanthemum/star rosette visible clearly from 45° and top views!
+          const outerCount = isHigh ? 10 : 7;
+          for (let w = 0; w < outerCount; w++) {
+            const yaw = baseYaw + (w / outerCount) * Math.PI * 2;
+            renderPagodaLeaflet(node, yaw, 0.02, fullReach * 0.96, true);
+          }
+          const innerCount = isHigh ? 7 : 5;
+          const crownTop = node.clone().add(new THREE.Vector3(0, 0.018, 0));
+          for (let w = 0; w < innerCount; w++) {
+            const yaw = baseYaw + 0.31 + (w / innerCount) * Math.PI * 2;
+            renderPagodaLeaflet(crownTop, yaw, 0.14, fullReach * 0.58, true);
+          }
+        } else {
+          // Wide-open horizontal tiered pagoda umbrella wheel (pitch -0.04 .. +0.07)
+          const whorlSegs = isHigh ? Math.max(9, spec.whorlCount) : 6;
+          const wheelPitch = lerp(-0.04, 0.07, t);
+          for (let w = 0; w < whorlSegs; w++) {
+            const yaw = baseYaw + (w / whorlSegs) * Math.PI * 2;
+            renderPagodaLeaflet(node, yaw, wheelPitch, fullReach, false);
+          }
         }
       } else {
         // 羽毛草 (Myriophyllum): whorls of 4-5 gracefully drooping herringbone feather leaves
@@ -2242,14 +2392,18 @@ function buildRibbonBlade(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   const cols = isHigh ? 2 : 1;
   const stride = cols + 1;
 
+  const goldenAngle = 2.39996323;
   for (let b = 0; b < bladeCount; b++) {
-    const az = (b / bladeCount) * Math.PI * 2 + (rng() - 0.5) * 0.35;
-    const r0 = Math.sqrt(rng()) * spec.clumpRadius * 0.34;
+    const ringFrac = bladeCount <= 1 ? 0 : b / (bladeCount - 1);
+    const az = b * goldenAngle + (rng() - 0.5) * 0.28;
+    const r0 = Math.pow(ringFrac, 0.7) * spec.clumpRadius * 0.42;
     const bx = Math.cos(az) * r0;
     const bz = Math.sin(az) * r0;
 
-    const bladeH = spec.leafLength * (0.72 + 0.4 * ((b * 0.618 + rng() * 0.2) % 1));
-    const leanAmt = spec.leafCurvature * (0.28 + 0.55 * (b / bladeCount));
+    // Dome gradation: tall central blades (1.16x) -> mid ring (0.84x) -> outer shoots (0.50x)
+    const domeMul = lerp(1.16, 0.5, Math.pow(ringFrac, 0.9)) * (0.92 + 0.16 * rng());
+    const bladeH = spec.leafLength * 0.92 * domeMul;
+    const leanAmt = spec.leafCurvature * (0.22 + 0.62 * ringFrac);
     const dirX = Math.cos(az);
     const dirZ = Math.sin(az);
     const perpX = -dirZ;
