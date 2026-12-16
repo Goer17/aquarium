@@ -10,6 +10,7 @@ import type {
   IHardscapeModule,
   IPlantModule,
   IUIModule,
+  LanguageId,
   PlacedHardscape,
   PlacedPlant,
   PlantSpeciesDef,
@@ -41,6 +42,12 @@ export interface ViewportControllerDeps {
   cameraController: CameraController;
   undoManager: UndoManager;
   getTankSpec: () => TankSpec;
+  getLanguage: () => LanguageId;
+  resolveCatalogLabel: (
+    kind: 'hardscape' | 'plant',
+    assetOrSpeciesId: string,
+    fallback: string
+  ) => string;
   getHardscape: () => IHardscapeModule | null;
   getPlants: () => IPlantModule | null;
   getFauna: () => IFaunaModule | null;
@@ -470,10 +477,34 @@ export class ViewportController {
 
   public selectEntity(kind: 'hardscape' | 'plant', uid: string, label: string): void {
     this.selection = { kind, uid, label };
+    this.refreshSelectionLabel();
     this.syncProxyFromSelectedEntity();
     this.refreshTransformGizmo();
     this.syncSelectionHalo();
     this.deps.onStateChanged();
+  }
+
+  public refreshSelectionLabel(): void {
+    if (!this.selection) return;
+    const en = this.deps.getLanguage() === 'en';
+    if (this.selection.kind === 'hardscape') {
+      const hItem = this.findHardscapeByUid(this.selection.uid);
+      if (hItem) {
+        this.selection.label = hItem.isCustomModel
+          ? hItem.name
+          : this.deps.resolveCatalogLabel('hardscape', hItem.assetId, hItem.name);
+      }
+    } else {
+      const pItem = this.findPlantByUid(this.selection.uid);
+      if (pItem) {
+        const pDef = this.findPlantDef(pItem.speciesId);
+        this.selection.label = this.deps.resolveCatalogLabel(
+          'plant',
+          pItem.speciesId,
+          pDef?.name ?? (en ? 'Plant' : '水草')
+        );
+      }
+    }
   }
 
   public deleteSelected(): boolean {
@@ -962,11 +993,22 @@ export class ViewportController {
 
       // If user clicked a plant first, select it as the epiphyte to glue
       if (nearPlant && (!hit || hit.surface !== 'hardscape')) {
+        const en = this.deps.getLanguage() === 'en';
         const def = this.findPlantDef(nearPlant.speciesId);
-        this.selectEntity('plant', nearPlant.uid, def?.name ?? '水草');
+        const plantLabel = this.deps.resolveCatalogLabel(
+          'plant',
+          nearPlant.speciesId,
+          def?.name ?? (en ? 'Plant' : '水草')
+        );
+        this.selectEntity('plant', nearPlant.uid, plantLabel);
         this.deps
           .getUI()
-          ?.showToast?.(`已蘸取造景胶：点击目标石头或沉木表面即可粘合「${def?.name ?? '水草'}」`, 'info');
+          ?.showToast?.(
+            en
+              ? `Aquascape Glue ready: click a rock or driftwood surface to attach "${plantLabel}"`
+              : `已蘸取造景胶：点击目标石头或沉木表面即可粘合「${plantLabel}」`,
+            'info'
+          );
         return;
       }
 
@@ -976,9 +1018,15 @@ export class ViewportController {
           return;
         }
         // Helpful prompt if no plant/small rock was chosen yet
+        const en = this.deps.getLanguage() === 'en';
         this.deps
           .getUI()
-          ?.showToast?.('请在右侧【水草】栏选择莫斯/水榕/辣椒榕，或先点选一株水草再粘合到硬景表面', 'info');
+          ?.showToast?.(
+            en
+              ? 'Select an epiphyte (Moss / Anubias / Buce) in the Plants tab, or click a plant first to glue onto hardscape'
+              : '请在右侧【水草】栏选择莫斯/水榕/辣椒榕，或先点选一株水草再粘合到硬景表面',
+            'info'
+          );
         return;
       }
     }
@@ -991,8 +1039,14 @@ export class ViewportController {
     const pickedPlant = this.pickNearestPlantAlongRay(surfaceDist);
 
     if (pickedPlant) {
+      const en = this.deps.getLanguage() === 'en';
       const pDef = this.findPlantDef(pickedPlant.speciesId);
-      this.selectEntity('plant', pickedPlant.uid, pDef?.name ?? '水草');
+      const plantLabel = this.deps.resolveCatalogLabel(
+        'plant',
+        pickedPlant.speciesId,
+        pDef?.name ?? (en ? 'Plant' : '水草')
+      );
+      this.selectEntity('plant', pickedPlant.uid, plantLabel);
       if (this.toolMode === 'delete') {
         this.deleteSelected();
       }
@@ -1002,7 +1056,10 @@ export class ViewportController {
     if (hit && hit.surface === 'hardscape' && hit.hardscapeUid) {
       const hItem = this.findHardscapeByUid(hit.hardscapeUid);
       if (hItem) {
-        this.selectEntity('hardscape', hItem.uid, hItem.name);
+        const hLabel = hItem.isCustomModel
+          ? hItem.name
+          : this.deps.resolveCatalogLabel('hardscape', hItem.assetId, hItem.name);
+        this.selectEntity('hardscape', hItem.uid, hLabel);
         if (this.toolMode === 'delete') {
           this.deleteSelected();
           return;
@@ -1426,12 +1483,19 @@ export class ViewportController {
       },
     });
 
-    this.selectEntity('hardscape', placed.uid, placed.name);
+    const en = this.deps.getLanguage() === 'en';
+    const placedLabel = this.deps.resolveCatalogLabel('hardscape', placed.assetId, placed.name);
+    this.selectEntity('hardscape', placed.uid, placedLabel);
 
     if (glueAnchor) {
       this.deps
         .getUI()
-        ?.showToast?.(`造景胶已将「${placed.name}」牢固粘合至硬景表面`, 'success');
+        ?.showToast?.(
+          en
+            ? `Bonded "${placedLabel}" onto hardscape surface`
+            : `造景胶已将「${placedLabel}」牢固粘合至硬景表面`,
+          'success'
+        );
     }
 
     if (!keepArmed && this.toolMode !== 'glue') {
@@ -1452,10 +1516,18 @@ export class ViewportController {
     // Epiphyte glued onto rock or driftwood!
     if (hit.surface === 'hardscape' && hit.hardscapeUid) {
       if (!canGluePlant && this.toolMode !== 'glue') {
+        const en = this.deps.getLanguage() === 'en';
+        const spLabel = this.deps.resolveCatalogLabel(
+          'plant',
+          speciesId,
+          species?.name ?? (en ? 'This plant' : '该水草')
+        );
         this.deps
           .getUI()
           ?.showToast?.(
-            `「${species?.name ?? '该水草'}」属于底床扎根水草，请种植在底砂上（或选择莫斯/水榕/辣椒榕粘附硬景）`,
+            en
+              ? `"${spLabel}" is a substrate-rooted plant — plant on soil/sand, or pick an epiphyte to glue onto hardscape`
+              : `「${spLabel}」属于底床扎根水草，请种植在底砂上（或选择莫斯/水榕/辣椒榕粘附硬景）`,
             'warn'
           );
         return;
@@ -1593,11 +1665,17 @@ export class ViewportController {
       });
       if (glued) {
         currentUid = glued.uid;
+        const en = this.deps.getLanguage() === 'en';
         this.spawnGlueBondPulse(hit.point, hit.normal);
         this.selectEntity('plant', currentUid, this.selection.label);
         this.deps
           .getUI()
-          ?.showToast?.(`造景胶已将「${this.selection.label}」粘合固定至硬景表面`, 'success');
+          ?.showToast?.(
+            en
+              ? `Glued "${this.selection.label}" onto hardscape surface`
+              : `造景胶已将「${this.selection.label}」粘合固定至硬景表面`,
+            'success'
+          );
 
         const newPt = hit.point.clone();
         const newNorm = hit.normal.clone();
@@ -1644,12 +1722,21 @@ export class ViewportController {
         position: newPos,
         glueAnchor,
       });
+      const en = this.deps.getLanguage() === 'en';
+      const itemLabel = item.isCustomModel
+        ? item.name
+        : this.deps.resolveCatalogLabel('hardscape', item.assetId, item.name);
       this.spawnGlueBondPulse(hit.point, hit.normal);
       this.syncProxyFromSelectedEntity();
       this.syncSelectionHalo();
       this.deps
         .getUI()
-        ?.showToast?.(`造景胶已将「${item.name}」粘合固定至母石/沉木`, 'success');
+        ?.showToast?.(
+          en
+            ? `Bonded "${itemLabel}" onto parent hardscape`
+            : `造景胶已将「${itemLabel}」粘合固定至母石/沉木`,
+          'success'
+        );
 
       const uid = item.uid;
       this.deps.undoManager.push({
@@ -1675,9 +1762,17 @@ export class ViewportController {
 
     // Auto-fill water if user drops fish into dry tank so creatures swim safely!
     if (env && !env.getWaterState().filled) {
+      const en = this.deps.getLanguage() === 'en';
       env.setWaterFilled(true);
       this.deps.getUI()?.setWaterFilled?.(true);
-      this.deps.getUI()?.showToast?.('已自动开启注水以供水生生物游弋', 'info');
+      this.deps
+        .getUI()
+        ?.showToast?.(
+          en
+            ? 'Water fill started automatically for aquatic creatures'
+            : '已自动开启注水以供水生生物游弋',
+          'info'
+        );
     }
 
     const spec = this.deps.getTankSpec();

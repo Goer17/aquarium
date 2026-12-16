@@ -6,7 +6,7 @@ import { HardscapeManager } from './hardscape';
 import { PlantManager } from './plants';
 import { TankManager } from './tank';
 import { DEFAULT_TANK_PRESET_ID } from './types/aquarium';
-import { UIManager } from './ui';
+import { getInitialStoredLanguage, resolveLocalizedItemName, UIManager } from './ui';
 
 function bootstrap(): void {
   const canvasContainer = document.getElementById('canvas-container');
@@ -27,17 +27,34 @@ function bootstrap(): void {
   const plants = new PlantManager(app.context, initialSpec);
   const fauna = new FaunaManager(app.context);
 
-  // 3. Studio UI with 34 Hardscape, 54 Plants, 69 Fauna & Full Parameter Controls
+  const hardscapeCatalog = hardscape.getCatalog();
+  const plantCatalog = plants.getCatalog();
+  const faunaCatalog = fauna.getCatalog();
+
+  app.setCatalogLabelResolver((_kind, id, lang) =>
+    resolveLocalizedItemName(lang, {
+      id,
+      hardscapeCatalog,
+      plantCatalog,
+      faunaCatalog,
+    })
+  );
+
+  // 3. Studio UI with 34 Hardscape, 54 Plants, 69 Fauna, Bilingual i18n & Full Controls
   const ui = new UIManager({
     container: uiRoot,
-    hardscapeCatalog: hardscape.getCatalog(),
-    plantCatalog: plants.getCatalog(),
-    faunaCatalog: fauna.getCatalog(),
+    initialLanguage: getInitialStoredLanguage('zh'),
+    hardscapeCatalog,
+    plantCatalog,
+    faunaCatalog,
     initialTankPreset: initialSpec.id,
     initialBackdrop: tank.getBackdropMode(),
     initialSubstrate: hardscape.getSubstrateType(),
     initialMainLight: environment.getMainLightConfig(),
     initialSpotlights: environment.getSpotlights(),
+
+    // System Language (中文 / English)
+    onLanguageChange: (lang) => app.setLanguage(lang, false),
 
     // Top Header & Mode Bar
     onAppModeChange: (mode) => app.setAppMode(mode),

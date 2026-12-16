@@ -10,6 +10,7 @@ import {
   type IHardscapeModule,
   type IPlantModule,
   type ITankModule,
+  type LanguageId,
   type SerializedCustomModelAsset,
   type SerializedFaunaItem,
   type SerializedGlueAnchor,
@@ -239,30 +240,42 @@ function isVec3Tuple(v: unknown): v is SerializedVec3 {
   );
 }
 
-export function parseAndValidateAquascapeJson(jsonText: string): AquascapeSaveData {
+export function parseAndValidateAquascapeJson(
+  jsonText: string,
+  lang: LanguageId = 'zh'
+): AquascapeSaveData {
+  const en = lang === 'en';
   let raw: unknown;
   try {
     raw = JSON.parse(jsonText);
   } catch {
-    throw new Error('存档文件不是有效的 JSON 格式');
+    throw new Error(en ? 'Invalid JSON file format' : '存档文件不是有效的 JSON 格式');
   }
 
   if (!raw || typeof raw !== 'object') {
-    throw new Error('存档文件内容为空或结构无效');
+    throw new Error(en ? 'Save file is empty or invalid' : '存档文件内容为空或结构无效');
   }
 
   const obj = raw as Record<string, unknown>;
   if (obj.format !== 'fish-tank-aquascape') {
-    throw new Error('文件标识不匹配（需要 fish-tank-aquascape 鱼缸造景存档）');
+    throw new Error(
+      en
+        ? 'Unrecognized save format (expected fish-tank-aquascape)'
+        : '文件标识不匹配（需要 fish-tank-aquascape 鱼缸造景存档）'
+    );
   }
 
   const tankObj = obj.tank as Record<string, unknown> | undefined;
   if (!tankObj || typeof tankObj !== 'object') {
-    throw new Error('存档缺少鱼缸规格配置 (tank)');
+    throw new Error(en ? 'Missing tank configuration (tank)' : '存档缺少鱼缸规格配置 (tank)');
   }
   const presetId = String(tankObj.presetId) as TankPresetId;
   if (!(presetId in TANK_PRESETS)) {
-    throw new Error(`不支持的鱼缸规格: ${String(tankObj.presetId)}`);
+    throw new Error(
+      en
+        ? `Unsupported tank preset: ${String(tankObj.presetId)}`
+        : `不支持的鱼缸规格: ${String(tankObj.presetId)}`
+    );
   }
   const backdropMode = VALID_BACKDROPS.has(tankObj.backdropMode as BackdropMode)
     ? (tankObj.backdropMode as BackdropMode)
@@ -278,35 +291,37 @@ export function parseAndValidateAquascapeJson(jsonText: string): AquascapeSaveDa
   for (let i = 0; i < rawSnap.length; i++) {
     const n = Number(rawSnap[i]);
     if (!Number.isFinite(n)) {
-      throw new Error('存档底床高度场数据包含非法数值');
+      throw new Error(
+        en ? 'Invalid heightfield value in substrate data' : '存档底床高度场数据包含非法数值'
+      );
     }
     heightSnapshot.push(n);
   }
 
   if (!Array.isArray(obj.hardscape)) {
-    throw new Error('存档缺少硬景列表 (hardscape)');
+    throw new Error(en ? 'Missing hardscape array' : '存档缺少硬景列表 (hardscape)');
   }
   const plantsWrap = obj.plants as Record<string, unknown> | undefined;
   if (!plantsWrap || !Array.isArray(plantsWrap.items)) {
-    throw new Error('存档缺少水草列表 (plants.items)');
+    throw new Error(en ? 'Missing plants array (plants.items)' : '存档缺少水草列表 (plants.items)');
   }
   if (!Array.isArray(obj.fauna)) {
-    throw new Error('存档缺少水生生物列表 (fauna)');
+    throw new Error(en ? 'Missing fauna array' : '存档缺少水生生物列表 (fauna)');
   }
 
   for (const h of obj.hardscape as Array<Record<string, unknown>>) {
     if (!h || typeof h.assetId !== 'string' || !isVec3Tuple(h.position)) {
-      throw new Error('存档中存在损坏的硬景条目');
+      throw new Error(en ? 'Corrupted hardscape entry in save file' : '存档中存在损坏的硬景条目');
     }
   }
   for (const p of plantsWrap.items as Array<Record<string, unknown>>) {
     if (!p || typeof p.speciesId !== 'string' || !isVec3Tuple(p.position)) {
-      throw new Error('存档中存在损坏的水草条目');
+      throw new Error(en ? 'Corrupted plant entry in save file' : '存档中存在损坏的水草条目');
     }
   }
   for (const f of obj.fauna as Array<Record<string, unknown>>) {
     if (!f || typeof f.speciesId !== 'string' || !isVec3Tuple(f.position)) {
-      throw new Error('存档中存在损坏的生物条目');
+      throw new Error(en ? 'Corrupted fauna entry in save file' : '存档中存在损坏的生物条目');
     }
   }
 
@@ -380,17 +395,27 @@ export function parseAndValidateAquascapeJson(jsonText: string): AquascapeSaveDa
   };
 }
 
-export function formatExportFilename(presetId: TankPresetId): string {
+export function formatExportFilename(
+  presetId: TankPresetId,
+  lang: LanguageId = 'zh'
+): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
     now.getHours()
   )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  if (lang === 'en') {
+    return `aquascape-save-${presetId}cm-${stamp}.aquascape.json`;
+  }
   return `生态鱼缸存档-${presetId}缸-${stamp}.aquascape.json`;
 }
 
-export function triggerAquascapeDownload(data: AquascapeSaveData, customName?: string): string {
-  const filename = customName || formatExportFilename(data.tank.presetId);
+export function triggerAquascapeDownload(
+  data: AquascapeSaveData,
+  customName?: string,
+  lang: LanguageId = 'zh'
+): string {
+  const filename = customName || formatExportFilename(data.tank.presetId, lang);
   const json = JSON.stringify(data, null, 2);
   const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
   const url = URL.createObjectURL(blob);

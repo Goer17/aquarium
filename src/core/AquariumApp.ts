@@ -15,6 +15,7 @@ import {
   type IPlantModule,
   type ITankModule,
   type IUIModule,
+  type LanguageId,
   type MainLightConfig,
   type PlacedHardscape,
   type SerializedCustomModelAsset,
@@ -86,6 +87,20 @@ export class AquariumApp {
 
   private customBackdropDataUrl: string | null = null;
   private readonly customModelCache = new Map<string, SerializedCustomModelAsset>();
+  private language: LanguageId = AquariumApp.readInitialLanguage();
+  private customLabelResolver:
+    | ((kind: 'hardscape' | 'plant', id: string, lang: LanguageId) => string | undefined)
+    | null = null;
+
+  private static readInitialLanguage(): LanguageId {
+    try {
+      const saved = window.localStorage.getItem('aquarium_lang');
+      if (saved === 'en' || saved === 'zh') return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 'zh';
+  }
 
   constructor(container: HTMLElement, uiRoot: HTMLElement) {
     this.container = container;
@@ -137,6 +152,9 @@ export class AquariumApp {
       cameraController: this.cameraController,
       undoManager: this.undoManager,
       getTankSpec: () => this.getTankSpec(),
+      getLanguage: () => this.getLanguage(),
+      resolveCatalogLabel: (kind, id, fallback) =>
+        this.resolveCatalogLabel(kind, id, fallback),
       getHardscape: () => this.hardscapeModule,
       getPlants: () => this.plantModule,
       getFauna: () => this.faunaModule,
@@ -209,8 +227,68 @@ export class AquariumApp {
     }
     if (modules.ui) {
       this.uiModule = modules.ui;
+      if (modules.ui.getLanguage) {
+        this.language = modules.ui.getLanguage();
+      }
     }
     this.pushRuntimeStats();
+  }
+
+  public getLanguage(): LanguageId {
+    if (this.uiModule?.getLanguage) {
+      return this.uiModule.getLanguage();
+    }
+    return this.language;
+  }
+
+  public setLanguage(lang: LanguageId, notifyUI = true): void {
+    this.language = lang;
+    try {
+      window.localStorage.setItem('aquarium_lang', lang);
+    } catch {
+      // ignore storage errors
+    }
+    if (notifyUI) {
+      this.uiModule?.setLanguage?.(lang);
+    }
+    this.viewport.refreshSelectionLabel();
+    this.pushRuntimeStats();
+  }
+
+  public setCatalogLabelResolver(
+    resolver: (kind: 'hardscape' | 'plant', id: string, lang: LanguageId) => string | undefined
+  ): void {
+    this.customLabelResolver = resolver;
+  }
+
+  public resolveCatalogLabel(
+    kind: 'hardscape' | 'plant',
+    assetOrSpeciesId: string,
+    fallback: string
+  ): string {
+    const lang = this.getLanguage();
+    if (this.customLabelResolver) {
+      const resolved = this.customLabelResolver(kind, assetOrSpeciesId, lang);
+      if (resolved) return resolved;
+    }
+    if (lang === 'en') {
+      if (kind === 'hardscape') {
+        const def = this.hardscapeModule
+          ?.getCatalog()
+          .find((a) => a.id === assetOrSpeciesId);
+        if (def?.enName) return def.enName;
+      } else {
+        const def = this.plantModule
+          ?.getCatalog()
+          .find((p) => p.id === assetOrSpeciesId);
+        if (def?.scientificName) return def.scientificName;
+      }
+      return assetOrSpeciesId
+        .split('_')
+        .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ''))
+        .join(' ');
+    }
+    return fallback;
   }
 
   /* ==========================================================================
@@ -392,7 +470,11 @@ export class AquariumApp {
         if (re) trackedUid = re.uid;
       },
     });
-    this.viewport.selectEntity('hardscape', placed.uid, placed.name);
+    this.viewport.selectEntity(
+      'hardscape',
+      placed.uid,
+      this.resolveCatalogLabel('hardscape', placed.assetId, placed.name)
+    );
     this.pushRuntimeStats();
     return placed;
   }
@@ -466,8 +548,14 @@ export class AquariumApp {
       if (cachedPayload) {
         this.customModelCache.set(placed.uid, cachedPayload);
       }
+      const en = this.getLanguage() === 'en';
       this.viewport.selectEntity('hardscape', placed.uid, placed.name);
-      this.uiModule?.showToast?.(`成功导入自定义 3D 模型「${placed.name}」`, 'success');
+      this.uiModule?.showToast?.(
+        en
+          ? `Imported custom 3D model "${placed.name}"`
+          : `成功导入自定义 3D 模型「${placed.name}」`,
+        'success'
+      );
       this.pushRuntimeStats();
     }
     return placed;
@@ -497,9 +585,15 @@ export class AquariumApp {
   public spawnFauna(speciesId: string, count = 1): void {
     if (!this.faunaModule) return;
     if (this.envModule && !this.envModule.getWaterState().filled) {
+      const en = this.getLanguage() === 'en';
       this.envModule.setWaterFilled(true);
       this.uiModule?.setWaterFilled?.(true);
-      this.uiModule?.showToast?.('已自动注水，生物即将游入生态水体', 'info');
+      this.uiModule?.showToast?.(
+        en
+          ? 'Water fill started automatically for aquatic fauna'
+          : '已自动注水，生物即将游入生态水体',
+        'info'
+      );
     }
     const spawned = this.faunaModule.spawnFauna(speciesId, count);
     if (spawned.length > 0) {
@@ -623,7 +717,12 @@ export class AquariumApp {
     this.uiModule?.syncMainLight?.(this.envModule.getMainLightConfig());
     this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
     this.syncUIFauna();
-    this.uiModule?.showToast?.('已加载大师级自然风生态示范草缸', 'success');
+    this.uiModule?.showToast?.(
+      this.getLanguage() === 'en'
+        ? 'Loaded Nature Aquarium Showcase Layout'
+        : '已加载大师级自然风生态示范草缸',
+      'success'
+    );
     this.pushRuntimeStats();
   }
 
@@ -644,7 +743,12 @@ export class AquariumApp {
 
     this.undoManager.clear();
     this.syncUIFauna();
-    this.uiModule?.showToast?.('已清空鱼缸并排空水体，可自由开始全新造景', 'info');
+    this.uiModule?.showToast?.(
+      this.getLanguage() === 'en'
+        ? 'Tank cleared and water drained — ready for a new aquascape'
+        : '已清空鱼缸并排空水体，可自由开始全新造景',
+      'info'
+    );
     this.pushRuntimeStats();
   }
 
@@ -678,10 +782,14 @@ export class AquariumApp {
   }
 
   public exportAquascapeToFile(customFilename?: string): string {
+    const lang = this.getLanguage();
+    const en = lang === 'en';
     const saveData = this.serializeScene();
-    const filename = triggerAquascapeDownload(saveData, customFilename);
+    const filename = triggerAquascapeDownload(saveData, customFilename, lang);
     this.uiModule?.showToast?.(
-      `已导出存档「${filename}」（硬景 ${saveData.hardscape.length} · 水草 ${saveData.plants.items.length} · 生物 ${saveData.fauna.length}）`,
+      en
+        ? `Saved "${filename}" (Hardscape ${saveData.hardscape.length} · Plants ${saveData.plants.items.length} · Fauna ${saveData.fauna.length})`
+        : `已导出存档「${filename}」（硬景 ${saveData.hardscape.length} · 水草 ${saveData.plants.items.length} · 生物 ${saveData.fauna.length}）`,
       'success'
     );
     return filename;
@@ -887,19 +995,31 @@ export class AquariumApp {
   }
 
   public async importAquascapeFromFile(file: File): Promise<boolean> {
+    const lang = this.getLanguage();
+    const en = lang === 'en';
     try {
       const text = await file.text();
-      const validated = parseAndValidateAquascapeJson(text);
+      const validated = parseAndValidateAquascapeJson(text, lang);
       await this.applyAquascapeSaveData(validated);
       const stats = this.getRuntimeStats();
       this.uiModule?.showToast?.(
-        `已成功导入生态鱼缸存档（${TANK_PRESETS[validated.tank.presetId].label} · 硬景 ${stats.hardscapeCount} · 水草 ${stats.plantCount} · 生物 ${stats.faunaCount}）`,
+        en
+          ? `Imported aquascape (${validated.tank.presetId}cm Tank · Hardscape ${stats.hardscapeCount} · Plants ${stats.plantCount} · Fauna ${stats.faunaCount})`
+          : `已成功导入生态鱼缸存档（${TANK_PRESETS[validated.tank.presetId].label} · 硬景 ${stats.hardscapeCount} · 水草 ${stats.plantCount} · 生物 ${stats.faunaCount}）`,
         'success'
       );
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '未知存档解析错误';
-      this.uiModule?.showToast?.(`导入存档失败：${msg}`, 'warn');
+      const msg =
+        err instanceof Error
+          ? err.message
+          : en
+            ? 'Unknown save file parse error'
+            : '未知存档解析错误';
+      this.uiModule?.showToast?.(
+        en ? `Import failed: ${msg}` : `导入存档失败：${msg}`,
+        'warn'
+      );
       return false;
     }
   }

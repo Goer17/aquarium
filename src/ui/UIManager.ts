@@ -28,6 +28,23 @@ import {
 } from '../types/aquarium';
 import { UI_ICONS } from './Icons';
 import {
+  FAUNA_NAME_EN,
+  HARDSCAPE_DESC_EN,
+  HARDSCAPE_SUBCATEGORY_EN,
+  PLANT_NAME_EN,
+  UI_STRINGS,
+  getFaunaDisplay,
+  getHardscapeDisplay,
+  getInitialStoredLanguage,
+  getPlantDisplay,
+  getSubstrateDisplay,
+  getTankPresetDisplay,
+  localizeSpotlightName,
+  persistLanguage,
+  resolveLocalizedItemName,
+  type LanguageId,
+} from './i18n';
+import {
   renderFaunaPreviewSvg,
   renderHardscapePreviewSvg,
   renderPlantPreviewSvg,
@@ -74,6 +91,9 @@ export interface AtmosphereSettings {
 }
 
 export interface UICallbacks {
+  // Language Switch
+  onLanguageChange?: (lang: LanguageId) => void;
+
   // Top Header & Mode Bar
   onAppModeChange?: (mode: AppMode) => void;
   onToggleWater?: (targetFilled?: boolean) => void;
@@ -131,6 +151,7 @@ export interface UICallbacks {
 
 export interface UIManagerOptions extends UICallbacks {
   container?: HTMLElement | string;
+  initialLanguage?: LanguageId;
   hardscapeCatalog?: HardscapeAssetDef[];
   plantCatalog?: PlantSpeciesDef[];
   faunaCatalog?: FaunaSpeciesDef[];
@@ -172,7 +193,7 @@ function classifyFaunaSubgroup(sp: FaunaSpeciesDef): Exclude<FaunaSubFilterId, '
   if (sp.category === 'shrimp') return 'shrimp';
   if (sp.category === 'other') return 'other';
 
-  const meta = (sp as unknown as Record<string, unknown>);
+  const meta = sp as unknown as Record<string, unknown>;
   const hint = `${meta.subcategory ?? ''} ${meta.group ?? ''} ${sp.id} ${sp.name} ${sp.scientificName ?? ''} ${sp.habitTag}`.toLowerCase();
 
   if (/鼠|精灵|胡子|异型|飞狐|青苔|鳅|cory|oto|pleco|loach|kuhli|sae|除藻|吸附/.test(hint)) {
@@ -222,6 +243,7 @@ function escapeHtml(str: string): string {
 export class UIManager implements IUIModule {
   private rootEl: HTMLElement;
   private cb: UICallbacks;
+  private lang: LanguageId;
 
   // Catalogs
   private tankPresets: TankSpec[];
@@ -307,6 +329,7 @@ export class UIManager implements IUIModule {
   private subbarSlotEl!: HTMLElement;
   private bottomDockEl!: HTMLElement;
   private rightDrawerEl!: HTMLElement;
+  private drawerHandleBtn!: HTMLButtonElement;
   private tabsNavEl!: HTMLElement;
   private drawerBodyEl!: HTMLElement;
   private immersiveRestoreEl!: HTMLElement;
@@ -330,6 +353,8 @@ export class UIManager implements IUIModule {
     }
 
     this.cb = { ...options, ...(options.callbacks ?? {}) };
+    this.lang = options.initialLanguage ?? getInitialStoredLanguage('zh');
+    this.applyDocumentLanguage();
 
     this.tankPresets = options.tankPresets?.length ? options.tankPresets : TANK_PRESET_LIST;
     this.substrates = options.substrates?.length ? options.substrates : SUBSTRATE_DEFS;
@@ -359,7 +384,6 @@ export class UIManager implements IUIModule {
       this.atmosphere = { ...this.atmosphere, ...options.initialAtmosphere };
     }
 
-    // Default to tank tab if catalogs aren't populated yet, otherwise hardscape
     if (this.hardscapeCatalog.length === 0 && this.plantCatalog.length === 0) {
       this.activeTab = 'tank';
     }
@@ -373,6 +397,18 @@ export class UIManager implements IUIModule {
 
     this.boundKeyHandler = (e: KeyboardEvent) => this.handleGlobalKeyDown(e);
     window.addEventListener('keydown', this.boundKeyHandler);
+  }
+
+  private get t() {
+    return UI_STRINGS[this.lang];
+  }
+
+  private applyDocumentLanguage(): void {
+    persistLanguage(this.lang);
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = this.lang === 'en' ? 'en' : 'zh-CN';
+      document.title = this.t.docTitle;
+    }
   }
 
   private ensureDefaultRoot(): HTMLElement {
@@ -433,7 +469,7 @@ export class UIManager implements IUIModule {
       this.customBackdropThumbUrl = URL.createObjectURL(file);
       this.activeBackdrop = 'custom';
       this.cb.onBackdropChange?.('custom', file);
-      this.showToast(`已载入自定义背板图：${file.name}`, 'success');
+      this.showToast(this.t.toastCustomBackdrop(file.name), 'success');
       if (this.activeTab === 'tank') this.renderActiveDrawerTab();
       this.backdropFileInput.value = '';
     });
@@ -444,7 +480,6 @@ export class UIManager implements IUIModule {
     this.sceneFileInput.className = 'aq-hidden';
     this.sceneFileInput.addEventListener('change', () => {
       const file = this.sceneFileInput.files?.[0];
-      // Reset immediately so the same archive can be re-imported repeatedly
       this.sceneFileInput.value = '';
       if (!file) return;
       this.handleSceneFileImport(file);
@@ -458,7 +493,7 @@ export class UIManager implements IUIModule {
       const file = this.gltfFileInput.files?.[0];
       if (!file) return;
       this.cb.onImportCustomModel?.(file);
-      this.showToast(`正在导入 3D 硬景模型：${file.name}`, 'info');
+      this.showToast(this.t.toastImportGltf(file.name), 'info');
       this.gltfFileInput.value = '';
     });
 
@@ -492,12 +527,11 @@ export class UIManager implements IUIModule {
     this.rightDrawerEl.className = 'aq-right-drawer aq-interactive';
     this.isolatePanelEvents(this.rightDrawerEl);
 
-    const handleBtn = document.createElement('button');
-    handleBtn.type = 'button';
-    handleBtn.className = 'aq-drawer-handle';
-    handleBtn.title = '收起 / 展开右侧造景物品栏';
-    handleBtn.innerHTML = `${UI_ICONS.chevronRight}<span class="aq-drawer-handle-text">面板</span>`;
-    handleBtn.addEventListener('click', () => {
+    this.drawerHandleBtn = document.createElement('button');
+    this.drawerHandleBtn.type = 'button';
+    this.drawerHandleBtn.className = 'aq-drawer-handle';
+    this.updateDrawerHandleDOM();
+    this.drawerHandleBtn.addEventListener('click', () => {
       this.setDrawerCollapsed(!this.drawerCollapsed);
     });
 
@@ -507,21 +541,13 @@ export class UIManager implements IUIModule {
     this.drawerBodyEl = document.createElement('div');
     this.drawerBodyEl.className = 'aq-drawer-body aq-scroll';
 
-    this.rightDrawerEl.append(handleBtn, this.tabsNavEl, this.drawerBodyEl);
+    this.rightDrawerEl.append(this.drawerHandleBtn, this.tabsNavEl, this.drawerBodyEl);
 
     // 4. Immersive Restore Pill
     this.immersiveRestoreEl = document.createElement('div');
     this.immersiveRestoreEl.className = 'aq-immersive-restore aq-interactive';
     this.isolatePanelEvents(this.immersiveRestoreEl);
-    this.immersiveRestoreEl.innerHTML = `
-      <button type="button" class="aq-btn aqua" id="aq-exit-immersive-btn">
-        ${UI_ICONS.exitFullscreen}
-        <span>退出沉浸观赏 (Esc)</span>
-      </button>
-    `;
-    this.immersiveRestoreEl
-      .querySelector('#aq-exit-immersive-btn')
-      ?.addEventListener('click', () => this.setImmersive(false));
+    this.renderImmersiveRestoreBtn();
 
     // 5. Toast Stack
     this.toastStackEl = document.createElement('div');
@@ -540,6 +566,25 @@ export class UIManager implements IUIModule {
     );
   }
 
+  private updateDrawerHandleDOM(): void {
+    if (!this.drawerHandleBtn) return;
+    this.drawerHandleBtn.title = this.t.drawerHandleTip;
+    this.drawerHandleBtn.innerHTML = `${UI_ICONS.chevronRight}<span class="aq-drawer-handle-text">${escapeHtml(this.t.drawerHandle)}</span>`;
+  }
+
+  private renderImmersiveRestoreBtn(): void {
+    if (!this.immersiveRestoreEl) return;
+    this.immersiveRestoreEl.innerHTML = `
+      <button type="button" class="aq-btn aqua" id="aq-exit-immersive-btn">
+        ${UI_ICONS.exitFullscreen}
+        <span>${escapeHtml(this.t.exitImmersive)}</span>
+      </button>
+    `;
+    this.immersiveRestoreEl
+      .querySelector('#aq-exit-immersive-btn')
+      ?.addEventListener('click', () => this.setImmersive(false));
+  }
+
   private handleGlobalKeyDown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {
       if (this.immersive) {
@@ -549,24 +594,42 @@ export class UIManager implements IUIModule {
       if (this.activeCatalogItem) {
         this.setActiveCatalogItem(null);
         this.cb.onSelectCatalogItem?.(null);
-        this.showToast('已取消物品放置', 'info');
+        this.showToast(this.t.toastCancelPlace, 'info');
       }
     }
+  }
+
+  private resolveCatalogItemLabel(item: CatalogItem): string {
+    return (
+      resolveLocalizedItemName(this.lang, {
+        id: item.id,
+        rawLabel: item.name,
+        hardscapeCatalog: this.hardscapeCatalog,
+        plantCatalog: this.plantCatalog,
+        faunaCatalog: this.faunaCatalog,
+      }) || item.name
+    );
   }
 
   /* ==========================================================================
    * 1. TOP HEADER & TELEMETRY RENDERING
    * ======================================================================== */
 
+  private getWaterStatusLabel(pctRound: number): string {
+    const t = this.t;
+    return this.waterFilled
+      ? pctRound < 96
+        ? t.waterFilling
+        : t.waterDrain
+      : pctRound > 4
+        ? t.waterDraining
+        : t.waterFill;
+  }
+
   private renderTopbar(): void {
+    const t = this.t;
     const waterPctRound = Math.round(this.waterPercent);
-    const waterLabel = this.waterFilled
-      ? waterPctRound < 96
-        ? '注水中...'
-        : '排空水体'
-      : waterPctRound > 4
-        ? '排空中...'
-        : '一键注水';
+    const waterLabel = this.getWaterStatusLabel(waterPctRound);
 
     const speedClass =
       this.timeSpeed >= 15 ? 'speed-20x' : this.timeSpeed >= 2 ? 'speed-5x' : '';
@@ -577,84 +640,99 @@ export class UIManager implements IUIModule {
       <div class="aq-brand-group">
         <div class="aq-brand-logo">${UI_ICONS.brandLogo}</div>
         <div class="aq-brand-title-wrap">
-          <div class="aq-brand-title">3D 生态鱼缸造景沙盒</div>
-          <div class="aq-brand-sub">NATURE AQUARIUM STUDIO</div>
+          <div class="aq-brand-title">${escapeHtml(t.brandTitle)}</div>
+          <div class="aq-brand-sub">${escapeHtml(t.brandSub)}</div>
         </div>
       </div>
 
       <!-- Center Controls: Mode Switch + Water Fill + Time Accel + Camera Presets -->
       <div class="aq-topbar-center">
         <!-- Segmented Mode Switch -->
-        <div class="aq-segmented" role="tablist" aria-label="模式切换">
-          <button type="button" class="aq-seg-btn ${this.appMode === 'scape' ? 'active' : ''}" data-app-mode="scape" title="干景/水下自由编辑与地形塑形">
+        <div class="aq-segmented" role="tablist" aria-label="${escapeHtml(t.modeAria)}">
+          <button type="button" class="aq-seg-btn ${this.appMode === 'scape' ? 'active' : ''}" data-app-mode="scape" title="${escapeHtml(t.scapeModeTip)}">
             ${UI_ICONS.scapeMode}
-            <span>造景模式</span>
+            <span>${escapeHtml(t.scapeMode)}</span>
           </button>
-          <button type="button" class="aq-seg-btn ${this.appMode === 'view' ? 'active' : ''}" data-app-mode="view" title="纯净注水生态观赏模式">
+          <button type="button" class="aq-seg-btn ${this.appMode === 'view' ? 'active' : ''}" data-app-mode="view" title="${escapeHtml(t.viewModeTip)}">
             ${UI_ICONS.viewMode}
-            <span>注水观赏模式</span>
+            <span>${escapeHtml(t.viewMode)}</span>
           </button>
         </div>
 
         <!-- One-Click Water Fill / Drain -->
-        <button type="button" class="aq-btn aq-water-btn" id="aq-btn-water-toggle" title="一键平滑注水 / 排空水体，激活水面波纹、焦散与丁达尔光束">
+        <button type="button" class="aq-btn aq-water-btn" id="aq-btn-water-toggle" title="${escapeHtml(t.waterBtnTip)}">
           <div class="aq-water-fill-bg" id="aq-water-fill-bg" style="height: ${Math.max(0, Math.min(100, waterPctRound))}%"></div>
           <span class="aq-water-btn-content">
             ${this.waterFilled ? UI_ICONS.waterDrain : UI_ICONS.waterDrop}
-            <span id="aq-water-btn-label">${waterLabel}</span>
+            <span id="aq-water-btn-label">${escapeHtml(waterLabel)}</span>
             <span class="aq-water-pct" id="aq-water-btn-pct">${waterPctRound}%</span>
           </span>
         </button>
 
         <!-- Time Acceleration Growth Switch -->
-        <div class="aq-time-group ${speedClass}" id="aq-time-group" title="时间加速生长：观察前景草匍匐成坪、后景草向水面拔高并泛红发色">
+        <div class="aq-time-group ${speedClass}" id="aq-time-group" title="${escapeHtml(t.timeTip)}">
           <span class="aq-leaf-indicator">${UI_ICONS.leafPulse}</span>
-          <span class="aq-time-label">时间加速生长</span>
-          <button type="button" class="aq-speed-btn ${activeSpeedNorm === 0 ? 'active' : ''}" data-speed="0">关</button>
+          <span class="aq-time-label">${escapeHtml(t.timeLabel)}</span>
+          <button type="button" class="aq-speed-btn ${activeSpeedNorm === 0 ? 'active' : ''}" data-speed="0">${escapeHtml(t.timeOff)}</button>
           <button type="button" class="aq-speed-btn ${activeSpeedNorm === 5 ? 'active' : ''}" data-speed="5">5x</button>
           <button type="button" class="aq-speed-btn ${activeSpeedNorm === 20 ? 'active' : ''}" data-speed="20">20x</button>
         </div>
 
         <!-- Camera Presets -->
-        <div class="aq-cam-group" aria-label="预设机位">
-          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'front' ? 'active' : ''}" data-cam="front" title="正视主观赏面 (Front)">
-            ${UI_ICONS.camFront}<span>正视</span>
+        <div class="aq-cam-group" aria-label="${escapeHtml(t.camAria)}">
+          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'front' ? 'active' : ''}" data-cam="front" title="${escapeHtml(t.camFrontTip)}">
+            ${UI_ICONS.camFront}<span>${escapeHtml(t.camFront)}</span>
           </button>
-          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'top' ? 'active' : ''}" data-cam="top" title="俯视造景构图 (Top)">
-            ${UI_ICONS.camTop}<span>俯视</span>
+          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'top' ? 'active' : ''}" data-cam="top" title="${escapeHtml(t.camTopTip)}">
+            ${UI_ICONS.camTop}<span>${escapeHtml(t.camTop)}</span>
           </button>
-          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'iso45' ? 'active' : ''}" data-cam="iso45" title="45° 经典黄金赏景视角 (45° Scenic)">
-            ${UI_ICONS.camIso}<span>45° 赏景</span>
+          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'iso45' ? 'active' : ''}" data-cam="iso45" title="${escapeHtml(t.camIsoTip)}">
+            ${UI_ICONS.camIso}<span>${escapeHtml(t.camIso)}</span>
           </button>
         </div>
       </div>
 
-      <!-- Right Quick Actions -->
+      <!-- Right Quick Actions + Language Switcher -->
       <div class="aq-topbar-right">
-        <button type="button" class="aq-btn primary" id="aq-btn-showcase" title="一键生成大师级自然水草造景示范缸">
+        <button type="button" class="aq-btn primary" id="aq-btn-showcase" title="${escapeHtml(t.showcaseTip)}">
           ${UI_ICONS.sparkles}
-          <span>示范草缸</span>
+          <span>${escapeHtml(t.showcase)}</span>
         </button>
-        <button type="button" class="aq-btn danger-ghost" id="aq-btn-reset" title="清空硬景、水草与生物重新造景">
+        <button type="button" class="aq-btn danger-ghost" id="aq-btn-reset" title="${escapeHtml(t.resetTip)}">
           ${UI_ICONS.resetTrash}
-          <span>清空重造</span>
+          <span>${escapeHtml(t.reset)}</span>
         </button>
         <div class="aq-divider-v"></div>
-        <button type="button" class="aq-btn aqua" id="aq-btn-export-scene" title="导出当前鱼缸造景、灯光与生物为存档文件 (.aquascape.json)">
+        <button type="button" class="aq-btn aqua" id="aq-btn-export-scene" title="${escapeHtml(t.saveArchiveTip)}">
           ${UI_ICONS.download}
-          <span>保存存档</span>
+          <span>${escapeHtml(t.saveArchive)}</span>
         </button>
-        <button type="button" class="aq-btn" id="aq-btn-import-scene" title="导入本地鱼缸造景与生物存档文件 (.aquascape.json)，也可直接将文件拖入窗口">
+        <button type="button" class="aq-btn" id="aq-btn-import-scene" title="${escapeHtml(t.importArchiveTip)}">
           ${UI_ICONS.folderOpen}
-          <span>导入存档</span>
+          <span>${escapeHtml(t.importArchive)}</span>
         </button>
         <div class="aq-divider-v"></div>
-        <button type="button" class="aq-btn" id="aq-btn-immersive" title="隐藏全部 UI 界面进入纯净全屏沉浸观赏 (Esc 恢复)">
+        <button type="button" class="aq-btn" id="aq-btn-immersive" title="${escapeHtml(t.immersiveTip)}">
           ${UI_ICONS.fullscreen}
-          <span>沉浸观赏</span>
+          <span>${escapeHtml(t.immersive)}</span>
         </button>
+        <div class="aq-lang-pill" id="aq-top-lang-switch" title="${escapeHtml(t.langSwitchTip)}">
+          ${UI_ICONS.globe}
+          <button type="button" class="aq-lang-btn ${this.lang === 'zh' ? 'active' : ''}" data-top-lang="zh">中</button>
+          <button type="button" class="aq-lang-btn ${this.lang === 'en' ? 'active' : ''}" data-top-lang="en">EN</button>
+        </div>
       </div>
     `;
+
+    // Bind Language Switcher
+    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-top-lang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextLang = btn.dataset.topLang as LanguageId;
+        if (nextLang && nextLang !== this.lang) {
+          this.handleUserLanguageSelect(nextLang);
+        }
+      });
+    });
 
     // Bind Mode Switch
     this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-app-mode]').forEach((btn) => {
@@ -682,7 +760,7 @@ export class UIManager implements IUIModule {
         this.setTimeAcceleration(spd);
         this.cb.onTimeAccelerationChange?.(spd);
         if (spd > 0) {
-          this.showToast(`已开启 ${spd}x 时间加速生长：水草正在蔓延发色`, 'success');
+          this.showToast(this.t.toastSpeedOn(spd), 'success');
         }
       });
     });
@@ -699,7 +777,7 @@ export class UIManager implements IUIModule {
     // Bind Quick Actions
     this.topbarEl.querySelector('#aq-btn-showcase')?.addEventListener('click', () => {
       this.cb.onLoadShowcase?.();
-      this.showToast('已载入自然水草示范造景缸', 'success');
+      this.showToast(this.t.toastShowcase, 'success');
     });
 
     this.topbarEl.querySelector('#aq-btn-reset')?.addEventListener('click', () => {
@@ -709,7 +787,7 @@ export class UIManager implements IUIModule {
       this.cb.onResetTank?.();
       this.renderTelemetry();
       if (this.activeTab === 'fauna') this.renderActiveDrawerTab();
-      this.showToast('已清空鱼缸，可重新开始造景', 'warn');
+      this.showToast(this.t.toastReset, 'warn');
     });
 
     this.topbarEl.querySelector('#aq-btn-immersive')?.addEventListener('click', () => {
@@ -725,27 +803,33 @@ export class UIManager implements IUIModule {
     });
   }
 
+  private handleUserLanguageSelect(nextLang: LanguageId): void {
+    this.setLanguage(nextLang);
+    this.cb.onLanguageChange?.(nextLang);
+    this.showToast(this.t.toastLangSwitched, 'info');
+  }
+
   /* ==========================================================================
    * SAVE / EXPORT & IMPORT AQUASCAPE ARCHIVE (.aquascape.json)
    * ======================================================================== */
 
   private triggerExportScene(): void {
     if (!this.cb.onExportScene) {
-      this.showToast('存档导出功能尚未接入', 'warn');
+      this.showToast(this.t.toastExportMissing, 'warn');
       return;
     }
     try {
       this.cb.onExportScene();
     } catch (err) {
       console.error('[UIManager] onExportScene failed', err);
-      this.showToast('导出存档失败，请重试', 'warn');
+      this.showToast(this.t.toastExportFail, 'warn');
     }
   }
 
   /** Open the hidden file picker for `.aquascape.json` archives */
   public openImportSceneDialog(): void {
     if (!this.cb.onImportScene) {
-      this.showToast('存档导入功能尚未接入', 'warn');
+      this.showToast(this.t.toastImportMissing, 'warn');
       return;
     }
     this.sceneFileInput.click();
@@ -754,7 +838,7 @@ export class UIManager implements IUIModule {
   private handleSceneFileImport(file: File): void {
     if (!this.cb.onImportScene) return;
     if (!/\.json$/i.test(file.name) && file.type !== 'application/json') {
-      this.showToast(`不支持的文件类型：${file.name}（请选择 .aquascape.json）`, 'warn');
+      this.showToast(this.t.toastBadFileType(file.name), 'warn');
       return;
     }
     try {
@@ -762,12 +846,12 @@ export class UIManager implements IUIModule {
       if (result && typeof (result as Promise<void>).catch === 'function') {
         (result as Promise<void>).catch((err: unknown) => {
           console.error('[UIManager] onImportScene failed', err);
-          this.showToast('导入存档失败：文件已损坏或格式不正确', 'warn');
+          this.showToast(this.t.toastImportCorrupt, 'warn');
         });
       }
     } catch (err) {
       console.error('[UIManager] onImportScene failed', err);
-      this.showToast('导入存档失败：文件已损坏或格式不正确', 'warn');
+      this.showToast(this.t.toastImportCorrupt, 'warn');
     }
   }
 
@@ -780,40 +864,36 @@ export class UIManager implements IUIModule {
     if (fillBg) fillBg.style.height = `${pct}%`;
     if (pctEl) pctEl.textContent = `${pct}%`;
     if (labelEl) {
-      labelEl.textContent = this.waterFilled
-        ? pct < 96
-          ? '注水中...'
-          : '排空水体'
-        : pct > 4
-          ? '排空中...'
-          : '一键注水';
+      labelEl.textContent = this.getWaterStatusLabel(pct);
     }
   }
 
   private renderTelemetry(): void {
+    const t = this.t;
     const fps = Math.max(0, Math.round(this.stats.fps || 60));
     const lowFps = fps < 28;
     const tankSpec = TANK_PRESETS[this.activeTankPresetId] ?? TANK_PRESETS['80'];
+    const tankBadge = getTankPresetDisplay(tankSpec, this.lang).shortBadge;
 
     this.telemetryEl.innerHTML = `
-      <span class="aq-stat-chip" title="实时渲染帧率">
+      <span class="aq-stat-chip" title="${escapeHtml(t.statFpsTip)}">
         <span class="aq-stat-dot ${lowFps ? 'warn' : ''}"></span>
         <strong id="aq-stat-fps">${fps}</strong> FPS
       </span>
       <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip" title="当前鱼缸规格">
-        <strong id="aq-stat-tank">${escapeHtml(tankSpec.label)}</strong>
+      <span class="aq-stat-chip" title="${escapeHtml(t.statTankTip)}">
+        <strong id="aq-stat-tank">${escapeHtml(tankBadge)}</strong>
       </span>
       <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">硬景 <strong id="aq-stat-hard">${this.stats.hardscapeCount}</strong></span>
+      <span class="aq-stat-chip">${escapeHtml(t.statHard)} <strong id="aq-stat-hard">${this.stats.hardscapeCount}</strong></span>
       <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">水草 <strong id="aq-stat-plant">${this.stats.plantCount}</strong></span>
+      <span class="aq-stat-chip">${escapeHtml(t.statPlant)} <strong id="aq-stat-plant">${this.stats.plantCount}</strong></span>
       <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">生物 <strong id="aq-stat-fauna">${this.stats.faunaCount}</strong></span>
+      <span class="aq-stat-chip">${escapeHtml(t.statFauna)} <strong id="aq-stat-fauna">${this.stats.faunaCount}</strong></span>
       <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">水位 <strong id="aq-stat-water">${Math.round(this.waterPercent)}%</strong></span>
+      <span class="aq-stat-chip">${escapeHtml(t.statWater)} <strong id="aq-stat-water">${Math.round(this.waterPercent)}%</strong></span>
       <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip" title="累计生态生长模拟周期">生长 <strong id="aq-stat-growth">${this.simulatedGrowthDays.toFixed(1)}天</strong></span>
+      <span class="aq-stat-chip" title="${escapeHtml(t.statGrowthTip)}">${escapeHtml(t.statGrowth)} <strong id="aq-stat-growth">${escapeHtml(t.statGrowthUnit(this.simulatedGrowthDays.toFixed(1)))}</strong></span>
     `;
   }
 
@@ -829,33 +909,34 @@ export class UIManager implements IUIModule {
   private renderSubbar(): void {
     this.subbarSlotEl.innerHTML = '';
     if (this.appMode === 'view') return;
+    const t = this.t;
 
     // 1) Shovel Contextual Floating Sub-Bar
     if (this.toolMode === 'shovel') {
       const shovelBar = document.createElement('div');
       shovelBar.className = 'aq-subbar';
       shovelBar.innerHTML = `
-        <span class="aq-subbar-label">${UI_ICONS.toolShovel} 铲子地形塑形</span>
+        <span class="aq-subbar-label">${UI_ICONS.toolShovel} ${escapeHtml(t.shovelBarTitle)}</span>
         <div class="aq-segmented">
-          <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'raise' ? 'active' : ''}" data-shovel-act="raise">抬高</button>
-          <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'lower' ? 'active' : ''}" data-shovel-act="lower">压低</button>
-          <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'smooth' ? 'active' : ''}" data-shovel-act="smooth">抹平</button>
+          <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'raise' ? 'active' : ''}" data-shovel-act="raise">${escapeHtml(t.shovelRaise)}</button>
+          <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'lower' ? 'active' : ''}" data-shovel-act="lower">${escapeHtml(t.shovelLower)}</button>
+          <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'smooth' ? 'active' : ''}" data-shovel-act="smooth">${escapeHtml(t.shovelSmooth)}</button>
         </div>
         <label class="aq-inline-slider">
-          <span>笔刷半径</span>
+          <span>${escapeHtml(t.brushRadius)}</span>
           <input type="range" class="aq-slider" id="aq-sub-radius" min="0.25" max="2.5" step="0.05" value="${this.shovelConfig.radius}" />
           <span id="aq-sub-radius-val">${Math.round(this.shovelConfig.radius * 10)}cm</span>
         </label>
         <label class="aq-inline-slider">
-          <span>力度</span>
+          <span>${escapeHtml(t.brushStrength)}</span>
           <input type="range" class="aq-slider" id="aq-sub-strength" min="0.05" max="1.0" step="0.05" value="${this.shovelConfig.strength}" />
           <span id="aq-sub-strength-val">${Math.round(this.shovelConfig.strength * 100)}%</span>
         </label>
         <div class="aq-divider-v"></div>
         <div class="aq-glue-quick-chips">
-          <button type="button" class="aq-mini-chip" data-slope="front_low_back_high" title="经典前低后高景深坡度">前低后高坡度</button>
-          <button type="button" class="aq-mini-chip" data-slope="island_center" title="中央岛式隆起构图">中央岛式</button>
-          <button type="button" class="aq-mini-chip" data-slope="flat" title="抚平全部底砂">抚平</button>
+          <button type="button" class="aq-mini-chip" data-slope="front_low_back_high" title="${escapeHtml(t.slopeBackTip)}">${escapeHtml(t.slopeBack)}</button>
+          <button type="button" class="aq-mini-chip" data-slope="island_center" title="${escapeHtml(t.slopeIslandTip)}">${escapeHtml(t.slopeIsland)}</button>
+          <button type="button" class="aq-mini-chip" data-slope="flat" title="${escapeHtml(t.slopeFlatTip)}">${escapeHtml(t.slopeFlat)}</button>
         </div>
       `;
 
@@ -888,7 +969,7 @@ export class UIManager implements IUIModule {
         btn.addEventListener('click', () => {
           const preset = btn.dataset.slope as SlopePresetId;
           this.cb.onApplySlopePreset?.(preset);
-          this.showToast('已应用底床坡度预设', 'success');
+          this.showToast(this.t.toastSlopeApplied, 'success');
         });
       });
 
@@ -902,15 +983,15 @@ export class UIManager implements IUIModule {
 
       const epiphyteCandidates = this.getQuickGlueCandidates();
       const currentName = this.activeCatalogItem?.canGlue
-        ? this.activeCatalogItem.name
-        : '未选定（请从下方或水草/硬景栏点选附生水草或小添石）';
+        ? this.resolveCatalogItemLabel(this.activeCatalogItem)
+        : t.glueNoneSelected;
 
       glueBanner.innerHTML = `
         <span class="aq-subbar-label" style="color: var(--aq-aqua-400)">
           ${UI_ICONS.toolGlue}
-          <span>造景胶：点击水草或小石块粘合固定在石头/沉木表面</span>
+          <span>${escapeHtml(t.glueBannerPrompt)}</span>
         </span>
-        <span class="aq-glue-selected-pill">当前粘合：${escapeHtml(currentName)}</span>
+        <span class="aq-glue-selected-pill">${escapeHtml(t.glueActivePrefix)}${escapeHtml(currentName)}</span>
         ${
           epiphyteCandidates.length > 0
             ? `<div class="aq-glue-quick-chips">
@@ -944,18 +1025,19 @@ export class UIManager implements IUIModule {
       this.subbarSlotEl.appendChild(glueBanner);
     }
 
-    // 3) Active Placement Indicator Pill (when placing standard hardscape or plant)
+    // 3) Active Placement Indicator Pill
     if (this.activeCatalogItem && this.toolMode !== 'glue') {
       const placeBar = document.createElement('div');
       placeBar.className = 'aq-subbar';
+      const itemLabel = this.resolveCatalogItemLabel(this.activeCatalogItem);
       const modeDesc =
         this.activeCatalogItem.type === 'plant' && this.plantBrush.multiClump
-          ? `丛植密种 (${this.plantBrush.clumpCount}株/次)`
-          : '点击缸内位置摆放';
+          ? t.placingMulti(this.plantBrush.clumpCount)
+          : t.placingSingle;
       placeBar.innerHTML = `
-        <span class="aq-subbar-label">正在放置：${escapeHtml(this.activeCatalogItem.name)}</span>
-        <span style="font-size:11px; color:var(--aq-text-secondary)">${modeDesc} · 右键或 Esc 退出放置</span>
-        <button type="button" class="aq-mini-chip" id="aq-cancel-place-btn">取消放置</button>
+        <span class="aq-subbar-label">${escapeHtml(t.placingPrefix)}${escapeHtml(itemLabel)}</span>
+        <span style="font-size:11px; color:var(--aq-text-secondary)">${escapeHtml(modeDesc)} · ${escapeHtml(t.placingHint)}</span>
+        <button type="button" class="aq-mini-chip" id="aq-cancel-place-btn">${escapeHtml(t.cancelPlace)}</button>
       `;
       placeBar.querySelector('#aq-cancel-place-btn')?.addEventListener('click', () => {
         this.setActiveCatalogItem(null);
@@ -965,9 +1047,15 @@ export class UIManager implements IUIModule {
     } else if (this.stats.selectedLabel && this.toolMode !== 'shovel' && this.toolMode !== 'glue') {
       const selBar = document.createElement('div');
       selBar.className = 'aq-subbar';
+      const localizedSel = resolveLocalizedItemName(this.lang, {
+        rawLabel: this.stats.selectedLabel,
+        hardscapeCatalog: this.hardscapeCatalog,
+        plantCatalog: this.plantCatalog,
+        faunaCatalog: this.faunaCatalog,
+      });
       selBar.innerHTML = `
-        <span style="font-size:11.5px; color:var(--aq-text-secondary)">当前选中：<strong style="color:var(--aq-emerald-400)">${escapeHtml(this.stats.selectedLabel)}</strong></span>
-        <button type="button" class="aq-mini-chip" id="aq-sub-del-sel" style="color:#fda4af; border-color:rgba(251,113,133,0.35)">删除选中</button>
+        <span style="font-size:11.5px; color:var(--aq-text-secondary)">${escapeHtml(t.selectedPrefix)}<strong style="color:var(--aq-emerald-400)">${escapeHtml(localizedSel)}</strong></span>
+        <button type="button" class="aq-mini-chip" id="aq-sub-del-sel" style="color:#fda4af; border-color:rgba(251,113,133,0.35)">${escapeHtml(t.toolDelete)}</button>
       `;
       selBar.querySelector('#aq-sub-del-sel')?.addEventListener('click', () => {
         this.cb.onDeleteSelected?.();
@@ -980,13 +1068,25 @@ export class UIManager implements IUIModule {
     const out: CatalogItem[] = [];
     for (const p of this.plantCatalog) {
       if (p.canGlue || p.epiphyte) {
-        out.push({ type: 'plant', id: p.id, name: p.name, category: p.category, canGlue: true });
+        out.push({
+          type: 'plant',
+          id: p.id,
+          name: getPlantDisplay(p, this.lang).name,
+          category: p.category,
+          canGlue: true,
+        });
         if (out.length >= 4) break;
       }
     }
     for (const h of this.hardscapeCatalog) {
       if (h.canGlue) {
-        out.push({ type: 'hardscape', id: h.id, name: h.name, category: h.category, canGlue: true });
+        out.push({
+          type: 'hardscape',
+          id: h.id,
+          name: getHardscapeDisplay(h, this.lang).name,
+          category: h.category,
+          canGlue: true,
+        });
         break;
       }
     }
@@ -994,14 +1094,15 @@ export class UIManager implements IUIModule {
   }
 
   private renderBottomDock(): void {
+    const t = this.t;
     if (this.appMode === 'view') {
       this.bottomDockEl.classList.add('view-minimized');
       this.bottomDockEl.innerHTML = `
         <span style="font-size:11.5px; color:var(--aq-aqua-400); display:inline-flex; align-items:center; gap:5px; padding:0 4px;">
           ${UI_ICONS.viewMode}
-          <span class="aq-view-pill-label">注水生态观赏中</span>
+          <span class="aq-view-pill-label">${escapeHtml(t.viewPillLabel)}</span>
         </span>
-        <button type="button" class="aq-mini-chip" id="aq-back-to-scape-btn">切回造景工具栏</button>
+        <button type="button" class="aq-mini-chip" id="aq-back-to-scape-btn">${escapeHtml(t.backToScape)}</button>
       `;
       this.bottomDockEl.querySelector('#aq-back-to-scape-btn')?.addEventListener('click', () => {
         this.setAppMode('scape');
@@ -1014,31 +1115,31 @@ export class UIManager implements IUIModule {
     const isMoveActive = this.toolMode === 'move' || this.toolMode === 'select';
 
     this.bottomDockEl.innerHTML = `
-      <button type="button" class="aq-tool-btn ${isMoveActive ? 'active' : ''}" data-tool="move" title="选择与平移移动物体 (快捷键 W)">
-        ${UI_ICONS.toolMove}<span>选择/移动</span><kbd class="aq-kbd">W</kbd>
+      <button type="button" class="aq-tool-btn ${isMoveActive ? 'active' : ''}" data-tool="move" title="${escapeHtml(t.toolMoveTip)}">
+        ${UI_ICONS.toolMove}<span>${escapeHtml(t.toolMove)}</span><kbd class="aq-kbd">W</kbd>
       </button>
-      <button type="button" class="aq-tool-btn ${this.toolMode === 'rotate' ? 'active' : ''}" data-tool="rotate" title="旋转选中硬景或水草角度 (快捷键 E)">
-        ${UI_ICONS.toolRotate}<span>旋转</span><kbd class="aq-kbd">E</kbd>
+      <button type="button" class="aq-tool-btn ${this.toolMode === 'rotate' ? 'active' : ''}" data-tool="rotate" title="${escapeHtml(t.toolRotateTip)}">
+        ${UI_ICONS.toolRotate}<span>${escapeHtml(t.toolRotate)}</span><kbd class="aq-kbd">E</kbd>
       </button>
-      <button type="button" class="aq-tool-btn ${this.toolMode === 'scale' ? 'active' : ''}" data-tool="scale" title="等比缩放选中硬景或水草尺寸 (快捷键 R)">
-        ${UI_ICONS.toolScale}<span>缩放</span><kbd class="aq-kbd">R</kbd>
+      <button type="button" class="aq-tool-btn ${this.toolMode === 'scale' ? 'active' : ''}" data-tool="scale" title="${escapeHtml(t.toolScaleTip)}">
+        ${UI_ICONS.toolScale}<span>${escapeHtml(t.toolScale)}</span><kbd class="aq-kbd">R</kbd>
       </button>
-      <button type="button" class="aq-tool-btn ${this.toolMode === 'shovel' ? 'active' : ''}" data-tool="shovel" title="铲子底砂塑形：拖拽抬高、压低或抹平底床坡度 (快捷键 S)">
-        ${UI_ICONS.toolShovel}<span>铲子</span><kbd class="aq-kbd">S</kbd>
+      <button type="button" class="aq-tool-btn ${this.toolMode === 'shovel' ? 'active' : ''}" data-tool="shovel" title="${escapeHtml(t.toolShovelTip)}">
+        ${UI_ICONS.toolShovel}<span>${escapeHtml(t.toolShovel)}</span><kbd class="aq-kbd">S</kbd>
       </button>
-      <button type="button" class="aq-tool-btn ${this.toolMode === 'glue' ? 'active' : ''}" data-tool="glue" title="造景胶：将莫斯、水榕、辣椒榕或小石块粘合固定在石头/沉木表面 (快捷键 G)">
-        ${UI_ICONS.toolGlue}<span>造景胶</span><kbd class="aq-kbd">G</kbd>
-      </button>
-      <div class="aq-divider-v"></div>
-      <button type="button" class="aq-tool-btn danger ${this.toolMode === 'delete' ? 'active' : ''}" id="aq-tool-delete" title="删除当前选中对象或切换点击删除模式 (Delete)">
-        ${UI_ICONS.toolDelete}<span>删除选中</span><kbd class="aq-kbd">Del</kbd>
+      <button type="button" class="aq-tool-btn ${this.toolMode === 'glue' ? 'active' : ''}" data-tool="glue" title="${escapeHtml(t.toolGlueTip)}">
+        ${UI_ICONS.toolGlue}<span>${escapeHtml(t.toolGlue)}</span><kbd class="aq-kbd">G</kbd>
       </button>
       <div class="aq-divider-v"></div>
-      <button type="button" class="aq-tool-btn" id="aq-tool-undo" ${this.stats.canUndo ? '' : 'disabled'} title="撤销上一步造景操作 (Ctrl/Cmd + Z)">
-        ${UI_ICONS.undo}<span>撤销</span>
+      <button type="button" class="aq-tool-btn danger ${this.toolMode === 'delete' ? 'active' : ''}" id="aq-tool-delete" title="${escapeHtml(t.toolDeleteTip)}">
+        ${UI_ICONS.toolDelete}<span>${escapeHtml(t.toolDelete)}</span><kbd class="aq-kbd">Del</kbd>
       </button>
-      <button type="button" class="aq-tool-btn" id="aq-tool-redo" ${this.stats.canRedo ? '' : 'disabled'} title="重做造景操作 (Ctrl/Cmd + Shift + Z)">
-        ${UI_ICONS.redo}<span>重做</span>
+      <div class="aq-divider-v"></div>
+      <button type="button" class="aq-tool-btn" id="aq-tool-undo" ${this.stats.canUndo ? '' : 'disabled'} title="${escapeHtml(t.toolUndoTip)}">
+        ${UI_ICONS.undo}<span>${escapeHtml(t.toolUndo)}</span>
+      </button>
+      <button type="button" class="aq-tool-btn" id="aq-tool-redo" ${this.stats.canRedo ? '' : 'disabled'} title="${escapeHtml(t.toolRedoTip)}">
+        ${UI_ICONS.redo}<span>${escapeHtml(t.toolRedo)}</span>
       </button>
     `;
 
@@ -1085,6 +1186,7 @@ export class UIManager implements IUIModule {
    * ======================================================================== */
 
   private renderTabsNav(): void {
+    const t = this.t;
     const hardCount = this.hardscapeCatalog.length;
     const plantCount = this.plantCatalog.length;
     const faunaCount = this.faunaCatalog.length;
@@ -1095,36 +1197,36 @@ export class UIManager implements IUIModule {
       icon: string;
       badge?: string;
     }> = [
-      { id: 'tank', label: '缸体', icon: UI_ICONS.tabTank },
-      { id: 'substrate', label: '底砂', icon: UI_ICONS.tabSubstrate },
+      { id: 'tank', label: t.tabTank, icon: UI_ICONS.tabTank },
+      { id: 'substrate', label: t.tabSubstrate, icon: UI_ICONS.tabSubstrate },
       {
         id: 'hardscape',
-        label: '硬景',
+        label: t.tabHardscape,
         icon: UI_ICONS.tabHardscape,
         badge: hardCount > 0 ? `${hardCount}` : undefined,
       },
       {
         id: 'plants',
-        label: '水草',
+        label: t.tabPlants,
         icon: UI_ICONS.tabPlants,
         badge: plantCount > 0 ? `${plantCount}` : undefined,
       },
       {
         id: 'fauna',
-        label: '生物',
+        label: t.tabFauna,
         icon: UI_ICONS.tabFauna,
         badge: faunaCount > 0 ? `${faunaCount}` : undefined,
       },
-      { id: 'lighting', label: '灯光', icon: UI_ICONS.tabLight },
+      { id: 'lighting', label: t.tabLighting, icon: UI_ICONS.tabLight },
     ];
 
     this.tabsNavEl.innerHTML = tabs
       .map(
-        (t) => `
-        <button type="button" class="aq-tab-btn ${this.activeTab === t.id ? 'active' : ''}" data-tab="${t.id}">
-          ${t.badge ? `<span class="aq-tab-badge">${t.badge}</span>` : ''}
-          ${t.icon}
-          <span>${t.label}</span>
+        (tab) => `
+        <button type="button" class="aq-tab-btn ${this.activeTab === tab.id ? 'active' : ''}" data-tab="${tab.id}">
+          ${tab.badge ? `<span class="aq-tab-badge">${tab.badge}</span>` : ''}
+          ${tab.icon}
+          <span>${escapeHtml(tab.label)}</span>
         </button>
       `
       )
@@ -1167,9 +1269,10 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 1: 鱼缸 (缸体尺寸预设 & 背板设置)
+   * TAB 1: 鱼缸 / Tank (语言设置 · 缸体尺寸预设 · 背板设置 · 造景存档)
    * ------------------------------------------------------------------------ */
   private renderTankTab(): void {
+    const t = this.t;
     const customStyle = this.customBackdropThumbUrl
       ? `style="background-image: url('${this.customBackdropThumbUrl}')"`
       : '';
@@ -1177,24 +1280,40 @@ export class UIManager implements IUIModule {
     this.drawerBodyEl.innerHTML = `
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">超白玻璃鱼缸规格预设</span>
-          <span class="aq-section-meta">5 种真实比例</span>
+          <span class="aq-section-title">${escapeHtml(t.langSectionTitle)}</span>
+          <span class="aq-section-meta">${escapeHtml(t.langSectionMeta)}</span>
+        </div>
+        <div class="aq-preset-grid-2">
+          <button type="button" class="aq-btn ${this.lang === 'zh' ? 'active' : ''}" data-panel-lang="zh">
+            ${UI_ICONS.globe}<span>简体中文</span>
+          </button>
+          <button type="button" class="aq-btn ${this.lang === 'en' ? 'active' : ''}" data-panel-lang="en">
+            ${UI_ICONS.globe}<span>English</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="aq-section">
+        <div class="aq-section-header">
+          <span class="aq-section-title">${escapeHtml(t.tankSectionTitle)}</span>
+          <span class="aq-section-meta">${escapeHtml(t.tankSectionMeta)}</span>
         </div>
         <div class="aq-tank-list">
           ${this.tankPresets
             .map((spec) => {
               const { length, width, height } = spec.dimensionsCm;
               const isActive = spec.id === this.activeTankPresetId;
+              const disp = getTankPresetDisplay(spec, this.lang);
               return `
                 <button type="button" class="aq-tank-card ${isActive ? 'active' : ''}" data-tank-id="${spec.id}">
                   <div class="aq-tank-preview">${renderTankPresetSvg(spec)}</div>
                   <div class="aq-tank-info">
                     <div class="aq-tank-name-row">
-                      <span class="aq-tank-name">${escapeHtml(spec.label)}</span>
+                      <span class="aq-tank-name">${escapeHtml(disp.label)}</span>
                       <span class="aq-tank-vol">≈ ${spec.volumeLiters} L</span>
                     </div>
                     <div class="aq-tank-dims">${length} × ${width} × ${height} cm</div>
-                    <div class="aq-tank-desc">${escapeHtml(spec.subtitle)}</div>
+                    <div class="aq-tank-desc">${escapeHtml(disp.subtitle)}</div>
                   </div>
                 </button>
               `;
@@ -1205,47 +1324,54 @@ export class UIManager implements IUIModule {
 
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">背板设置</span>
-          <span class="aq-section-meta">超白四面通透 / 背景</span>
+          <span class="aq-section-title">${escapeHtml(t.backdropTitle)}</span>
+          <span class="aq-section-meta">${escapeHtml(t.backdropMeta)}</span>
         </div>
         <div class="aq-backdrop-grid">
           <button type="button" class="aq-backdrop-card ${this.activeBackdrop === 'transparent' ? 'active' : ''}" data-backdrop="transparent">
             <div class="aq-backdrop-swatch transparent"></div>
-            <span class="aq-backdrop-label">透明超白</span>
+            <span class="aq-backdrop-label">${escapeHtml(t.backdropClear)}</span>
           </button>
           <button type="button" class="aq-backdrop-card ${this.activeBackdrop === 'black' ? 'active' : ''}" data-backdrop="black">
             <div class="aq-backdrop-swatch black"></div>
-            <span class="aq-backdrop-label">纯黑背景</span>
+            <span class="aq-backdrop-label">${escapeHtml(t.backdropBlack)}</span>
           </button>
           <button type="button" class="aq-backdrop-card ${this.activeBackdrop === 'custom' ? 'active' : ''}" data-backdrop="custom">
             <div class="aq-backdrop-swatch custom" ${customStyle}>
               ${this.customBackdropThumbUrl ? '' : UI_ICONS.uploadImage}
             </div>
-            <span class="aq-backdrop-label">上传背景图</span>
+            <span class="aq-backdrop-label">${escapeHtml(t.backdropCustom)}</span>
           </button>
         </div>
       </div>
 
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">造景与生态存档 (.aquascape.json)</span>
+          <span class="aq-section-title">${escapeHtml(t.archiveTitle)}</span>
         </div>
         <div class="aq-control-card aq-archive-card">
-          <div class="aq-archive-desc">
-            一键保存缸体规格、背板、底床地形、硬景（含自定义模型）、水草生长状态、全部鱼虾蟹螺与灯光水体参数，下次导入即可完整还原。
-          </div>
+          <div class="aq-archive-desc">${escapeHtml(t.archiveDesc)}</div>
           <div class="aq-preset-grid-2">
-            <button type="button" class="aq-btn aqua" id="aq-tank-export-scene" title="导出当前鱼缸造景、灯光与生物为存档文件 (.aquascape.json)">
-              ${UI_ICONS.download}<span>导出造景与鱼群文件</span>
+            <button type="button" class="aq-btn aqua" id="aq-tank-export-scene" title="${escapeHtml(t.saveArchiveTip)}">
+              ${UI_ICONS.download}<span>${escapeHtml(t.archiveExportBtn)}</span>
             </button>
-            <button type="button" class="aq-btn" id="aq-tank-import-scene" title="选择本地 .aquascape.json 存档文件导入">
-              ${UI_ICONS.folderOpen}<span>导入本地存档文件</span>
+            <button type="button" class="aq-btn" id="aq-tank-import-scene" title="${escapeHtml(t.importArchiveTip)}">
+              ${UI_ICONS.folderOpen}<span>${escapeHtml(t.archiveImportBtn)}</span>
             </button>
           </div>
-          <div class="aq-archive-tip">提示：也可直接将 .aquascape.json / .json 存档文件拖入浏览器窗口导入</div>
+          <div class="aq-archive-tip">${escapeHtml(t.archiveTip)}</div>
         </div>
       </div>
     `;
+
+    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-panel-lang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextLang = btn.dataset.panelLang as LanguageId;
+        if (nextLang && nextLang !== this.lang) {
+          this.handleUserLanguageSelect(nextLang);
+        }
+      });
+    });
 
     this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-tank-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1255,7 +1381,9 @@ export class UIManager implements IUIModule {
           this.cb.onTankPresetChange?.(id);
           this.renderTankTab();
           this.renderTelemetry();
-          this.showToast(`已切换至 ${TANK_PRESETS[id]?.label ?? id}`, 'info');
+          const spec = TANK_PRESETS[id];
+          const label = spec ? getTankPresetDisplay(spec, this.lang).label : id;
+          this.showToast(this.t.toastTankSwitched(label), 'info');
         }
       });
     });
@@ -1282,28 +1410,30 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 2: 底砂 (PBR 颗粒底床材质 & 铲子坡度塑形)
+   * TAB 2: 底砂 / Soil (PBR 颗粒底床材质 & 铲子坡度塑形)
    * ------------------------------------------------------------------------ */
   private renderSubstrateTab(): void {
+    const t = this.t;
     this.drawerBodyEl.innerHTML = `
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">底床颗粒 PBR 材质</span>
-          <span class="aq-section-meta">${this.substrates.length} 种质感</span>
+          <span class="aq-section-title">${escapeHtml(t.subSectionTitle)}</span>
+          <span class="aq-section-meta">${escapeHtml(t.subSectionMeta(this.substrates.length))}</span>
         </div>
         <div class="aq-substrate-list">
           ${this.substrates
             .map((sub) => {
               const active = sub.id === this.activeSubstrateId;
+              const disp = getSubstrateDisplay(sub, this.lang);
               return `
                 <button type="button" class="aq-substrate-card ${active ? 'active' : ''}" data-sub-id="${sub.id}">
                   <div class="aq-substrate-swatch">${renderSubstrateSwatchSvg(sub)}</div>
                   <div class="aq-tank-info">
                     <div class="aq-tank-name-row">
-                      <span class="aq-tank-name">${escapeHtml(sub.name)}</span>
-                      ${active ? '<span class="aq-tank-vol">当前使用</span>' : ''}
+                      <span class="aq-tank-name">${escapeHtml(disp.name)}</span>
+                      ${active ? `<span class="aq-tank-vol">${escapeHtml(t.subActiveBadge)}</span>` : ''}
                     </div>
-                    <div class="aq-tank-desc" style="white-space:normal; margin-top:3px;">${escapeHtml(sub.description)}</div>
+                    <div class="aq-tank-desc" style="white-space:normal; margin-top:3px;">${escapeHtml(disp.description)}</div>
                   </div>
                 </button>
               `;
@@ -1314,35 +1444,35 @@ export class UIManager implements IUIModule {
 
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">快速构图地形坡度预设</span>
+          <span class="aq-section-title">${escapeHtml(t.slopeSectionTitle)}</span>
         </div>
         <div class="aq-preset-grid-2">
-          <button type="button" class="aq-btn" data-slope-preset="front_low_back_high">前低后高坡度</button>
-          <button type="button" class="aq-btn" data-slope-preset="island_center">中央岛式隆起</button>
-          <button type="button" class="aq-btn" data-slope-preset="triangle">三角黄金坡度</button>
-          <button type="button" class="aq-btn" data-slope-preset="flat">抚平底床</button>
+          <button type="button" class="aq-btn" data-slope-preset="front_low_back_high">${escapeHtml(t.slopeBack)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="island_center">${escapeHtml(t.slopeIslandFull)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="triangle">${escapeHtml(t.slopeTriangle)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="flat">${escapeHtml(t.slopeFlatFull)}</button>
         </div>
       </div>
 
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">铲子手工地形塑形</span>
+          <span class="aq-section-title">${escapeHtml(t.shovelSectionTitle)}</span>
         </div>
         <div class="aq-control-card">
           <button type="button" class="aq-btn ${this.toolMode === 'shovel' ? 'active' : 'primary'}" id="aq-activate-shovel-btn" style="width:100%">
             ${UI_ICONS.toolShovel}
-            <span>${this.toolMode === 'shovel' ? '铲子塑形已激活（在底床上拖拽鼠标）' : '启用铲子塑形工具'}</span>
+            <span>${escapeHtml(this.toolMode === 'shovel' ? t.shovelBtnActive : t.shovelBtnIdle)}</span>
           </button>
 
           <div class="aq-segmented" style="width:100%; justify-content:space-between">
-            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'raise' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="raise">抬高</button>
-            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'lower' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="lower">压低</button>
-            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'smooth' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="smooth">抹平</button>
+            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'raise' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="raise">${escapeHtml(t.shovelRaise)}</button>
+            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'lower' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="lower">${escapeHtml(t.shovelLower)}</button>
+            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'smooth' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="smooth">${escapeHtml(t.shovelSmooth)}</button>
           </div>
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>笔刷半径 (Radius)</span>
+              <span>${escapeHtml(t.shovelRadiusLabel)}</span>
               <span class="aq-control-val" id="aq-panel-rad-val">${Math.round(this.shovelConfig.radius * 10)} cm</span>
             </div>
             <input type="range" class="aq-slider" id="aq-panel-rad" min="0.25" max="2.5" step="0.05" value="${this.shovelConfig.radius}" />
@@ -1350,7 +1480,7 @@ export class UIManager implements IUIModule {
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>塑形力度 (Strength)</span>
+              <span>${escapeHtml(t.shovelStrengthLabel)}</span>
               <span class="aq-control-val" id="aq-panel-str-val">${Math.round(this.shovelConfig.strength * 100)}%</span>
             </div>
             <input type="range" class="aq-slider" id="aq-panel-str" min="0.05" max="1.0" step="0.05" value="${this.shovelConfig.strength}" />
@@ -1372,7 +1502,7 @@ export class UIManager implements IUIModule {
       btn.addEventListener('click', () => {
         const preset = btn.dataset.slopePreset as SlopePresetId;
         this.cb.onApplySlopePreset?.(preset);
-        this.showToast('已更新底床地形坡度', 'success');
+        this.showToast(this.t.toastSlopeApplied, 'success');
       });
     });
 
@@ -1419,9 +1549,10 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 3: 硬景 (30+ 造景石/沉木 + 分类检索 + 自定义 .glb/.gltf 导入)
+   * TAB 3: 硬景 / Scape (30+ 造景石/沉木 + 双语检索 + 自定义 .glb/.gltf 导入)
    * ------------------------------------------------------------------------ */
   private renderHardscapeTab(): void {
+    const t = this.t;
     const filters: HardscapeFilterId[] = [
       'all',
       '青龙石',
@@ -1434,35 +1565,40 @@ export class UIManager implements IUIModule {
 
     this.drawerBodyEl.innerHTML = `
       <!-- Custom GLB / GLTF Upload Card -->
-      <div class="aq-upload-card" id="aq-gltf-upload-card" role="button" tabindex="0" title="上传本地 .glb 或 .gltf 3D 硬景模型并自动创建物理碰撞">
+      <div class="aq-upload-card" id="aq-gltf-upload-card" role="button" tabindex="0" title="${escapeHtml(t.gltfTip)}">
         <div class="aq-upload-icon">${UI_ICONS.upload3D}</div>
         <div class="aq-upload-text">
-          <div class="aq-upload-title">导入自定义 3D 模型 (.glb / .gltf)</div>
-          <div class="aq-upload-desc">自动居中底座 · 智能适配鱼缸尺寸与物理堆叠</div>
+          <div class="aq-upload-title">${escapeHtml(t.gltfTitle)}</div>
+          <div class="aq-upload-desc">${escapeHtml(t.gltfDesc)}</div>
         </div>
       </div>
 
       <!-- Search & Filter Controls -->
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">天然石材与沉木素材库</span>
-          <span class="aq-section-meta" id="aq-hard-count-meta">共 ${this.hardscapeCatalog.length} 款</span>
+          <span class="aq-section-title">${escapeHtml(t.hardSectionTitle)}</span>
+          <span class="aq-section-meta" id="aq-hard-count-meta">${escapeHtml(t.hardCountMeta(this.hardscapeCatalog.length))}</span>
         </div>
 
         <div class="aq-search-wrap">
           <span class="aq-search-icon">${UI_ICONS.search}</span>
-          <input type="text" class="aq-search-input" id="aq-hard-search" placeholder="搜索青龙石、松皮石、杜鹃根、蜘蛛木..." value="${escapeHtml(this.hardscapeSearch)}" />
-          <button type="button" class="aq-search-clear ${this.hardscapeSearch ? '' : 'aq-hidden'}" id="aq-hard-search-clear" title="清除搜索">×</button>
+          <input type="text" class="aq-search-input" id="aq-hard-search" placeholder="${escapeHtml(t.hardSearchPlaceholder)}" value="${escapeHtml(this.hardscapeSearch)}" />
+          <button type="button" class="aq-search-clear ${this.hardscapeSearch ? '' : 'aq-hidden'}" id="aq-hard-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
         </div>
 
         <div class="aq-pills-row" id="aq-hard-pills">
           ${filters
             .map((f) => {
-              const label = f === 'all' ? '全部' : f;
+              const label =
+                this.lang === 'en'
+                  ? HARDSCAPE_SUBCATEGORY_EN[f] ?? f
+                  : f === 'all'
+                    ? '全部'
+                    : f;
               const cnt = this.hardscapeCatalog.filter((it) => matchesHardscapeFilter(it, f)).length;
               return `
                 <button type="button" class="aq-filter-pill ${this.hardscapeFilter === f ? 'active' : ''}" data-hard-filter="${f}">
-                  <span>${label}</span>
+                  <span>${escapeHtml(label)}</span>
                   <span class="aq-pill-count">${cnt}</span>
                 </button>
               `;
@@ -1471,7 +1607,7 @@ export class UIManager implements IUIModule {
         </div>
       </div>
 
-      <!-- Results Grid Slot (updated without losing search input focus) -->
+      <!-- Results Grid Slot -->
       <div id="aq-hard-grid-slot"></div>
     `;
 
@@ -1521,26 +1657,22 @@ export class UIManager implements IUIModule {
   private renderHardscapeGridOnly(): void {
     const slot = this.drawerBodyEl.querySelector<HTMLElement>('#aq-hard-grid-slot');
     if (!slot) return;
+    const t = this.t;
 
     const q = this.hardscapeSearch.trim().toLowerCase();
     const filtered = this.hardscapeCatalog.filter((item) => {
       if (!matchesHardscapeFilter(item, this.hardscapeFilter)) return false;
       if (!q) return true;
-      const hay = `${item.name} ${item.enName ?? ''} ${item.subcategory ?? ''} ${item.description ?? ''} ${(item.tags ?? []).join(' ')}`.toLowerCase();
+      const enDesc = HARDSCAPE_DESC_EN[item.id] ?? '';
+      const enSub = item.subcategory ? HARDSCAPE_SUBCATEGORY_EN[item.subcategory] ?? '' : '';
+      const hay = `${item.name} ${item.enName ?? ''} ${item.subcategory ?? ''} ${enSub} ${item.description ?? ''} ${enDesc} ${(item.tags ?? []).join(' ')}`.toLowerCase();
       return hay.includes(q);
     });
 
     if (filtered.length === 0) {
-      slot.innerHTML = `<div class="aq-empty-state">未找到匹配的硬景素材，请尝试其他关键词或分类</div>`;
+      slot.innerHTML = `<div class="aq-empty-state">${escapeHtml(t.hardEmpty)}</div>`;
       return;
     }
-
-    const sizeLabels: Record<string, string> = {
-      xl: '主峰巨石/主木',
-      large: '大型骨架',
-      medium: '中型副石/枝',
-      small: '小型添石/细枝',
-    };
 
     slot.innerHTML = `
       <div class="aq-asset-grid">
@@ -1548,17 +1680,20 @@ export class UIManager implements IUIModule {
           .map((item) => {
             const isArmed =
               this.activeCatalogItem?.type === 'hardscape' && this.activeCatalogItem.id === item.id;
-            const sizeText = item.sizeClass ? sizeLabels[item.sizeClass] ?? item.sizeClass : item.subcategory ?? '';
+            const disp = getHardscapeDisplay(item, this.lang);
+            const sizeText = item.sizeClass
+              ? t.hardSizeLabels[item.sizeClass] ?? item.sizeClass
+              : disp.subcategory;
             return `
-              <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-hard-card="${escapeHtml(item.id)}" draggable="true" title="${escapeHtml(item.description || item.name)}">
+              <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-hard-card="${escapeHtml(item.id)}" draggable="true" title="${escapeHtml(disp.description)}">
                 <div class="aq-asset-thumb">
-                  ${item.canGlue ? '<span class="aq-epiphyte-badge">可造景胶粘合</span>' : ''}
+                  ${item.canGlue ? `<span class="aq-epiphyte-badge">${escapeHtml(t.hardGlueBadge)}</span>` : ''}
                   ${renderHardscapePreviewSvg(item)}
-                  <button type="button" class="aq-quick-action-mini" data-hard-drop="${escapeHtml(item.id)}" title="直接物理落入鱼缸中央">直接投入</button>
+                  <button type="button" class="aq-quick-action-mini" data-hard-drop="${escapeHtml(item.id)}" title="${escapeHtml(t.hardQuickDropTip)}">${escapeHtml(t.hardQuickDrop)}</button>
                 </div>
-                <div class="aq-asset-title">${escapeHtml(item.name)}</div>
+                <div class="aq-asset-title">${escapeHtml(disp.name)}</div>
                 <div class="aq-asset-sub">
-                  <span>${escapeHtml(item.subcategory || (item.category === 'rock' ? '造景石' : '沉木'))}</span>
+                  <span>${escapeHtml(disp.subcategory)}</span>
                   <span>${escapeHtml(sizeText)}</span>
                 </div>
               </div>
@@ -1572,11 +1707,12 @@ export class UIManager implements IUIModule {
       const assetId = card.dataset.hardCard!;
       const item = this.hardscapeCatalog.find((h) => h.id === assetId);
       if (!item) return;
+      const disp = getHardscapeDisplay(item, this.lang);
 
       card.addEventListener('dragstart', (e: DragEvent) => {
         e.dataTransfer?.setData(
           'application/x-aquarium-item',
-          JSON.stringify({ type: 'hardscape', id: item.id, name: item.name, canGlue: item.canGlue })
+          JSON.stringify({ type: 'hardscape', id: item.id, name: disp.name, canGlue: item.canGlue })
         );
       });
 
@@ -1596,7 +1732,7 @@ export class UIManager implements IUIModule {
           const catItem: CatalogItem = {
             type: 'hardscape',
             id: item.id,
-            name: item.name,
+            name: disp.name,
             category: item.category,
             canGlue: Boolean(item.canGlue),
           };
@@ -1628,7 +1764,7 @@ export class UIManager implements IUIModule {
             const catItem: CatalogItem = {
               type: 'hardscape',
               id: item.id,
-              name: item.name,
+              name: getHardscapeDisplay(item, this.lang).name,
               category: item.category,
               canGlue: Boolean(item.canGlue),
             };
@@ -1641,9 +1777,10 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 4: 水草 (50+ 水草 · 前景草 / 中景草 / 后景草 子标签 + 密度笔刷 + 可粘附硬景)
+   * TAB 4: 水草 / Plants (50+ 水草 · 前景/中景/后景 · 密度笔刷 · 可粘附硬景)
    * ------------------------------------------------------------------------ */
   private renderPlantsTab(): void {
+    const t = this.t;
     const fgCount = this.plantCatalog.filter((p) => p.category === 'foreground').length;
     const mgCount = this.plantCatalog.filter((p) => p.category === 'midground').length;
     const bgCount = this.plantCatalog.filter((p) => p.category === 'background').length;
@@ -1651,22 +1788,22 @@ export class UIManager implements IUIModule {
     this.drawerBodyEl.innerHTML = `
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">水草植物图鉴与种植</span>
-          <span class="aq-section-meta">共 ${this.plantCatalog.length} 种</span>
+          <span class="aq-section-title">${escapeHtml(t.plantSectionTitle)}</span>
+          <span class="aq-section-meta">${escapeHtml(t.speciesCountMeta(this.plantCatalog.length))}</span>
         </div>
 
-        <!-- Explicit Sub-tabs: 前景草 / 中景草 / 后景草 -->
+        <!-- Explicit Sub-tabs -->
         <div class="aq-subtabs" role="tablist">
           <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'foreground' ? 'active' : ''}" data-plant-cat="foreground">
-            <span>前景草</span>
+            <span>${escapeHtml(t.plantFg)}</span>
             <span class="aq-subtab-count">${fgCount}</span>
           </button>
           <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'midground' ? 'active' : ''}" data-plant-cat="midground">
-            <span>中景草</span>
+            <span>${escapeHtml(t.plantMg)}</span>
             <span class="aq-subtab-count">${mgCount}</span>
           </button>
           <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'background' ? 'active' : ''}" data-plant-cat="background">
-            <span>后景草</span>
+            <span>${escapeHtml(t.plantBg)}</span>
             <span class="aq-subtab-count">${bgCount}</span>
           </button>
         </div>
@@ -1674,19 +1811,19 @@ export class UIManager implements IUIModule {
         <!-- Search Input -->
         <div class="aq-search-wrap">
           <span class="aq-search-icon">${UI_ICONS.search}</span>
-          <input type="text" class="aq-search-input" id="aq-plant-search" placeholder="搜索矮珍珠、莫斯、辣椒榕、宫廷、水兰..." value="${escapeHtml(this.plantSearch)}" />
-          <button type="button" class="aq-search-clear ${this.plantSearch ? '' : 'aq-hidden'}" id="aq-plant-search-clear" title="清除搜索">×</button>
+          <input type="text" class="aq-search-input" id="aq-plant-search" placeholder="${escapeHtml(t.plantSearchPlaceholder)}" value="${escapeHtml(this.plantSearch)}" />
+          <button type="button" class="aq-search-clear ${this.plantSearch ? '' : 'aq-hidden'}" id="aq-plant-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
         </div>
 
         <!-- Density Brush & Epiphyte Glue Controls -->
         <div class="aq-control-row-inline" style="gap:5px; flex-wrap:wrap;">
           <div class="aq-segmented" style="flex:1">
-            <button type="button" class="aq-seg-btn ${!this.plantBrush.multiClump ? 'active' : ''}" style="flex:1; justify-content:center" data-plant-density="single" title="每次点击精细栽种 1 丛">单株点种</button>
-            <button type="button" class="aq-seg-btn ${this.plantBrush.multiClump ? 'active' : ''}" style="flex:1; justify-content:center" data-plant-density="multi" title="每次点击自然随机成片栽种多丛，适合快速铺前景草坪">丛植笔刷 (${this.plantBrush.clumpCount}丛)</button>
+            <button type="button" class="aq-seg-btn ${!this.plantBrush.multiClump ? 'active' : ''}" style="flex:1; justify-content:center" data-plant-density="single" title="${escapeHtml(t.plantSingleTip)}">${escapeHtml(t.plantSingle)}</button>
+            <button type="button" class="aq-seg-btn ${this.plantBrush.multiClump ? 'active' : ''}" style="flex:1; justify-content:center" data-plant-density="multi" title="${escapeHtml(t.plantMultiTip)}">${escapeHtml(t.plantMulti(this.plantBrush.clumpCount))}</button>
           </div>
-          <button type="button" class="aq-btn ${this.toolMode === 'glue' ? 'active' : ''}" id="aq-plant-glue-toggle" title="开启造景胶将莫斯/水榕/辣椒榕/铁皇冠粘在沉木与石头上">
+          <button type="button" class="aq-btn ${this.toolMode === 'glue' ? 'active' : ''}" id="aq-plant-glue-toggle" title="${escapeHtml(t.plantGlueBtnTip)}">
             ${UI_ICONS.toolGlue}
-            <span>造景胶</span>
+            <span>${escapeHtml(t.plantGlueBtn)}</span>
           </button>
         </div>
       </div>
@@ -1768,27 +1905,21 @@ export class UIManager implements IUIModule {
   private renderPlantGridOnly(): void {
     const slot = this.drawerBodyEl.querySelector<HTMLElement>('#aq-plant-grid-slot');
     if (!slot) return;
+    const t = this.t;
 
     const q = this.plantSearch.trim().toLowerCase();
     const filtered = this.plantCatalog.filter((p) => {
-      // When searching by keyword, search across all 50+ species or within subtab?
-      // Searching across current subtab when q is empty, and across ALL categories when typing a query is super ergonomic!
       if (!q && p.category !== this.plantSubTab) return false;
       if (!q) return true;
-      const hay = `${p.name} ${p.scientificName ?? ''} ${p.description ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
+      const enName = PLANT_NAME_EN[p.id] ?? '';
+      const hay = `${p.name} ${enName} ${p.scientificName ?? ''} ${p.description ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
       return hay.includes(q);
     });
 
     if (filtered.length === 0) {
-      slot.innerHTML = `<div class="aq-empty-state">未找到匹配的水草品种</div>`;
+      slot.innerHTML = `<div class="aq-empty-state">${escapeHtml(t.plantEmpty)}</div>`;
       return;
     }
-
-    const lightLabels: Record<string, string> = {
-      low: '弱光耐阴',
-      medium: '中光易养',
-      high: '强光发色',
-    };
 
     slot.innerHTML = `
       <div class="aq-asset-grid">
@@ -1798,26 +1929,27 @@ export class UIManager implements IUIModule {
             const isArmed =
               this.activeCatalogItem?.type === 'plant' && this.activeCatalogItem.id === plant.id;
             const heightCm = Math.max(1, Math.round((plant.maxHeight || 0.5) * 10));
-            const lightText = plant.lightDemand ? lightLabels[plant.lightDemand] ?? '' : '';
+            const lightText = plant.lightDemand ? t.lightDemand[plant.lightDemand] ?? '' : '';
             const dotCol = plant.highLightColor || plant.matureColor || plant.baseColor;
+            const disp = getPlantDisplay(plant, this.lang);
 
             return `
-              <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-plant-card="${escapeHtml(plant.id)}" draggable="true" title="${escapeHtml(plant.description || `${plant.name} ${plant.scientificName ?? ''}`)}">
+              <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-plant-card="${escapeHtml(plant.id)}" draggable="true" title="${escapeHtml(disp.tooltip)}">
                 <div class="aq-asset-thumb">
-                  ${isEpiphyte ? '<span class="aq-epiphyte-badge">可粘附硬景</span>' : ''}
+                  ${isEpiphyte ? `<span class="aq-epiphyte-badge">${escapeHtml(t.epiphyteBadge)}</span>` : ''}
                   ${renderPlantPreviewSvg(plant)}
                   ${
                     isEpiphyte
-                      ? `<button type="button" class="aq-quick-action-mini" data-plant-glue="${escapeHtml(plant.id)}" title="使用造景胶直接粘附到沉木或石头上">胶粘硬景</button>`
+                      ? `<button type="button" class="aq-quick-action-mini" data-plant-glue="${escapeHtml(plant.id)}" title="${escapeHtml(t.plantQuickGlueTip)}">${escapeHtml(t.plantQuickGlue)}</button>`
                       : ''
                   }
                 </div>
                 <div class="aq-asset-title" style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
-                  <span style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(plant.name)}</span>
+                  <span style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(disp.name)}</span>
                   <span style="width:8px; height:8px; border-radius:50%; background:${dotCol}; flex-shrink:0; border:1px solid rgba(255,255,255,0.3)"></span>
                 </div>
                 <div class="aq-asset-sub">
-                  <span>株高 ~${heightCm}cm</span>
+                  <span>${escapeHtml(t.plantHeight(heightCm))}</span>
                   <span>${escapeHtml(lightText)}</span>
                 </div>
               </div>
@@ -1832,11 +1964,12 @@ export class UIManager implements IUIModule {
       const plant = this.plantCatalog.find((p) => p.id === plantId);
       if (!plant) return;
       const isEpiphyte = Boolean(plant.canGlue || plant.epiphyte);
+      const disp = getPlantDisplay(plant, this.lang);
 
       card.addEventListener('dragstart', (e: DragEvent) => {
         e.dataTransfer?.setData(
           'application/x-aquarium-item',
-          JSON.stringify({ type: 'plant', id: plant.id, name: plant.name, canGlue: isEpiphyte })
+          JSON.stringify({ type: 'plant', id: plant.id, name: disp.name, canGlue: isEpiphyte })
         );
       });
 
@@ -1856,7 +1989,7 @@ export class UIManager implements IUIModule {
           const catItem: CatalogItem = {
             type: 'plant',
             id: plant.id,
-            name: plant.name,
+            name: disp.name,
             category: plant.category,
             canGlue: isEpiphyte,
           };
@@ -1879,6 +2012,7 @@ export class UIManager implements IUIModule {
         const plantId = glueBtn.dataset.plantGlue!;
         const plant = this.plantCatalog.find((p) => p.id === plantId);
         if (!plant) return;
+        const disp = getPlantDisplay(plant, this.lang);
         if (this.appMode === 'view') {
           this.setAppMode('scape');
           this.cb.onAppModeChange?.('scape');
@@ -1886,7 +2020,7 @@ export class UIManager implements IUIModule {
         const catItem: CatalogItem = {
           type: 'plant',
           id: plant.id,
-          name: plant.name,
+          name: disp.name,
           category: plant.category,
           canGlue: true,
         };
@@ -1895,31 +2029,32 @@ export class UIManager implements IUIModule {
         this.cb.onToolModeChange?.('glue');
         this.cb.onSelectCatalogItem?.(catItem, { ...this.plantBrush, useGlue: true });
         this.refreshArmedCardsInDOM();
-        this.showToast(`造景胶已选定「${plant.name}」，请点击石头或沉木表面粘附`, 'info');
+        this.showToast(this.t.toastGlueArmed(disp.name), 'info');
       });
     });
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 5: 生物 (60+ 观赏鱼、虾类、蟹螺奇趣 · 搜索 + 7 分类过滤 + 习性标签 + 种群管理)
+   * TAB 5: 生物 / Fauna (60+ 观赏鱼、虾类、蟹螺奇趣 · 双语检索 + 7 分类过滤)
    * ------------------------------------------------------------------------ */
   private renderFaunaTab(): void {
+    const t = this.t;
     const subFilters: Array<{ id: FaunaSubFilterId; label: string }> = [
-      { id: 'all', label: '全部' },
-      { id: 'tetra', label: '灯鱼群游' },
-      { id: 'danio_barb', label: '斑马/虎皮' },
-      { id: 'livebearer_cichlid', label: '孔雀/神仙/斗鱼' },
-      { id: 'bottom_algae', label: '鼠鱼/除藻' },
-      { id: 'shrimp', label: '观赏虾类' },
-      { id: 'other', label: '蟹/螺/奇趣' },
+      { id: 'all', label: t.faunaFilters.all },
+      { id: 'tetra', label: t.faunaFilters.tetra },
+      { id: 'danio_barb', label: t.faunaFilters.danio_barb },
+      { id: 'livebearer_cichlid', label: t.faunaFilters.livebearer_cichlid },
+      { id: 'bottom_algae', label: t.faunaFilters.bottom_algae },
+      { id: 'shrimp', label: t.faunaFilters.shrimp },
+      { id: 'other', label: t.faunaFilters.other },
     ];
 
     this.drawerBodyEl.innerHTML = `
       ${
         !this.waterFilled && this.waterPercent < 15
           ? `<div class="aq-hint-box" id="aq-fauna-dry-hint">
-              <span>提示：当前尚未注水，注水后鱼群与虾蟹即可畅游</span>
-              <button type="button" class="aq-mini-chip active" id="aq-fauna-fill-now">一键注水</button>
+              <span>${escapeHtml(t.faunaDryHint)}</span>
+              <button type="button" class="aq-mini-chip active" id="aq-fauna-fill-now">${escapeHtml(t.waterFill)}</button>
             </div>`
           : ''
       }
@@ -1930,14 +2065,14 @@ export class UIManager implements IUIModule {
       <!-- Search & 60+ Sub-category Filter Pills -->
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">水生生物图鉴与生态投放</span>
-          <span class="aq-section-meta">共 ${this.faunaCatalog.length} 种</span>
+          <span class="aq-section-title">${escapeHtml(t.faunaSectionTitle)}</span>
+          <span class="aq-section-meta">${escapeHtml(t.speciesCountMeta(this.faunaCatalog.length))}</span>
         </div>
 
         <div class="aq-search-wrap">
           <span class="aq-search-icon">${UI_ICONS.search}</span>
-          <input type="text" class="aq-search-input" id="aq-fauna-search" placeholder="搜索宝莲灯、虎皮、孔雀、水晶虾、辣椒蟹、斑马螺..." value="${escapeHtml(this.faunaSearch)}" />
-          <button type="button" class="aq-search-clear ${this.faunaSearch ? '' : 'aq-hidden'}" id="aq-fauna-search-clear" title="清除搜索">×</button>
+          <input type="text" class="aq-search-input" id="aq-fauna-search" placeholder="${escapeHtml(t.faunaSearchPlaceholder)}" value="${escapeHtml(this.faunaSearch)}" />
+          <button type="button" class="aq-search-clear ${this.faunaSearch ? '' : 'aq-hidden'}" id="aq-fauna-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
         </div>
 
         <div class="aq-pills-row">
@@ -1949,7 +2084,7 @@ export class UIManager implements IUIModule {
                   : this.faunaCatalog.filter((sp) => classifyFaunaSubgroup(sp) === sf.id).length;
               return `
                 <button type="button" class="aq-filter-pill ${this.faunaSubFilter === sf.id ? 'active' : ''}" data-fauna-filter="${sf.id}">
-                  <span>${sf.label}</span>
+                  <span>${escapeHtml(sf.label)}</span>
                   <span class="aq-pill-count">${cnt}</span>
                 </button>
               `;
@@ -2012,6 +2147,7 @@ export class UIManager implements IUIModule {
   private renderFaunaPopulationBox(): void {
     const popSlot = this.drawerBodyEl.querySelector<HTMLElement>('#aq-fauna-pop-slot');
     if (!popSlot) return;
+    const t = this.t;
 
     let trackedSum = 0;
     const activeEntries: Array<{ id: string; name: string; count: number }> = [];
@@ -2019,15 +2155,16 @@ export class UIManager implements IUIModule {
       if (count > 0) {
         trackedSum += count;
         const def = this.faunaCatalog.find((f) => f.id === spId);
-        activeEntries.push({ id: spId, name: def?.name ?? spId, count });
+        const dispName = def ? getFaunaDisplay(def, this.lang).name : spId;
+        activeEntries.push({ id: spId, name: dispName, count });
       }
     }
     const totalCount = Math.max(this.stats.faunaCount, trackedSum);
 
     popSlot.innerHTML = `
       <div class="aq-section-header">
-        <span class="aq-section-title">缸内活跃生物群落 (${totalCount})</span>
-        <button type="button" class="aq-mini-chip" id="aq-clear-fauna-btn" ${totalCount === 0 ? 'disabled style="opacity:0.4;cursor:not-allowed"' : 'style="color:#fda4af;border-color:rgba(251,113,133,0.3)"'}>清空生物</button>
+        <span class="aq-section-title">${escapeHtml(t.faunaPopTitle(totalCount))}</span>
+        <button type="button" class="aq-mini-chip" id="aq-clear-fauna-btn" ${totalCount === 0 ? 'disabled style="opacity:0.4;cursor:not-allowed"' : 'style="color:#fda4af;border-color:rgba(251,113,133,0.3)"'}>${escapeHtml(t.faunaClearBtn)}</button>
       </div>
       ${
         activeEntries.length > 0
@@ -2039,7 +2176,7 @@ export class UIManager implements IUIModule {
                     <span>${escapeHtml(e.name)} ×${e.count}</span>
                     ${
                       this.cb.onRemoveFaunaSpecies
-                        ? `<button type="button" class="aq-pop-remove" data-remove-sp="${escapeHtml(e.id)}" title="移除该物种">×</button>`
+                        ? `<button type="button" class="aq-pop-remove" data-remove-sp="${escapeHtml(e.id)}" title="${escapeHtml(t.faunaRemoveSpTip)}">×</button>`
                         : ''
                     }
                   </span>
@@ -2047,11 +2184,9 @@ export class UIManager implements IUIModule {
                 )
                 .join('')}
             </div>`
-          : `<div style="font-size:11px; color:var(--aq-text-muted)">${
-              totalCount > 0
-                ? `当前缸内共有 ${totalCount} 只生态生物正在栖息游动`
-                : '暂未投放生物，点击下方「+1 投放」或「+5 群游投放」构建生态群落'
-            }</div>`
+          : `<div style="font-size:11px; color:var(--aq-text-muted)">${escapeHtml(
+              totalCount > 0 ? t.faunaActiveSummary(totalCount) : t.faunaEmptyPopHint
+            )}</div>`
       }
     `;
 
@@ -2063,7 +2198,7 @@ export class UIManager implements IUIModule {
       this.renderTelemetry();
       this.renderFaunaPopulationBox();
       this.renderFaunaListOnly();
-      this.showToast('已清空鱼缸内全部生物', 'info');
+      this.showToast(this.t.toastFaunaCleared, 'info');
     });
 
     popSlot.querySelectorAll<HTMLButtonElement>('[data-remove-sp]').forEach((btn) => {
@@ -2080,6 +2215,7 @@ export class UIManager implements IUIModule {
   private renderFaunaListOnly(): void {
     const slot = this.drawerBodyEl.querySelector<HTMLElement>('#aq-fauna-list-slot');
     if (!slot) return;
+    const t = this.t;
 
     const q = this.faunaSearch.trim().toLowerCase();
     const filtered = this.faunaCatalog.filter((sp) => {
@@ -2087,12 +2223,14 @@ export class UIManager implements IUIModule {
         return false;
       }
       if (!q) return true;
-      const hay = `${sp.name} ${sp.scientificName ?? ''} ${sp.habitTag} ${sp.description ?? ''}`.toLowerCase();
+      const enEntry = FAUNA_NAME_EN[sp.id];
+      const enText = enEntry ? `${enEntry.name} ${enEntry.habitTags.join(' ')}` : '';
+      const hay = `${sp.name} ${enText} ${sp.scientificName ?? ''} ${sp.habitTag} ${sp.description ?? ''}`.toLowerCase();
       return hay.includes(q);
     });
 
     if (filtered.length === 0) {
-      slot.innerHTML = `<div class="aq-empty-state">未找到匹配的水生生物</div>`;
+      slot.innerHTML = `<div class="aq-empty-state">${escapeHtml(t.faunaEmpty)}</div>`;
       return;
     }
 
@@ -2100,27 +2238,21 @@ export class UIManager implements IUIModule {
       <div class="aq-fauna-list">
         ${filtered
           .map((sp) => {
-            const tags = (sp.habitTag || '')
-              .split(/[·、,/|]+/)
-              .map((s) => s.trim())
-              .filter(Boolean);
-            if (sp.prefersShade && !tags.some((t) => t.includes('弱光'))) {
-              tags.push('喜弱光林荫');
-            }
+            const disp = getFaunaDisplay(sp, this.lang);
             const curCount = this.faunaCountsBySpecies.get(sp.id) ?? 0;
-            const batchLabel = sp.category === 'fish' ? '+5 群游投放' : '+5 批量投放';
+            const batchLabel = sp.category === 'fish' ? t.faunaSpawn5Fish : t.faunaSpawn5Other;
 
             return `
-              <div class="aq-fauna-card" title="${escapeHtml(sp.description || sp.name)}">
+              <div class="aq-fauna-card" title="${escapeHtml(disp.tooltip)}">
                 <div class="aq-fauna-top">
                   <div class="aq-fauna-thumb">${renderFaunaPreviewSvg(sp)}</div>
                   <div class="aq-fauna-info">
                     <div class="aq-fauna-title-row">
-                      <span class="aq-fauna-name">${escapeHtml(sp.name)}</span>
-                      ${curCount > 0 ? `<span class="aq-fauna-count-badge">已投 ${curCount}</span>` : `<span class="aq-section-meta">~${(sp.bodyLength * 10).toFixed(1)}cm</span>`}
+                      <span class="aq-fauna-name">${escapeHtml(disp.name)}</span>
+                      ${curCount > 0 ? `<span class="aq-fauna-count-badge">${escapeHtml(t.faunaInTankBadge(curCount))}</span>` : `<span class="aq-section-meta">~${(sp.bodyLength * 10).toFixed(1)}cm</span>`}
                     </div>
                     <div class="aq-habit-tags">
-                      ${tags
+                      ${disp.habitTags
                         .slice(0, 3)
                         .map((tag) => `<span class="aq-habit-tag">${escapeHtml(tag)}</span>`)
                         .join('')}
@@ -2129,10 +2261,10 @@ export class UIManager implements IUIModule {
                 </div>
                 <div class="aq-fauna-actions">
                   <button type="button" class="aq-btn" data-spawn-id="${escapeHtml(sp.id)}" data-spawn-cnt="1">
-                    ${UI_ICONS.plus}<span>+1 投放</span>
+                    ${UI_ICONS.plus}<span>${escapeHtml(t.faunaSpawn1)}</span>
                   </button>
                   <button type="button" class="aq-btn primary" data-spawn-id="${escapeHtml(sp.id)}" data-spawn-cnt="5">
-                    ${UI_ICONS.plus}<span>${batchLabel}</span>
+                    ${UI_ICONS.plus}<span>${escapeHtml(batchLabel)}</span>
                   </button>
                 </div>
               </div>
@@ -2156,19 +2288,20 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 6: 灯光与环境 (水草主灯 WRGB · 多射灯扩展 · 焦散/丁达尔体积光/水流)
+   * TAB 6: 灯光与环境 / Lights (水草主灯 WRGB · 多射灯扩展 · 焦散/丁达尔/水流)
    * ------------------------------------------------------------------------ */
   private renderLightingTab(): void {
+    const t = this.t;
     const tankSpec = TANK_PRESETS[this.activeTankPresetId] ?? TANK_PRESETS['80'];
     const halfW = Number((tankSpec.width * 0.48).toFixed(2));
     const halfD = Number((tankSpec.depth * 0.48).toFixed(2));
 
     this.drawerBodyEl.innerHTML = `
-      <!-- 1. 水草主灯 (Main WRGB Fixture) -->
+      <!-- 1. Main WRGB Fixture -->
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">水草主灯 (WRGB 全光谱吊灯)</span>
-          <label class="aq-switch" title="主灯电源开关">
+          <span class="aq-section-title">${escapeHtml(t.mainLightTitle)}</span>
+          <label class="aq-switch" title="${escapeHtml(t.mainLightPowerTip)}">
             <input type="checkbox" id="aq-mainlight-power" ${this.mainLight.enabled ? 'checked' : ''} />
             <span class="aq-switch-track"></span>
           </label>
@@ -2177,15 +2310,15 @@ export class UIManager implements IUIModule {
         <div class="aq-control-card">
           <!-- Quick Lighting Presets -->
           <div class="aq-preset-grid-2">
-            <button type="button" class="aq-btn" data-light-preset="noon">正午草缸 6500K</button>
-            <button type="button" class="aq-btn" data-light-preset="wrgb">发色增艳 WRGB</button>
-            <button type="button" class="aq-btn" data-light-preset="sunset">夕阳暖光</button>
-            <button type="button" class="aq-btn" data-light-preset="night">静谧蓝夜</button>
+            <button type="button" class="aq-btn" data-light-preset="noon">${escapeHtml(t.presetNoon)}</button>
+            <button type="button" class="aq-btn" data-light-preset="wrgb">${escapeHtml(t.presetWrgb)}</button>
+            <button type="button" class="aq-btn" data-light-preset="sunset">${escapeHtml(t.presetSunset)}</button>
+            <button type="button" class="aq-btn" data-light-preset="night">${escapeHtml(t.presetNight)}</button>
           </div>
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>灯架悬挂高度</span>
+              <span>${escapeHtml(t.mlHeight)}</span>
               <span class="aq-control-val" id="aq-ml-height-val">${Math.round(this.mainLight.fixtureHeight * 10)} cm</span>
             </div>
             <input type="range" class="aq-slider" id="aq-ml-height" min="0.25" max="2.5" step="0.05" value="${this.mainLight.fixtureHeight}" />
@@ -2193,7 +2326,7 @@ export class UIManager implements IUIModule {
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>主灯亮度强度</span>
+              <span>${escapeHtml(t.mlIntensity)}</span>
               <span class="aq-control-val" id="aq-ml-int-val">${Math.round(this.mainLight.intensity * 100)}%</span>
             </div>
             <input type="range" class="aq-slider" id="aq-ml-intensity" min="0" max="2.6" step="0.05" value="${this.mainLight.intensity}" />
@@ -2201,14 +2334,14 @@ export class UIManager implements IUIModule {
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>色温调节 (3000K – 10000K)</span>
+              <span>${escapeHtml(t.mlKelvin)}</span>
               <span class="aq-control-val" id="aq-ml-kelvin-val">${Math.round(this.mainLight.colorTempK)}K</span>
             </div>
             <input type="range" class="aq-slider kelvin-track" id="aq-ml-kelvin" min="3000" max="10000" step="100" value="${this.mainLight.colorTempK}" />
           </div>
 
           <div class="aq-control-row-inline">
-            <span class="aq-control-label">WRGB 光谱色调微调</span>
+            <span class="aq-control-label">${escapeHtml(t.mlTint)}</span>
             <label class="aq-color-picker-wrap">
               <input type="color" class="aq-color-input" id="aq-ml-color" value="${this.mainLight.colorHex}" />
               <span class="aq-color-hex" id="aq-ml-color-hex">${escapeHtml(this.mainLight.colorHex)}</span>
@@ -2217,42 +2350,43 @@ export class UIManager implements IUIModule {
         </div>
       </div>
 
-      <!-- 2. 射灯扩展 (Multi-Spotlight Expansion) -->
+      <!-- 2. Multi-Spotlight Expansion -->
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">射灯扩展 (${this.spotlights.length})</span>
+          <span class="aq-section-title">${escapeHtml(t.spotSectionTitle(this.spotlights.length))}</span>
           <button type="button" class="aq-btn aqua" id="aq-add-spotlight-btn" style="padding:4px 9px; font-size:11.5px;">
-            ${UI_ICONS.plus}<span>添加射灯</span>
+            ${UI_ICONS.plus}<span>${escapeHtml(t.addSpotBtn)}</span>
           </button>
         </div>
 
         <div id="aq-spotlights-list" style="display:flex; flex-direction:column; gap:8px;">
           ${
             this.spotlights.length === 0
-              ? `<div class="aq-empty-state">暂无扩展聚光射灯，点击「+ 添加射灯」营造局部焦点丁达尔光束</div>`
+              ? `<div class="aq-empty-state">${escapeHtml(t.spotEmpty)}</div>`
               : this.spotlights
                   .map((sp, idx) => {
                     const tx = Math.max(-halfW, Math.min(halfW, sp.targetX ?? 0));
                     const tz = Math.max(-halfD, Math.min(halfD, sp.targetZ ?? 0));
+                    const spotTitle = localizeSpotlightName(sp.name, idx, this.lang);
                     return `
                       <div class="aq-spotlight-card" data-spot-card="${escapeHtml(sp.id)}">
                         <div class="aq-spotlight-header">
                           <span class="aq-spotlight-title">
                             <span class="aq-spot-dot" style="background:${sp.colorHex}; color:${sp.colorHex}"></span>
-                            <span>${escapeHtml(sp.name || `聚光射灯 #${idx + 1}`)}</span>
+                            <span>${escapeHtml(spotTitle)}</span>
                           </span>
                           <div style="display:inline-flex; align-items:center; gap:6px;">
-                            <label class="aq-switch" title="射灯开关">
+                            <label class="aq-switch" title="${escapeHtml(t.spotToggleTip)}">
                               <input type="checkbox" data-spot-enable="${escapeHtml(sp.id)}" ${sp.enabled ? 'checked' : ''} />
                               <span class="aq-switch-track"></span>
                             </label>
-                            <button type="button" class="aq-mini-chip" data-spot-del="${escapeHtml(sp.id)}" style="color:#fda4af; border-color:rgba(251,113,133,0.3)">删除</button>
+                            <button type="button" class="aq-mini-chip" data-spot-del="${escapeHtml(sp.id)}" style="color:#fda4af; border-color:rgba(251,113,133,0.3)">${escapeHtml(t.spotDelete)}</button>
                           </div>
                         </div>
 
                         <div class="aq-control-row">
                           <div class="aq-control-label">
-                            <span>照射角度 (横向落点 X)</span>
+                            <span>${escapeHtml(t.spotAimX)}</span>
                             <span class="aq-control-val" data-spot-tx-val="${escapeHtml(sp.id)}">${(tx * 10).toFixed(0)} cm</span>
                           </div>
                           <input type="range" class="aq-slider" data-spot-tx="${escapeHtml(sp.id)}" min="${-halfW}" max="${halfW}" step="0.05" value="${tx}" />
@@ -2260,7 +2394,7 @@ export class UIManager implements IUIModule {
 
                         <div class="aq-control-row">
                           <div class="aq-control-label">
-                            <span>照射倾角 (景深落点 Z)</span>
+                            <span>${escapeHtml(t.spotAimZ)}</span>
                             <span class="aq-control-val" data-spot-tz-val="${escapeHtml(sp.id)}">${(tz * 10).toFixed(0)} cm</span>
                           </div>
                           <input type="range" class="aq-slider" data-spot-tz="${escapeHtml(sp.id)}" min="${-halfD}" max="${halfD}" step="0.05" value="${tz}" />
@@ -2268,7 +2402,7 @@ export class UIManager implements IUIModule {
 
                         <div class="aq-control-row">
                           <div class="aq-control-label">
-                            <span>光束范围 (Cone Angle)</span>
+                            <span>${escapeHtml(t.spotCone)}</span>
                             <span class="aq-control-val" data-spot-cone-val="${escapeHtml(sp.id)}">${Math.round(sp.coneAngleDeg)}°</span>
                           </div>
                           <input type="range" class="aq-slider" data-spot-cone="${escapeHtml(sp.id)}" min="12" max="65" step="1" value="${sp.coneAngleDeg}" />
@@ -2276,14 +2410,14 @@ export class UIManager implements IUIModule {
 
                         <div class="aq-control-row">
                           <div class="aq-control-label">
-                            <span>射灯强度</span>
+                            <span>${escapeHtml(t.spotIntensity)}</span>
                             <span class="aq-control-val" data-spot-int-val="${escapeHtml(sp.id)}">${sp.intensity.toFixed(2)}</span>
                           </div>
                           <input type="range" class="aq-slider" data-spot-int="${escapeHtml(sp.id)}" min="0.1" max="4.0" step="0.05" value="${sp.intensity}" />
                         </div>
 
                         <div class="aq-control-row-inline">
-                          <span class="aq-control-label">光束颜色</span>
+                          <span class="aq-control-label">${escapeHtml(t.spotColor)}</span>
                           <label class="aq-color-picker-wrap">
                             <input type="color" class="aq-color-input" data-spot-col="${escapeHtml(sp.id)}" value="${sp.colorHex}" />
                             <span class="aq-color-hex" data-spot-col-hex="${escapeHtml(sp.id)}">${escapeHtml(sp.colorHex)}</span>
@@ -2297,15 +2431,15 @@ export class UIManager implements IUIModule {
         </div>
       </div>
 
-      <!-- 3. 环境与水体氛围 -->
+      <!-- 3. Water & Optical Atmosphere -->
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">环境与水体光学氛围</span>
+          <span class="aq-section-title">${escapeHtml(t.atmTitle)}</span>
         </div>
         <div class="aq-control-card">
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>水面焦散强度 (Caustics)</span>
+              <span>${escapeHtml(t.atmCaustics)}</span>
               <span class="aq-control-val" id="aq-atm-caustics-val">${Math.round(this.atmosphere.causticsIntensity * 100)}%</span>
             </div>
             <input type="range" class="aq-slider" id="aq-atm-caustics" min="0" max="1.8" step="0.05" value="${this.atmosphere.causticsIntensity}" />
@@ -2313,7 +2447,7 @@ export class UIManager implements IUIModule {
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>丁达尔体积光 (Tyndall Rays)</span>
+              <span>${escapeHtml(t.atmTyndall)}</span>
               <span class="aq-control-val" id="aq-atm-tyndall-val">${Math.round(this.atmosphere.tyndallIntensity * 100)}%</span>
             </div>
             <input type="range" class="aq-slider" id="aq-atm-tyndall" min="0" max="1.8" step="0.05" value="${this.atmosphere.tyndallIntensity}" />
@@ -2321,7 +2455,7 @@ export class UIManager implements IUIModule {
 
           <div class="aq-control-row">
             <div class="aq-control-label">
-              <span>水流强度与水草摇曳</span>
+              <span>${escapeHtml(t.atmFlow)}</span>
               <span class="aq-control-val" id="aq-atm-flow-val">${Math.round(this.atmosphere.flowStrength * 100)}%</span>
             </div>
             <input type="range" class="aq-slider" id="aq-atm-flow" min="0" max="2.0" step="0.05" value="${this.atmosphere.flowStrength}" />
@@ -2571,8 +2705,30 @@ export class UIManager implements IUIModule {
   }
 
   /* ==========================================================================
-   * PUBLIC STATE SYNC & IUIModule IMPLEMENTATION
+   * PUBLIC LANGUAGE, STATE SYNC & IUIModule IMPLEMENTATION
    * ======================================================================== */
+
+  public getLanguage(): LanguageId {
+    return this.lang;
+  }
+
+  public setLanguage(lang: LanguageId): void {
+    const normalized: LanguageId = lang === 'en' ? 'en' : 'zh';
+    this.lang = normalized;
+    this.applyDocumentLanguage();
+
+    const prevScroll = this.drawerBodyEl ? this.drawerBodyEl.scrollTop : 0;
+    this.updateDrawerHandleDOM();
+    this.renderImmersiveRestoreBtn();
+    this.renderTopbar();
+    this.renderTelemetry();
+    this.renderBottomCluster();
+    this.renderTabsNav();
+    this.renderActiveDrawerTab();
+    if (this.drawerBodyEl) {
+      this.drawerBodyEl.scrollTop = prevScroll;
+    }
+  }
 
   public setCatalogs(data: {
     hardscapeCatalog?: HardscapeAssetDef[];
@@ -2598,10 +2754,8 @@ export class UIManager implements IUIModule {
     this.lastGrowthTickMs = now;
 
     if (typeof stats.growthDays === 'number' && Number.isFinite(stats.growthDays)) {
-      // Authoritative override (e.g. after importing a grown aquascape archive)
       this.simulatedGrowthDays = Math.max(0, stats.growthDays);
     } else if (stats.timeSpeed > 0 && stats.plantCount > 0) {
-      // Advance simulated ecological growth days smoothly when time acceleration is on
       this.simulatedGrowthDays += dtSec * stats.timeSpeed * 0.08;
     }
 
@@ -2619,7 +2773,6 @@ export class UIManager implements IUIModule {
       this.setTimeAcceleration(stats.timeSpeed);
     }
 
-    // Fast targeted DOM updates for 60 FPS zero-jank telemetry
     const fpsEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-fps');
     const dotEl = this.telemetryEl.querySelector<HTMLElement>('.aq-stat-dot');
     const hardEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-hard');
@@ -2635,11 +2788,12 @@ export class UIManager implements IUIModule {
     if (plantEl) plantEl.textContent = `${stats.plantCount}`;
     if (faunaEl) faunaEl.textContent = `${stats.faunaCount}`;
     if (waterEl) waterEl.textContent = `${Math.round(stats.waterPercent)}%`;
-    if (growthEl) growthEl.textContent = `${this.simulatedGrowthDays.toFixed(1)}天`;
+    if (growthEl) {
+      growthEl.textContent = this.t.statGrowthUnit(this.simulatedGrowthDays.toFixed(1));
+    }
 
     this.updateWaterButtonDOM();
 
-    // Update Undo/Redo disabled states without rebuilding dock unless changed
     if (prevUndo !== stats.canUndo || prevRedo !== stats.canRedo) {
       const undoBtn = this.bottomDockEl.querySelector<HTMLButtonElement>('#aq-tool-undo');
       const redoBtn = this.bottomDockEl.querySelector<HTMLButtonElement>('#aq-tool-redo');
@@ -2801,12 +2955,14 @@ export class UIManager implements IUIModule {
     return this.immersive;
   }
 
-  /** Restore the displayed 「生长 X.X天」 badge (e.g. after importing an archive) */
+  /** Restore the displayed growth days badge (e.g. after importing an archive) */
   public syncGrowthDays(days: number): void {
     this.simulatedGrowthDays = Number.isFinite(days) ? Math.max(0, days) : 0;
     this.lastGrowthTickMs = performance.now();
     const growthEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-growth');
-    if (growthEl) growthEl.textContent = `${this.simulatedGrowthDays.toFixed(1)}天`;
+    if (growthEl) {
+      growthEl.textContent = this.t.statGrowthUnit(this.simulatedGrowthDays.toFixed(1));
+    }
   }
 
   /** Current displayed simulated growth days (for saving into .aquascape.json) */

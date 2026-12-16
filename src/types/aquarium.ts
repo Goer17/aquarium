@@ -103,6 +103,8 @@ export const TANK_PRESET_LIST: TankSpec[] = [
 
 export type BackdropMode = 'transparent' | 'black' | 'custom';
 
+export type LanguageId = 'zh' | 'en';
+
 export type AppMode = 'scape' | 'view';
 
 export type ToolMode = 'select' | 'move' | 'rotate' | 'scale' | 'shovel' | 'glue' | 'delete';
@@ -650,6 +652,8 @@ export interface IFaunaModule {
 }
 
 export interface IUIModule {
+  getLanguage?(): LanguageId;
+  setLanguage?(lang: LanguageId): void;
   syncStats?(stats: AppRuntimeStats): void;
   setAppMode?(mode: AppMode): void;
   setToolMode?(tool: ToolMode): void;
