@@ -11,12 +11,17 @@ export interface PhysicsBodyRecord {
   baseMass: number;
   scale: THREE.Vector3;
   localComOffset: THREE.Vector3;
+  uprightInSoil: boolean;
+  soilEmbedDepth: number;
+  needsVisualSync: boolean;
   isDragging: boolean;
   isGlued: boolean;
   isPinned: boolean;
 }
 
 const _tmpQuat = new THREE.Quaternion();
+const _tmpQuat2 = new THREE.Quaternion();
+const _tmpEuler = new THREE.Euler();
 const _tmpVec = new THREE.Vector3();
 
 export class PhysicsManager {
@@ -257,15 +262,20 @@ export class PhysicsManager {
 
       const groundY = getHeightAt(meshPos.x, meshPos.z);
       if (rec.isPinned) {
-        // Keep showcase/pinned rocks seated smoothly if terrain rises above their base
-        if (groundY > meshPos.y + 0.02) {
-          meshPos.y = groundY - 0.02;
+        // Keep showcase/pinned/planted rocks & trees seated smoothly if terrain rises above their base
+        const targetEmbed = rec.uprightInSoil
+          ? rec.soilEmbedDepth * Math.min(1.25, rec.scale.y)
+          : 0.02;
+        if (groundY > meshPos.y + targetEmbed + 0.02) {
+          meshPos.y = Math.max(0.02, groundY - targetEmbed);
           this.setMeshTransformToBody(rec, meshPos, this.getBodyQuaternion(rec, _tmpQuat));
+          rec.needsVisualSync = true;
         }
       } else {
         if (groundY > meshPos.y) {
           meshPos.y = groundY + 0.01;
           this.setMeshTransformToBody(rec, meshPos, this.getBodyQuaternion(rec, _tmpQuat));
+          rec.needsVisualSync = true;
         }
         rec.body.wakeUp();
       }
@@ -285,13 +295,18 @@ export class PhysicsManager {
     scale: THREE.Vector3;
     isGlued: boolean;
     skipDropPhysics: boolean;
+    uprightInSoil?: boolean;
+    soilEmbedDepth?: number;
   }): PhysicsBodyRecord {
     this.removeBody(params.uid);
 
+    const uprightInSoil = Boolean(params.uprightInSoil);
+    const soilEmbedDepth = params.soilEmbedDepth ?? 0.055;
     const isKinematic = params.isGlued || params.skipDropPhysics;
+    const comRatio = uprightInSoil ? 0.06 : 0.36;
     const localComOffset = new THREE.Vector3(
       0,
-      Math.max(0.04, params.unscaledHeight * 0.36 * params.scale.y),
+      Math.max(0.025, params.unscaledHeight * comRatio * params.scale.y),
       0
     );
 
@@ -300,11 +315,18 @@ export class PhysicsManager {
       type: isKinematic ? CANNON.Body.KINEMATIC : CANNON.Body.DYNAMIC,
       material: this.hardscapePhysMat,
       linearDamping: THREE.MathUtils.lerp(0.55, 0.82, this.waterFilledRatio),
-      angularDamping: THREE.MathUtils.lerp(0.78, 0.90, this.waterFilledRatio),
+      angularDamping: uprightInSoil
+        ? 0.94
+        : THREE.MathUtils.lerp(0.78, 0.90, this.waterFilledRatio),
       allowSleep: true,
       sleepSpeedLimit: 0.08,
       sleepTimeLimit: 0.35,
     });
+
+    if (uprightInSoil) {
+      // Heavily stabilize pitch & roll so upright trees/stones fall vertically without tipping onto their side
+      body.angularFactor.set(0.12, 0.5, 0.12);
+    }
 
     if (params.isGlued) {
       // Glued accents track their parent surface rigidly and must NOT push their parent dynamic body!
@@ -321,6 +343,9 @@ export class PhysicsManager {
       baseMass: Math.max(0.25, params.mass),
       scale: params.scale.clone(),
       localComOffset,
+      uprightInSoil,
+      soilEmbedDepth,
+      needsVisualSync: false,
       isDragging: false,
       isGlued: params.isGlued,
       isPinned: params.skipDropPhysics,
@@ -433,7 +458,8 @@ export class PhysicsManager {
 
     if (newScale && !newScale.equals(rec.scale)) {
       rec.scale.copy(newScale);
-      rec.localComOffset.set(0, Math.max(0.04, rec.unscaledHeight * 0.36 * newScale.y), 0);
+      const comRatio = rec.uprightInSoil ? 0.06 : 0.36;
+      rec.localComOffset.set(0, Math.max(0.025, rec.unscaledHeight * comRatio * newScale.y), 0);
       this.populateCompoundShapes(rec.body, rec.baseColliderBoxes, rec.scale, rec.localComOffset);
     }
 
@@ -474,13 +500,18 @@ export class PhysicsManager {
       const groundY = getSubstrateHeightAt ? getSubstrateHeightAt(basePos.x, basePos.z) : 0.35;
 
       // If user released the item elevated above the substrate, let cannon-es settle/stack it naturally!
-      // If user embedded/tilted it directly into the substrate bed, preserve their intentional aquascape angle.
-      if (basePos.y > groundY + 0.08) {
+      // If user embedded/tilted it directly into the substrate bed (e.g. Rotate gizmo), preserve their intentional angle.
+      if (basePos.y > groundY + 0.10) {
         rec.isPinned = false;
         rec.body.type = CANNON.Body.DYNAMIC;
         rec.body.mass = rec.baseMass;
         rec.body.linearDamping = 0.65;
-        rec.body.angularDamping = 0.85;
+        rec.body.angularDamping = rec.uprightInSoil ? 0.94 : 0.85;
+        if (rec.uprightInSoil) {
+          rec.body.angularFactor.set(0.12, 0.5, 0.12);
+        } else {
+          rec.body.angularFactor.set(1, 1, 1);
+        }
         rec.body.velocity.set(0, 0, 0);
         rec.body.angularVelocity.set(0, 0, 0);
         rec.body.updateMassProperties();
@@ -515,9 +546,10 @@ export class PhysicsManager {
   }
 
   /**
-   * Steps cannon-es physics world smoothly and clamps any stray body safely inside tank bounds.
+   * Steps cannon-es physics world smoothly, auto-plants falling uprightInSoil items upon touching soil,
+   * and clamps any stray body safely inside tank bounds.
    */
-  public step(dt: number): void {
+  public step(dt: number, getSubstrateHeightAt?: (x: number, z: number) => number): void {
     const clampedDt = Math.min(Math.max(dt, 0.001), 0.05);
     this.world.step(1 / 60, clampedDt, 4);
 
@@ -528,6 +560,8 @@ export class PhysicsManager {
       if (rec.body.type !== CANNON.Body.DYNAMIC || rec.body.sleepState === CANNON.Body.SLEEPING) {
         continue;
       }
+
+      rec.needsVisualSync = true;
 
       let clamped = false;
       if (rec.body.position.x < -halfW) {
@@ -553,6 +587,37 @@ export class PhysicsManager {
         rec.body.velocity.y = 0;
         clamped = true;
       }
+
+      if (rec.uprightInSoil) {
+        // Keep upright keel alignment during mid-air drop and auto-plant roots into soil on contact!
+        this.getBodyQuaternion(rec, _tmpQuat);
+        _tmpEuler.setFromQuaternion(_tmpQuat, 'YXZ');
+        _tmpQuat2.setFromEuler(_tmpEuler.set(0, _tmpEuler.y, 0, 'YXZ'));
+
+        if (getSubstrateHeightAt) {
+          const basePos = this.getBodyBasePosition(rec, _tmpVec);
+          const groundY = getSubstrateHeightAt(basePos.x, basePos.z);
+          if (basePos.y <= groundY + 0.035 && rec.body.velocity.y <= 0.25) {
+            const embed = rec.soilEmbedDepth * Math.min(1.25, rec.scale.y);
+            basePos.y = Math.max(0.02, groundY - embed);
+            _tmpQuat.slerp(_tmpQuat2, 0.92);
+            this.setMeshTransformToBody(rec, basePos, _tmpQuat);
+            rec.isPinned = true;
+            rec.body.type = CANNON.Body.KINEMATIC;
+            rec.body.mass = 0;
+            rec.body.velocity.set(0, 0, 0);
+            rec.body.angularVelocity.set(0, 0, 0);
+            rec.body.updateMassProperties();
+            rec.needsVisualSync = true;
+            continue;
+          }
+        }
+
+        // Gentle mid-air keel self-righting so slope/ledge grazes never flip upright trees sideways
+        _tmpQuat.slerp(_tmpQuat2, Math.min(1.0, clampedDt * 9.0));
+        rec.body.quaternion.set(_tmpQuat.x, _tmpQuat.y, _tmpQuat.z, _tmpQuat.w);
+      }
+
       if (clamped) {
         rec.body.updateAABB();
       }

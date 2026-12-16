@@ -196,6 +196,10 @@ export interface HardscapeAssetDef {
   sizeClass?: 'small' | 'medium' | 'large' | 'xl';
   /** True if small enough to be bonded onto another rock/wood with aquascape glue */
   canGlue?: boolean;
+  /** True if this asset plants/stands upright directly in the substrate soil on placement */
+  uprightInSoil?: boolean;
+  /** Depth (world units) its base sinks into substrate when planted upright */
+  soilEmbedDepth?: number;
   previewColor?: string;
   accentColor?: string;
   seed?: number;
@@ -654,6 +658,7 @@ export interface IFaunaModule {
 export interface IUIModule {
   getLanguage?(): LanguageId;
   setLanguage?(lang: LanguageId): void;
+  getOccupiedRightPx?(): number;
   syncStats?(stats: AppRuntimeStats): void;
   setAppMode?(mode: AppMode): void;
   setToolMode?(tool: ToolMode): void;

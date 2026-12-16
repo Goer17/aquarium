@@ -264,7 +264,10 @@ export class HardscapeManager implements IHardscapeModule {
 
     const groundY = this.substrate.getHeightAt(spawnPos.x, spawnPos.z);
     const isGlued = Boolean(options?.glueAnchor);
-    const skipDrop = Boolean(options?.skipDropPhysics) || isGlued;
+    const uprightInSoil = Boolean(builtInProto?.spec.uprightInSoil);
+    const soilEmbedDepth = builtInProto?.spec.soilEmbedDepth ?? 0.055;
+    const scaledEmbed = soilEmbedDepth * Math.min(1.25, scaleVec.y);
+    let skipDrop = Boolean(options?.skipDropPhysics) || isGlued;
 
     if (isGlued && options?.glueAnchor) {
       const resolved = this.glue.resolveAnchorWorld(
@@ -279,11 +282,31 @@ export class HardscapeManager implements IHardscapeModule {
     } else if (skipDrop) {
       // Showcase or restored undo state: seat naturally on or slightly embedded in substrate
       if (spawnPos.y < 0.04) {
-        spawnPos.y = Math.max(0.04, groundY - 0.03);
+        spawnPos.y = Math.max(0.02, groundY - (uprightInSoil ? scaledEmbed : 0.03));
+      }
+    } else if (uprightInSoil) {
+      // Check if an existing hardscape rock/wood sits directly underneath (spawnPos.x, spawnPos.z)
+      const underlyingTopY = this.findUnderlyingHardscapeTopY(spawnPos.x, spawnPos.z, groundY);
+      const isStackingOnHardscape =
+        underlyingTopY !== null && position.y > groundY + 0.15;
+      const isExplicitHighAirDrop =
+        underlyingTopY === null && position.y > groundY + 0.65;
+
+      if (isStackingOnHardscape) {
+        // Let upright-stabilized physics settle onto the supporting rock/driftwood
+        spawnPos.y = Math.max(position.y, underlyingTopY + 0.04);
+        spawnPos.y = Math.min(spawnPos.y, this.tankSpec.height * 1.15);
+      } else if (isExplicitHighAirDrop) {
+        // Explicit high mid-air drop: fall vertically with keel stabilization & auto-plant on soil impact
+        spawnPos.y = Math.min(spawnPos.y, this.tankSpec.height * 1.15);
+      } else {
+        // Direct soil insertion (canvas click or quickDropHardscape): plant roots firmly upright in aqua soil!
+        spawnPos.y = Math.max(0.02, groundY - scaledEmbed);
+        skipDrop = true;
       }
     } else {
-      // Interactive user drop: release slightly above surface so cannon-es drops & settles realistically
-      spawnPos.y = Math.max(spawnPos.y, groundY + 0.24);
+      // Loose rubble / flat stones / hollow logs: drop slightly above surface & settle dynamically
+      spawnPos.y = Math.max(spawnPos.y, groundY + 0.22);
       spawnPos.y = Math.min(spawnPos.y, this.tankSpec.height * 1.15);
     }
 
@@ -329,6 +352,8 @@ export class HardscapeManager implements IHardscapeModule {
       scale: scaleVec,
       isGlued,
       skipDropPhysics: skipDrop,
+      uprightInSoil,
+      soilEmbedDepth,
     });
 
     if (isGlued && placed.glueAnchor) {
@@ -565,6 +590,32 @@ export class HardscapeManager implements IHardscapeModule {
     return this.cachedObstacles;
   }
 
+  private findUnderlyingHardscapeTopY(
+    x: number,
+    z: number,
+    groundY: number
+  ): number | null {
+    let highestTop: number | null = null;
+    for (const entry of this.entries.values()) {
+      if (entry.obstacleDirty) {
+        this.recomputeEntryObstacle(entry);
+      }
+      const box = entry.obstacle.boundingBox;
+      if (
+        x >= box.min.x + 0.03 &&
+        x <= box.max.x - 0.03 &&
+        z >= box.min.z + 0.03 &&
+        z <= box.max.z - 0.03 &&
+        box.max.y > groundY + 0.08
+      ) {
+        if (highestTop === null || box.max.y > highestTop) {
+          highestTop = box.max.y;
+        }
+      }
+    }
+    return highestTop;
+  }
+
   private markAllObstaclesDirty(): void {
     for (const entry of this.entries.values()) {
       entry.obstacleDirty = true;
@@ -680,17 +731,22 @@ export class HardscapeManager implements IHardscapeModule {
     );
     this.physics.setWaterLevelRatio(levelRatio);
 
-    // 2. Step cannon-es physics world and sync dynamic rigid bodies back to Three.js meshes
-    this.physics.step(dt);
+    // 2. Step cannon-es physics world and sync dynamic / auto-planted rigid bodies back to Three.js meshes
+    this.physics.step(dt, (x, z) => this.substrate.getHeightAt(x, z));
 
     for (const entry of this.entries.values()) {
       const { placed } = entry;
       if (placed.glueAnchor) continue;
 
       const rec = this.physics.getRecord(placed.uid);
-      if (!rec || rec.isDragging || rec.body.type !== CANNON.Body.DYNAMIC) continue;
-      if (rec.body.sleepState === CANNON.Body.SLEEPING) continue;
+      if (!rec || rec.isDragging) continue;
 
+      const isActiveDynamic =
+        rec.body.type === CANNON.Body.DYNAMIC &&
+        rec.body.sleepState !== CANNON.Body.SLEEPING;
+      if (!isActiveDynamic && !rec.needsVisualSync) continue;
+
+      rec.needsVisualSync = false;
       this.physics.getBodyBasePosition(rec, _tmpVec3);
       this.physics.getBodyQuaternion(rec, _tmpQuat);
 

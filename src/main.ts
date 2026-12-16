@@ -53,8 +53,10 @@ function bootstrap(): void {
     initialMainLight: environment.getMainLightConfig(),
     initialSpotlights: environment.getSpotlights(),
 
-    // System Language (中文 / English)
+    // System Language (中文 / English) & Drawer Camera Left-Shift
     onLanguageChange: (lang) => app.setLanguage(lang, false),
+    onDrawerLayoutChange: (_isOpen, occupiedRightPx) =>
+      app.setDrawerRightInset(occupiedRightPx),
 
     // Top Header & Mode Bar
     onAppModeChange: (mode) => app.setAppMode(mode),

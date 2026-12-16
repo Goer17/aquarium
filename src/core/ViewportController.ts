@@ -1443,9 +1443,15 @@ export class ViewportController {
     if (shouldGlue && hit.hardscapeUid) {
       glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, hit.point, hit.normal) ?? undefined;
       this.spawnGlueBondPulse(hit.point, hit.normal);
+    } else if (hit.surface !== 'hardscape' && assetDef?.uprightInSoil) {
+      // Plant upright soil-insertable items (Moss Tree, upright driftwood, standing stones) directly at substrate height
+      spawnPos.y = hardscape.getSubstrateHeightAt(spawnPos.x, spawnPos.z);
+    } else if (hit.surface === 'hardscape') {
+      // Resting/stacking onto an existing elevated rock or wood
+      spawnPos.y += 0.05;
     } else {
-      // Drop slightly above surface so cannon-es settles naturally onto terrain/rocks
-      spawnPos.y += 0.28;
+      // Loose rubble / flat cobbles settle naturally from a short drop onto terrain
+      spawnPos.y += 0.22;
     }
 
     const randomRotY = Math.random() * Math.PI * 2;

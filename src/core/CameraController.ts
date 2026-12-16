@@ -7,6 +7,11 @@ export class CameraController {
   public readonly controls: OrbitControls;
 
   private currentSpec: TankSpec;
+  private viewportWidth: number;
+  private viewportHeight: number;
+  private targetRightInsetPx = 0;
+  private currentRightInsetPx = 0;
+
   private transitioning = false;
   private transitionElapsed = 0;
   private readonly transitionDuration = 0.72;
@@ -23,6 +28,8 @@ export class CameraController {
   ) {
     this.camera = camera;
     this.currentSpec = initialSpec;
+    this.viewportWidth = Math.max(1, domElement.clientWidth || window.innerWidth);
+    this.viewportHeight = Math.max(1, domElement.clientHeight || window.innerHeight);
 
     this.controls = new OrbitControls(camera, domElement);
     this.controls.enableDamping = true;
@@ -43,6 +50,34 @@ export class CameraController {
     this.applyPreset('iso45', true);
   }
 
+  /**
+   * Smoothly shifts the camera projection frustum leftward when the right-side
+   * drawer is open (`insetPx > 0`) so the 3D aquarium centers inside `[0, w - insetPx]`,
+   * and glides back to full-screen center when collapsed (`insetPx = 0`).
+   */
+  public setRightInsetPx(insetPx: number, immediate = false): void {
+    const clamped = Math.max(0, Math.min(insetPx, this.viewportWidth * 0.6));
+    this.targetRightInsetPx = clamped;
+    if (immediate) {
+      this.currentRightInsetPx = clamped;
+      this.applyViewOffset();
+    }
+  }
+
+  public getRightInsetPx(): number {
+    return this.currentRightInsetPx;
+  }
+
+  private applyViewOffset(): void {
+    const w = Math.max(1, this.viewportWidth);
+    const h = Math.max(1, this.viewportHeight);
+    if (this.currentRightInsetPx > 0.5) {
+      this.camera.setViewOffset(w, h, this.currentRightInsetPx * 0.5, 0, w, h);
+    } else {
+      this.camera.clearViewOffset();
+    }
+  }
+
   public updateBoundsForTank(spec: TankSpec): void {
     this.currentSpec = spec;
     const maxDim = Math.max(spec.width, spec.height, spec.depth);
@@ -50,7 +85,7 @@ export class CameraController {
     this.controls.maxDistance = Math.max(12, maxDim * 4.2);
     this.camera.near = Math.max(0.02, maxDim * 0.004);
     this.camera.far = Math.max(120, maxDim * 22);
-    this.camera.updateProjectionMatrix();
+    this.applyViewOffset();
   }
 
   public setOrbitEnabled(enabled: boolean): void {
@@ -67,10 +102,13 @@ export class CameraController {
 
     const vFovRad = THREE.MathUtils.degToRad(this.camera.fov);
     const aspect = Math.max(0.6, this.camera.aspect || 1.6);
-    const hFovRad = 2 * Math.atan(Math.tan(vFovRad / 2) * aspect);
-
-    // Account for right UI panel occupying ~22% width on desktop so tank centers nicely
-    const effectiveHFov = hFovRad * 0.84;
+    const uncoveredRatio = THREE.MathUtils.clamp(
+      (this.viewportWidth - this.targetRightInsetPx) / Math.max(1, this.viewportWidth),
+      0.48,
+      1.0
+    );
+    const visibleAspect = aspect * uncoveredRatio;
+    const effectiveHFov = 2 * Math.atan(Math.tan(vFovRad / 2) * visibleAspect) * 0.9;
 
     if (preset === 'front') {
       const target = new THREE.Vector3(0, H * 0.47, 0);
@@ -133,11 +171,23 @@ export class CameraController {
   }
 
   public onViewportResize(width: number, height: number): void {
-    this.camera.aspect = Math.max(0.2, width / Math.max(1, height));
-    this.camera.updateProjectionMatrix();
+    this.viewportWidth = Math.max(1, width);
+    this.viewportHeight = Math.max(1, height);
+    this.camera.aspect = Math.max(0.2, this.viewportWidth / this.viewportHeight);
+    this.applyViewOffset();
   }
 
   public update(dt: number): void {
+    const insetDiff = this.targetRightInsetPx - this.currentRightInsetPx;
+    if (Math.abs(insetDiff) > 0.15) {
+      const alpha = 1 - Math.exp(-12 * dt);
+      this.currentRightInsetPx += insetDiff * alpha;
+      if (Math.abs(this.targetRightInsetPx - this.currentRightInsetPx) <= 0.15) {
+        this.currentRightInsetPx = this.targetRightInsetPx;
+      }
+      this.applyViewOffset();
+    }
+
     if (this.transitioning) {
       this.transitionElapsed += dt;
       const t = Math.min(1, this.transitionElapsed / this.transitionDuration);

@@ -91,10 +91,11 @@ export interface AtmosphereSettings {
 }
 
 export interface UICallbacks {
-  // Language Switch
+  // Language & Drawer Layout Sync
   onLanguageChange?: (lang: LanguageId) => void;
+  onDrawerLayoutChange?: (isOpen: boolean, occupiedRightPx: number) => void;
 
-  // Top Header & Mode Bar
+  // Top Islands & Mode Bar
   onAppModeChange?: (mode: AppMode) => void;
   onToggleWater?: (targetFilled?: boolean) => void;
   onTimeAccelerationChange?: (speedMultiplier: number) => void;
@@ -165,6 +166,9 @@ export interface UIManagerOptions extends UICallbacks {
   initialAtmosphere?: Partial<AtmosphereSettings>;
   callbacks?: UICallbacks;
 }
+
+/** Occupied right width (316px drawer + 14px right margin + 6px breathing gap) */
+const DRAWER_OCCUPIED_RIGHT_PX = 336;
 
 /** Convert physical Kelvin temperature (3000K..10000K) to hex RGB */
 export function kelvinToHex(kelvin: number): string {
@@ -259,6 +263,9 @@ export class UIManager implements IUIModule {
   private activeTab: RightDrawerTabId = 'hardscape';
   private drawerCollapsed = false;
   private immersive = false;
+  private openPopover: 'camera' | 'scene' | null = null;
+  private lightAdvOpen = false;
+  private faunaPopExpanded = false;
 
   // Tank & Substrate State
   private activeTankPresetId: TankPresetId;
@@ -323,15 +330,15 @@ export class UIManager implements IUIModule {
   };
 
   // Persistent DOM references
-  private topbarEl!: HTMLElement;
-  private telemetryEl!: HTMLElement;
+  private islandLeftEl!: HTMLElement;
+  private islandRightEl!: HTMLElement;
   private bottomClusterEl!: HTMLElement;
   private subbarSlotEl!: HTMLElement;
   private bottomDockEl!: HTMLElement;
   private rightDrawerEl!: HTMLElement;
-  private drawerHandleBtn!: HTMLButtonElement;
   private tabsNavEl!: HTMLElement;
   private drawerBodyEl!: HTMLElement;
+  private drawerFooterEl!: HTMLElement;
   private immersiveRestoreEl!: HTMLElement;
   private toastStackEl!: HTMLElement;
 
@@ -341,6 +348,8 @@ export class UIManager implements IUIModule {
   private sceneFileInput!: HTMLInputElement;
 
   private boundKeyHandler: (e: KeyboardEvent) => void;
+  private boundOutsidePointerHandler: (e: PointerEvent) => void;
+  private boundResizeHandler: () => void;
 
   constructor(options: UIManagerOptions = {}) {
     if (typeof options.container === 'string') {
@@ -389,14 +398,27 @@ export class UIManager implements IUIModule {
     }
 
     this.buildShell();
-    this.renderTopbar();
-    this.renderTelemetry();
+    this.renderTopIslands();
     this.renderBottomCluster();
     this.renderTabsNav();
     this.renderActiveDrawerTab();
+    this.renderDrawerFooter();
+    this.syncStageLayoutOffset(true);
 
     this.boundKeyHandler = (e: KeyboardEvent) => this.handleGlobalKeyDown(e);
+    this.boundOutsidePointerHandler = (e: PointerEvent) => {
+      if (this.openPopover && !this.islandRightEl.contains(e.target as Node)) {
+        this.openPopover = null;
+        this.renderRightIsland();
+      }
+    };
+    this.boundResizeHandler = () => {
+      this.syncStageLayoutOffset(true);
+    };
+
     window.addEventListener('keydown', this.boundKeyHandler);
+    window.addEventListener('pointerdown', this.boundOutsidePointerHandler, true);
+    window.addEventListener('resize', this.boundResizeHandler);
   }
 
   private get t() {
@@ -453,7 +475,7 @@ export class UIManager implements IUIModule {
 
   private buildShell(): void {
     this.rootEl.innerHTML = '';
-    this.rootEl.classList.remove('aq-drawer-collapsed', 'aq-ui-immersive');
+    this.rootEl.classList.remove('aq-drawer-collapsed', 'aq-ui-immersive', 'aq-mode-view');
 
     // Hidden file upload inputs
     this.backdropFileInput = document.createElement('input');
@@ -497,15 +519,14 @@ export class UIManager implements IUIModule {
       this.gltfFileInput.value = '';
     });
 
-    // 1. Top Header Bar
-    this.topbarEl = document.createElement('header');
-    this.topbarEl.className = 'aq-topbar aq-interactive';
-    this.isolatePanelEvents(this.topbarEl);
+    // 1. Two Minimalist Top Floating Islands
+    this.islandLeftEl = document.createElement('header');
+    this.islandLeftEl.className = 'aq-island-left aq-interactive';
+    this.isolatePanelEvents(this.islandLeftEl);
 
-    // Telemetry Bar
-    this.telemetryEl = document.createElement('div');
-    this.telemetryEl.className = 'aq-telemetry-bar aq-interactive';
-    this.isolatePanelEvents(this.telemetryEl);
+    this.islandRightEl = document.createElement('div');
+    this.islandRightEl.className = 'aq-island-right aq-interactive';
+    this.isolatePanelEvents(this.islandRightEl);
 
     // 2. Bottom Editing Cluster
     this.bottomClusterEl = document.createElement('div');
@@ -522,18 +543,10 @@ export class UIManager implements IUIModule {
     this.bottomDockEl.className = 'aq-bottom-dock';
     this.bottomClusterEl.append(this.subbarSlotEl, this.bottomDockEl);
 
-    // 3. Collapsible Right Panel
+    // 3. Slim Collapsible Right Panel
     this.rightDrawerEl = document.createElement('aside');
     this.rightDrawerEl.className = 'aq-right-drawer aq-interactive';
     this.isolatePanelEvents(this.rightDrawerEl);
-
-    this.drawerHandleBtn = document.createElement('button');
-    this.drawerHandleBtn.type = 'button';
-    this.drawerHandleBtn.className = 'aq-drawer-handle';
-    this.updateDrawerHandleDOM();
-    this.drawerHandleBtn.addEventListener('click', () => {
-      this.setDrawerCollapsed(!this.drawerCollapsed);
-    });
 
     this.tabsNavEl = document.createElement('nav');
     this.tabsNavEl.className = 'aq-tabs-nav';
@@ -541,7 +554,10 @@ export class UIManager implements IUIModule {
     this.drawerBodyEl = document.createElement('div');
     this.drawerBodyEl.className = 'aq-drawer-body aq-scroll';
 
-    this.rightDrawerEl.append(this.drawerHandleBtn, this.tabsNavEl, this.drawerBodyEl);
+    this.drawerFooterEl = document.createElement('div');
+    this.drawerFooterEl.className = 'aq-drawer-footer';
+
+    this.rightDrawerEl.append(this.tabsNavEl, this.drawerBodyEl, this.drawerFooterEl);
 
     // 4. Immersive Restore Pill
     this.immersiveRestoreEl = document.createElement('div');
@@ -557,8 +573,8 @@ export class UIManager implements IUIModule {
       this.backdropFileInput,
       this.gltfFileInput,
       this.sceneFileInput,
-      this.topbarEl,
-      this.telemetryEl,
+      this.islandLeftEl,
+      this.islandRightEl,
       this.bottomClusterEl,
       this.rightDrawerEl,
       this.immersiveRestoreEl,
@@ -566,10 +582,31 @@ export class UIManager implements IUIModule {
     );
   }
 
-  private updateDrawerHandleDOM(): void {
-    if (!this.drawerHandleBtn) return;
-    this.drawerHandleBtn.title = this.t.drawerHandleTip;
-    this.drawerHandleBtn.innerHTML = `${UI_ICONS.chevronRight}<span class="aq-drawer-handle-text">${escapeHtml(this.t.drawerHandle)}</span>`;
+  /**
+   * Occupied right pixel width of the open library drawer (0 when collapsed, immersive, or narrow viewport).
+   */
+  public getOccupiedRightPx(): number {
+    if (this.drawerCollapsed || this.immersive) return 0;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    if (vw <= 900) return 0;
+    return DRAWER_OCCUPIED_RIGHT_PX;
+  }
+
+  public isDrawerOpen(): boolean {
+    return !this.drawerCollapsed && !this.immersive;
+  }
+
+  private syncStageLayoutOffset(notify = true): void {
+    const occupiedPx = this.getOccupiedRightPx();
+    const offsetX = -Math.round(occupiedPx * 0.5);
+    this.rootEl.style.setProperty('--aq-stage-offset-x', `${offsetX}px`);
+
+    const drawerBtn = this.islandRightEl?.querySelector<HTMLElement>('#aq-drawer-toggle-btn');
+    drawerBtn?.classList.toggle('active', !this.drawerCollapsed);
+
+    if (notify) {
+      this.cb.onDrawerLayoutChange?.(this.isDrawerOpen(), occupiedPx);
+    }
   }
 
   private renderImmersiveRestoreBtn(): void {
@@ -587,6 +624,11 @@ export class UIManager implements IUIModule {
 
   private handleGlobalKeyDown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {
+      if (this.openPopover) {
+        this.openPopover = null;
+        this.renderRightIsland();
+        return;
+      }
       if (this.immersive) {
         this.setImmersive(false);
         return;
@@ -612,8 +654,13 @@ export class UIManager implements IUIModule {
   }
 
   /* ==========================================================================
-   * 1. TOP HEADER & TELEMETRY RENDERING
+   * 1. MINIMALIST TOP FLOATING ISLANDS (Left: Brand/Mode/Water · Right: 4 Pills)
    * ======================================================================== */
+
+  private renderTopIslands(): void {
+    this.renderLeftIsland();
+    this.renderRightIsland();
+  }
 
   private getWaterStatusLabel(pctRound: number): string {
     const t = this.t;
@@ -626,116 +673,38 @@ export class UIManager implements IUIModule {
         : t.waterFill;
   }
 
-  private renderTopbar(): void {
+  private renderLeftIsland(): void {
     const t = this.t;
-    const waterPctRound = Math.round(this.waterPercent);
-    const waterLabel = this.getWaterStatusLabel(waterPctRound);
+    const pct = Math.max(0, Math.min(100, Math.round(this.waterPercent)));
+    const waterLabel = this.getWaterStatusLabel(pct);
+    const isTransitioning = pct > 3 && pct < 97;
 
-    const speedClass =
-      this.timeSpeed >= 15 ? 'speed-20x' : this.timeSpeed >= 2 ? 'speed-5x' : '';
-    const activeSpeedNorm = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
-
-    this.topbarEl.innerHTML = `
-      <!-- Brand -->
-      <div class="aq-brand-group">
-        <div class="aq-brand-logo">${UI_ICONS.brandLogo}</div>
-        <div class="aq-brand-title-wrap">
-          <div class="aq-brand-title">${escapeHtml(t.brandTitle)}</div>
-          <div class="aq-brand-sub">${escapeHtml(t.brandSub)}</div>
-        </div>
+    this.islandLeftEl.innerHTML = `
+      <div class="aq-brand-mini" title="${escapeHtml(t.brandTitle)}">
+        <span class="aq-brand-icon">${UI_ICONS.brandLogo}</span>
+        <span class="aq-brand-name">${escapeHtml(t.brandShort)}</span>
       </div>
 
-      <!-- Center Controls: Mode Switch + Water Fill + Time Accel + Camera Presets -->
-      <div class="aq-topbar-center">
-        <!-- Segmented Mode Switch -->
-        <div class="aq-segmented" role="tablist" aria-label="${escapeHtml(t.modeAria)}">
-          <button type="button" class="aq-seg-btn ${this.appMode === 'scape' ? 'active' : ''}" data-app-mode="scape" title="${escapeHtml(t.scapeModeTip)}">
-            ${UI_ICONS.scapeMode}
-            <span>${escapeHtml(t.scapeMode)}</span>
-          </button>
-          <button type="button" class="aq-seg-btn ${this.appMode === 'view' ? 'active' : ''}" data-app-mode="view" title="${escapeHtml(t.viewModeTip)}">
-            ${UI_ICONS.viewMode}
-            <span>${escapeHtml(t.viewMode)}</span>
-          </button>
-        </div>
-
-        <!-- One-Click Water Fill / Drain -->
-        <button type="button" class="aq-btn aq-water-btn" id="aq-btn-water-toggle" title="${escapeHtml(t.waterBtnTip)}">
-          <div class="aq-water-fill-bg" id="aq-water-fill-bg" style="height: ${Math.max(0, Math.min(100, waterPctRound))}%"></div>
-          <span class="aq-water-btn-content">
-            ${this.waterFilled ? UI_ICONS.waterDrain : UI_ICONS.waterDrop}
-            <span id="aq-water-btn-label">${escapeHtml(waterLabel)}</span>
-            <span class="aq-water-pct" id="aq-water-btn-pct">${waterPctRound}%</span>
-          </span>
+      <div class="aq-segmented" role="tablist" aria-label="${escapeHtml(t.modeAria)}">
+        <button type="button" class="aq-seg-btn ${this.appMode === 'scape' ? 'active' : ''}" data-app-mode="scape" title="${escapeHtml(t.scapeModeTip)}">
+          <span>${escapeHtml(t.scapeMode)}</span>
         </button>
-
-        <!-- Time Acceleration Growth Switch -->
-        <div class="aq-time-group ${speedClass}" id="aq-time-group" title="${escapeHtml(t.timeTip)}">
-          <span class="aq-leaf-indicator">${UI_ICONS.leafPulse}</span>
-          <span class="aq-time-label">${escapeHtml(t.timeLabel)}</span>
-          <button type="button" class="aq-speed-btn ${activeSpeedNorm === 0 ? 'active' : ''}" data-speed="0">${escapeHtml(t.timeOff)}</button>
-          <button type="button" class="aq-speed-btn ${activeSpeedNorm === 5 ? 'active' : ''}" data-speed="5">5x</button>
-          <button type="button" class="aq-speed-btn ${activeSpeedNorm === 20 ? 'active' : ''}" data-speed="20">20x</button>
-        </div>
-
-        <!-- Camera Presets -->
-        <div class="aq-cam-group" aria-label="${escapeHtml(t.camAria)}">
-          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'front' ? 'active' : ''}" data-cam="front" title="${escapeHtml(t.camFrontTip)}">
-            ${UI_ICONS.camFront}<span>${escapeHtml(t.camFront)}</span>
-          </button>
-          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'top' ? 'active' : ''}" data-cam="top" title="${escapeHtml(t.camTopTip)}">
-            ${UI_ICONS.camTop}<span>${escapeHtml(t.camTop)}</span>
-          </button>
-          <button type="button" class="aq-cam-btn ${this.cameraPreset === 'iso45' ? 'active' : ''}" data-cam="iso45" title="${escapeHtml(t.camIsoTip)}">
-            ${UI_ICONS.camIso}<span>${escapeHtml(t.camIso)}</span>
-          </button>
-        </div>
+        <button type="button" class="aq-seg-btn ${this.appMode === 'view' ? 'active' : ''}" data-app-mode="view" title="${escapeHtml(t.viewModeTip)}">
+          <span>${escapeHtml(t.viewMode)}</span>
+        </button>
       </div>
 
-      <!-- Right Quick Actions + Language Switcher -->
-      <div class="aq-topbar-right">
-        <button type="button" class="aq-btn primary" id="aq-btn-showcase" title="${escapeHtml(t.showcaseTip)}">
-          ${UI_ICONS.sparkles}
-          <span>${escapeHtml(t.showcase)}</span>
-        </button>
-        <button type="button" class="aq-btn danger-ghost" id="aq-btn-reset" title="${escapeHtml(t.resetTip)}">
-          ${UI_ICONS.resetTrash}
-          <span>${escapeHtml(t.reset)}</span>
-        </button>
-        <div class="aq-divider-v"></div>
-        <button type="button" class="aq-btn aqua" id="aq-btn-export-scene" title="${escapeHtml(t.saveArchiveTip)}">
-          ${UI_ICONS.download}
-          <span>${escapeHtml(t.saveArchive)}</span>
-        </button>
-        <button type="button" class="aq-btn" id="aq-btn-import-scene" title="${escapeHtml(t.importArchiveTip)}">
-          ${UI_ICONS.folderOpen}
-          <span>${escapeHtml(t.importArchive)}</span>
-        </button>
-        <div class="aq-divider-v"></div>
-        <button type="button" class="aq-btn" id="aq-btn-immersive" title="${escapeHtml(t.immersiveTip)}">
-          ${UI_ICONS.fullscreen}
-          <span>${escapeHtml(t.immersive)}</span>
-        </button>
-        <div class="aq-lang-pill" id="aq-top-lang-switch" title="${escapeHtml(t.langSwitchTip)}">
-          ${UI_ICONS.globe}
-          <button type="button" class="aq-lang-btn ${this.lang === 'zh' ? 'active' : ''}" data-top-lang="zh">中</button>
-          <button type="button" class="aq-lang-btn ${this.lang === 'en' ? 'active' : ''}" data-top-lang="en">EN</button>
-        </div>
-      </div>
+      <button type="button" class="aq-btn aq-water-btn" id="aq-btn-water-toggle" title="${escapeHtml(t.waterBtnTip)}">
+        <div class="aq-water-fill-bg" id="aq-water-fill-bg" style="height: ${pct}%"></div>
+        <span class="aq-water-btn-content">
+          ${this.waterFilled ? UI_ICONS.waterDrain : UI_ICONS.waterDrop}
+          <span id="aq-water-btn-label">${escapeHtml(waterLabel)}</span>
+          <span class="aq-water-pct ${isTransitioning ? '' : 'aq-hidden'}" id="aq-water-btn-pct">${pct}%</span>
+        </span>
+      </button>
     `;
 
-    // Bind Language Switcher
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-top-lang]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextLang = btn.dataset.topLang as LanguageId;
-        if (nextLang && nextLang !== this.lang) {
-          this.handleUserLanguageSelect(nextLang);
-        }
-      });
-    });
-
-    // Bind Mode Switch
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-app-mode]').forEach((btn) => {
+    this.islandLeftEl.querySelectorAll<HTMLButtonElement>('[data-app-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.appMode as AppMode;
         if (mode && mode !== this.appMode) {
@@ -745,61 +714,196 @@ export class UIManager implements IUIModule {
       });
     });
 
-    // Bind Water Fill / Drain
-    this.topbarEl.querySelector('#aq-btn-water-toggle')?.addEventListener('click', () => {
+    this.islandLeftEl.querySelector('#aq-btn-water-toggle')?.addEventListener('click', () => {
       const next = !this.waterFilled;
       this.waterFilled = next;
       this.cb.onToggleWater?.(next);
       this.updateWaterButtonDOM();
     });
+  }
 
-    // Bind Time Acceleration
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const spd = Number(btn.dataset.speed ?? 0);
-        this.setTimeAcceleration(spd);
-        this.cb.onTimeAccelerationChange?.(spd);
-        if (spd > 0) {
-          this.showToast(this.t.toastSpeedOn(spd), 'success');
+  private renderRightIsland(): void {
+    const t = this.t;
+    const normSpeed = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
+    const speedClass = normSpeed === 20 ? 'speed-20x' : normSpeed === 5 ? 'speed-5x' : '';
+    const growthText = normSpeed > 0 ? `${normSpeed}x` : t.timeLabel;
+    const showDays = normSpeed > 0 || this.simulatedGrowthDays >= 0.1;
+    const daysText =
+      this.lang === 'en'
+        ? `${this.simulatedGrowthDays.toFixed(1)}d`
+        : `${this.simulatedGrowthDays.toFixed(1)}天`;
+
+    const fps = Math.max(0, Math.round(this.stats.fps || 60));
+    const tankSpec = TANK_PRESETS[this.activeTankPresetId] ?? TANK_PRESETS['80'];
+    const tankShort = getTankPresetDisplay(tankSpec, this.lang).shortBadge;
+
+    this.islandRightEl.innerHTML = `
+      <!-- 1. Camera & Immersive Popover -->
+      <div class="aq-popover-wrap">
+        <button type="button" class="aq-btn ghost ${this.openPopover === 'camera' ? 'active' : ''}" id="aq-cam-menu-btn" title="${escapeHtml(t.camMenuTip)}">
+          ${UI_ICONS.cameraView}
+          <span>${escapeHtml(t.camMenuLabel)}</span>
+          <span class="aq-chevron-mini">${UI_ICONS.chevronDown}</span>
+        </button>
+        ${
+          this.openPopover === 'camera'
+            ? `<div class="aq-popover-menu" role="menu">
+                <button type="button" class="aq-menu-item ${this.cameraPreset === 'front' ? 'active' : ''}" data-cam="front">
+                  <span class="aq-menu-item-left">${UI_ICONS.camFront}<span>${escapeHtml(t.camFront)}</span></span>
+                  ${this.cameraPreset === 'front' ? UI_ICONS.check : ''}
+                </button>
+                <button type="button" class="aq-menu-item ${this.cameraPreset === 'top' ? 'active' : ''}" data-cam="top">
+                  <span class="aq-menu-item-left">${UI_ICONS.camTop}<span>${escapeHtml(t.camTop)}</span></span>
+                  ${this.cameraPreset === 'top' ? UI_ICONS.check : ''}
+                </button>
+                <button type="button" class="aq-menu-item ${this.cameraPreset === 'iso45' ? 'active' : ''}" data-cam="iso45">
+                  <span class="aq-menu-item-left">${UI_ICONS.camIso}<span>${escapeHtml(t.camIso)}</span></span>
+                  ${this.cameraPreset === 'iso45' ? UI_ICONS.check : ''}
+                </button>
+                <div class="aq-menu-sep"></div>
+                <button type="button" class="aq-menu-item" id="aq-btn-immersive" title="${escapeHtml(t.immersiveTip)}">
+                  <span class="aq-menu-item-left">${UI_ICONS.fullscreen}<span>${escapeHtml(t.immersive)}</span></span>
+                </button>
+              </div>`
+            : ''
         }
-      });
+      </div>
+
+      <!-- 2. Growth Speed Cycling Button (Off -> 5x -> 20x) -->
+      <button type="button" class="aq-btn ghost aq-growth-btn ${speedClass}" id="aq-growth-cycle-btn" title="${escapeHtml(t.timeTip)}">
+        ${UI_ICONS.leafPulse}
+        <span id="aq-growth-btn-label">${escapeHtml(growthText)}</span>
+        <span class="aq-growth-day-tag ${showDays ? '' : 'aq-hidden'}" id="aq-growth-btn-days">${escapeHtml(daysText)}</span>
+      </button>
+
+      <!-- 3. Scene Menu (⋯) Popover -->
+      <div class="aq-popover-wrap">
+        <button type="button" class="aq-btn ghost ${this.openPopover === 'scene' ? 'active' : ''}" id="aq-scene-menu-btn" title="${escapeHtml(t.sceneMenuTip)}">
+          ${UI_ICONS.dotsMenu}
+          <span>${escapeHtml(t.sceneMenuLabel)}</span>
+        </button>
+        ${
+          this.openPopover === 'scene'
+            ? `<div class="aq-popover-menu wide" role="menu">
+                <button type="button" class="aq-menu-item" id="aq-btn-showcase" title="${escapeHtml(t.showcaseTip)}">
+                  <span class="aq-menu-item-left">${UI_ICONS.sparkles}<span>${escapeHtml(t.showcase)}</span></span>
+                </button>
+                <button type="button" class="aq-menu-item" id="aq-btn-export-scene" title="${escapeHtml(t.saveArchiveTip)}">
+                  <span class="aq-menu-item-left">${UI_ICONS.download}<span>${escapeHtml(t.saveArchive)}</span></span>
+                </button>
+                <button type="button" class="aq-menu-item" id="aq-btn-import-scene" title="${escapeHtml(t.importArchiveTip)}">
+                  <span class="aq-menu-item-left">${UI_ICONS.folderOpen}<span>${escapeHtml(t.importArchive)}</span></span>
+                </button>
+                <button type="button" class="aq-menu-item danger" id="aq-btn-reset" title="${escapeHtml(t.resetTip)}">
+                  <span class="aq-menu-item-left">${UI_ICONS.resetTrash}<span>${escapeHtml(t.reset)}</span></span>
+                </button>
+                <div class="aq-menu-sep"></div>
+                <div class="aq-menu-row" id="aq-top-lang-switch">
+                  <span>${escapeHtml(t.menuLangLabel)}</span>
+                  <div class="aq-lang-pill">
+                    <button type="button" class="aq-lang-btn ${this.lang === 'zh' ? 'active' : ''}" data-top-lang="zh">中文</button>
+                    <button type="button" class="aq-lang-btn ${this.lang === 'en' ? 'active' : ''}" data-top-lang="en">EN</button>
+                  </div>
+                </div>
+                <div class="aq-menu-sep"></div>
+                <div class="aq-menu-stats" id="aq-menu-stats-line">
+                  <span id="aq-menu-fps">${fps}</span> FPS · ${escapeHtml(tankShort)} · ${escapeHtml(t.statShortHard)} <span id="aq-menu-hard">${this.stats.hardscapeCount}</span> · ${escapeHtml(t.statShortPlant)} <span id="aq-menu-plant">${this.stats.plantCount}</span> · ${escapeHtml(t.statShortFauna)} <span id="aq-menu-fauna">${this.stats.faunaCount}</span>
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+
+      <div class="aq-divider-v"></div>
+
+      <!-- 4. Library Drawer Toggle -->
+      <button type="button" class="aq-btn ghost ${!this.drawerCollapsed ? 'active' : ''}" id="aq-drawer-toggle-btn" title="${escapeHtml(t.libraryBtnTip)}">
+        ${UI_ICONS.panelSidebar}
+        <span>${escapeHtml(t.libraryBtnLabel)}</span>
+      </button>
+    `;
+
+    // Popover Toggles
+    this.islandRightEl.querySelector('#aq-cam-menu-btn')?.addEventListener('click', () => {
+      this.openPopover = this.openPopover === 'camera' ? null : 'camera';
+      this.renderRightIsland();
     });
 
-    // Bind Camera Presets
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-cam]').forEach((btn) => {
+    this.islandRightEl.querySelector('#aq-scene-menu-btn')?.addEventListener('click', () => {
+      this.openPopover = this.openPopover === 'scene' ? null : 'scene';
+      this.renderRightIsland();
+    });
+
+    // Camera Presets & Immersive inside Camera Popover
+    this.islandRightEl.querySelectorAll<HTMLButtonElement>('[data-cam]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const preset = btn.dataset.cam as CameraPreset;
+        this.openPopover = null;
         this.setCameraPreset(preset);
         this.cb.onCameraPresetChange?.(preset);
       });
     });
 
-    // Bind Quick Actions
-    this.topbarEl.querySelector('#aq-btn-showcase')?.addEventListener('click', () => {
+    this.islandRightEl.querySelector('#aq-btn-immersive')?.addEventListener('click', () => {
+      this.openPopover = null;
+      this.renderRightIsland();
+      this.setImmersive(true);
+    });
+
+    // Growth Speed Cycling (0 -> 5 -> 20 -> 0)
+    this.islandRightEl.querySelector('#aq-growth-cycle-btn')?.addEventListener('click', () => {
+      const nextSpd = normSpeed === 0 ? 5 : normSpeed === 5 ? 20 : 0;
+      this.setTimeAcceleration(nextSpd);
+      this.cb.onTimeAccelerationChange?.(nextSpd);
+      if (nextSpd > 0) {
+        this.showToast(this.t.toastSpeedOn(nextSpd), 'success');
+      }
+    });
+
+    // Scene Menu Actions
+    this.islandRightEl.querySelector('#aq-btn-showcase')?.addEventListener('click', () => {
+      this.openPopover = null;
+      this.renderRightIsland();
       this.cb.onLoadShowcase?.();
       this.showToast(this.t.toastShowcase, 'success');
     });
 
-    this.topbarEl.querySelector('#aq-btn-reset')?.addEventListener('click', () => {
+    this.islandRightEl.querySelector('#aq-btn-export-scene')?.addEventListener('click', () => {
+      this.openPopover = null;
+      this.renderRightIsland();
+      this.triggerExportScene();
+    });
+
+    this.islandRightEl.querySelector('#aq-btn-import-scene')?.addEventListener('click', () => {
+      this.openPopover = null;
+      this.renderRightIsland();
+      this.openImportSceneDialog();
+    });
+
+    this.islandRightEl.querySelector('#aq-btn-reset')?.addEventListener('click', () => {
+      this.openPopover = null;
       this.simulatedGrowthDays = 0;
       this.faunaCountsBySpecies.clear();
       this.setActiveCatalogItem(null);
       this.cb.onResetTank?.();
-      this.renderTelemetry();
+      this.renderRightIsland();
+      this.renderDrawerFooter();
       if (this.activeTab === 'fauna') this.renderActiveDrawerTab();
       this.showToast(this.t.toastReset, 'warn');
     });
 
-    this.topbarEl.querySelector('#aq-btn-immersive')?.addEventListener('click', () => {
-      this.setImmersive(true);
+    this.islandRightEl.querySelectorAll<HTMLButtonElement>('[data-top-lang]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextLang = btn.dataset.topLang as LanguageId;
+        if (nextLang && nextLang !== this.lang) {
+          this.handleUserLanguageSelect(nextLang);
+        }
+      });
     });
 
-    this.topbarEl.querySelector('#aq-btn-export-scene')?.addEventListener('click', () => {
-      this.triggerExportScene();
-    });
-
-    this.topbarEl.querySelector('#aq-btn-import-scene')?.addEventListener('click', () => {
-      this.openImportSceneDialog();
+    // Right Drawer Toggle
+    this.islandRightEl.querySelector('#aq-drawer-toggle-btn')?.addEventListener('click', () => {
+      this.setDrawerCollapsed(!this.drawerCollapsed);
     });
   }
 
@@ -856,52 +960,41 @@ export class UIManager implements IUIModule {
   }
 
   private updateWaterButtonDOM(): void {
-    const fillBg = this.topbarEl.querySelector<HTMLElement>('#aq-water-fill-bg');
-    const labelEl = this.topbarEl.querySelector<HTMLElement>('#aq-water-btn-label');
-    const pctEl = this.topbarEl.querySelector<HTMLElement>('#aq-water-btn-pct');
+    const fillBg = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-fill-bg');
+    const labelEl = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-btn-label');
+    const pctEl = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-btn-pct');
     const pct = Math.max(0, Math.min(100, Math.round(this.waterPercent)));
+    const isTransitioning = pct > 3 && pct < 97;
 
     if (fillBg) fillBg.style.height = `${pct}%`;
-    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (pctEl) {
+      pctEl.textContent = `${pct}%`;
+      pctEl.classList.toggle('aq-hidden', !isTransitioning);
+    }
     if (labelEl) {
       labelEl.textContent = this.getWaterStatusLabel(pct);
     }
   }
 
-  private renderTelemetry(): void {
+  private renderDrawerFooter(): void {
+    if (!this.drawerFooterEl) return;
     const t = this.t;
     const fps = Math.max(0, Math.round(this.stats.fps || 60));
-    const lowFps = fps < 28;
     const tankSpec = TANK_PRESETS[this.activeTankPresetId] ?? TANK_PRESETS['80'];
-    const tankBadge = getTankPresetDisplay(tankSpec, this.lang).shortBadge;
+    const tankShort = getTankPresetDisplay(tankSpec, this.lang).shortBadge;
 
-    this.telemetryEl.innerHTML = `
-      <span class="aq-stat-chip" title="${escapeHtml(t.statFpsTip)}">
-        <span class="aq-stat-dot ${lowFps ? 'warn' : ''}"></span>
-        <strong id="aq-stat-fps">${fps}</strong> FPS
-      </span>
-      <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip" title="${escapeHtml(t.statTankTip)}">
-        <strong id="aq-stat-tank">${escapeHtml(tankBadge)}</strong>
-      </span>
-      <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">${escapeHtml(t.statHard)} <strong id="aq-stat-hard">${this.stats.hardscapeCount}</strong></span>
-      <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">${escapeHtml(t.statPlant)} <strong id="aq-stat-plant">${this.stats.plantCount}</strong></span>
-      <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">${escapeHtml(t.statFauna)} <strong id="aq-stat-fauna">${this.stats.faunaCount}</strong></span>
-      <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip">${escapeHtml(t.statWater)} <strong id="aq-stat-water">${Math.round(this.waterPercent)}%</strong></span>
-      <span class="aq-stat-sep">·</span>
-      <span class="aq-stat-chip" title="${escapeHtml(t.statGrowthTip)}">${escapeHtml(t.statGrowth)} <strong id="aq-stat-growth">${escapeHtml(t.statGrowthUnit(this.simulatedGrowthDays.toFixed(1)))}</strong></span>
+    this.drawerFooterEl.innerHTML = `
+      <span><span id="aq-stat-fps">${fps}</span> FPS · <span id="aq-stat-tank">${escapeHtml(tankShort)}</span></span>
+      <span>${escapeHtml(t.statShortHard)} <span id="aq-stat-hard">${this.stats.hardscapeCount}</span> · ${escapeHtml(t.statShortPlant)} <span id="aq-stat-plant">${this.stats.plantCount}</span> · ${escapeHtml(t.statShortFauna)} <span id="aq-stat-fauna">${this.stats.faunaCount}</span></span>
     `;
   }
 
   /* ==========================================================================
-   * 2. BOTTOM FLOATING EDITING TOOLBAR & CONTEXTUAL SUB-BARS
+   * 2. MINIMAL BOTTOM EDITING TOOLBAR & SUB-BARS (Hidden in View Mode)
    * ======================================================================== */
 
   private renderBottomCluster(): void {
+    this.rootEl.classList.toggle('aq-mode-view', this.appMode === 'view');
     this.renderSubbar();
     this.renderBottomDock();
   }
@@ -934,9 +1027,9 @@ export class UIManager implements IUIModule {
         </label>
         <div class="aq-divider-v"></div>
         <div class="aq-glue-quick-chips">
-          <button type="button" class="aq-mini-chip" data-slope="front_low_back_high" title="${escapeHtml(t.slopeBackTip)}">${escapeHtml(t.slopeBack)}</button>
-          <button type="button" class="aq-mini-chip" data-slope="island_center" title="${escapeHtml(t.slopeIslandTip)}">${escapeHtml(t.slopeIsland)}</button>
-          <button type="button" class="aq-mini-chip" data-slope="flat" title="${escapeHtml(t.slopeFlatTip)}">${escapeHtml(t.slopeFlat)}</button>
+          <button type="button" class="aq-mini-chip" data-slope="front_low_back_high" title="${escapeHtml(t.slopeBackTip)}">${escapeHtml(t.slopeBackShort)}</button>
+          <button type="button" class="aq-mini-chip" data-slope="island_center" title="${escapeHtml(t.slopeIslandTip)}">${escapeHtml(t.slopeIslandShort)}</button>
+          <button type="button" class="aq-mini-chip" data-slope="flat" title="${escapeHtml(t.slopeFlatTip)}">${escapeHtml(t.slopeFlatShort)}</button>
         </div>
       `;
 
@@ -989,9 +1082,9 @@ export class UIManager implements IUIModule {
       glueBanner.innerHTML = `
         <span class="aq-subbar-label" style="color: var(--aq-aqua-400)">
           ${UI_ICONS.toolGlue}
-          <span>${escapeHtml(t.glueBannerPrompt)}</span>
+          <span>${escapeHtml(t.toolGlue)}</span>
         </span>
-        <span class="aq-glue-selected-pill">${escapeHtml(t.glueActivePrefix)}${escapeHtml(currentName)}</span>
+        <span class="aq-glue-selected-pill">${escapeHtml(currentName)}</span>
         ${
           epiphyteCandidates.length > 0
             ? `<div class="aq-glue-quick-chips">
@@ -1036,7 +1129,7 @@ export class UIManager implements IUIModule {
           : t.placingSingle;
       placeBar.innerHTML = `
         <span class="aq-subbar-label">${escapeHtml(t.placingPrefix)}${escapeHtml(itemLabel)}</span>
-        <span style="font-size:11px; color:var(--aq-text-secondary)">${escapeHtml(modeDesc)} · ${escapeHtml(t.placingHint)}</span>
+        <span style="font-size:11px; color:var(--aq-text-secondary)">${escapeHtml(modeDesc)}</span>
         <button type="button" class="aq-mini-chip" id="aq-cancel-place-btn">${escapeHtml(t.cancelPlace)}</button>
       `;
       placeBar.querySelector('#aq-cancel-place-btn')?.addEventListener('click', () => {
@@ -1054,7 +1147,7 @@ export class UIManager implements IUIModule {
         faunaCatalog: this.faunaCatalog,
       });
       selBar.innerHTML = `
-        <span style="font-size:11.5px; color:var(--aq-text-secondary)">${escapeHtml(t.selectedPrefix)}<strong style="color:var(--aq-emerald-400)">${escapeHtml(localizedSel)}</strong></span>
+        <span style="font-size:11.5px; color:var(--aq-text-secondary)"><strong style="color:var(--aq-emerald-400)">${escapeHtml(localizedSel)}</strong></span>
         <button type="button" class="aq-mini-chip" id="aq-sub-del-sel" style="color:#fda4af; border-color:rgba(251,113,133,0.35)">${escapeHtml(t.toolDelete)}</button>
       `;
       selBar.querySelector('#aq-sub-del-sel')?.addEventListener('click', () => {
@@ -1095,44 +1188,26 @@ export class UIManager implements IUIModule {
 
   private renderBottomDock(): void {
     const t = this.t;
-    if (this.appMode === 'view') {
-      this.bottomDockEl.classList.add('view-minimized');
-      this.bottomDockEl.innerHTML = `
-        <span style="font-size:11.5px; color:var(--aq-aqua-400); display:inline-flex; align-items:center; gap:5px; padding:0 4px;">
-          ${UI_ICONS.viewMode}
-          <span class="aq-view-pill-label">${escapeHtml(t.viewPillLabel)}</span>
-        </span>
-        <button type="button" class="aq-mini-chip" id="aq-back-to-scape-btn">${escapeHtml(t.backToScape)}</button>
-      `;
-      this.bottomDockEl.querySelector('#aq-back-to-scape-btn')?.addEventListener('click', () => {
-        this.setAppMode('scape');
-        this.cb.onAppModeChange?.('scape');
-      });
-      return;
-    }
-
-    this.bottomDockEl.classList.remove('view-minimized');
     const isMoveActive = this.toolMode === 'move' || this.toolMode === 'select';
 
     this.bottomDockEl.innerHTML = `
       <button type="button" class="aq-tool-btn ${isMoveActive ? 'active' : ''}" data-tool="move" title="${escapeHtml(t.toolMoveTip)}">
-        ${UI_ICONS.toolMove}<span>${escapeHtml(t.toolMove)}</span><kbd class="aq-kbd">W</kbd>
+        ${UI_ICONS.toolMove}<span>${escapeHtml(t.toolMove)}</span>
       </button>
       <button type="button" class="aq-tool-btn ${this.toolMode === 'rotate' ? 'active' : ''}" data-tool="rotate" title="${escapeHtml(t.toolRotateTip)}">
-        ${UI_ICONS.toolRotate}<span>${escapeHtml(t.toolRotate)}</span><kbd class="aq-kbd">E</kbd>
+        ${UI_ICONS.toolRotate}<span>${escapeHtml(t.toolRotate)}</span>
       </button>
       <button type="button" class="aq-tool-btn ${this.toolMode === 'scale' ? 'active' : ''}" data-tool="scale" title="${escapeHtml(t.toolScaleTip)}">
-        ${UI_ICONS.toolScale}<span>${escapeHtml(t.toolScale)}</span><kbd class="aq-kbd">R</kbd>
+        ${UI_ICONS.toolScale}<span>${escapeHtml(t.toolScale)}</span>
       </button>
       <button type="button" class="aq-tool-btn ${this.toolMode === 'shovel' ? 'active' : ''}" data-tool="shovel" title="${escapeHtml(t.toolShovelTip)}">
-        ${UI_ICONS.toolShovel}<span>${escapeHtml(t.toolShovel)}</span><kbd class="aq-kbd">S</kbd>
+        ${UI_ICONS.toolShovel}<span>${escapeHtml(t.toolShovel)}</span>
       </button>
       <button type="button" class="aq-tool-btn ${this.toolMode === 'glue' ? 'active' : ''}" data-tool="glue" title="${escapeHtml(t.toolGlueTip)}">
-        ${UI_ICONS.toolGlue}<span>${escapeHtml(t.toolGlue)}</span><kbd class="aq-kbd">G</kbd>
+        ${UI_ICONS.toolGlue}<span>${escapeHtml(t.toolGlue)}</span>
       </button>
-      <div class="aq-divider-v"></div>
       <button type="button" class="aq-tool-btn danger ${this.toolMode === 'delete' ? 'active' : ''}" id="aq-tool-delete" title="${escapeHtml(t.toolDeleteTip)}">
-        ${UI_ICONS.toolDelete}<span>${escapeHtml(t.toolDelete)}</span><kbd class="aq-kbd">Del</kbd>
+        ${UI_ICONS.toolDelete}<span>${escapeHtml(t.toolDelete)}</span>
       </button>
       <div class="aq-divider-v"></div>
       <button type="button" class="aq-tool-btn" id="aq-tool-undo" ${this.stats.canUndo ? '' : 'disabled'} title="${escapeHtml(t.toolUndoTip)}">
@@ -1182,41 +1257,21 @@ export class UIManager implements IUIModule {
   }
 
   /* ==========================================================================
-   * 3. COLLAPSIBLE RIGHT PANEL — 6 CATEGORIZED TABS
+   * 3. SLIM COLLAPSIBLE RIGHT PANEL — 6 CLEAN TABS (No Badge Clutter)
    * ======================================================================== */
 
   private renderTabsNav(): void {
     const t = this.t;
-    const hardCount = this.hardscapeCatalog.length;
-    const plantCount = this.plantCatalog.length;
-    const faunaCount = this.faunaCatalog.length;
-
     const tabs: Array<{
       id: RightDrawerTabId;
       label: string;
       icon: string;
-      badge?: string;
     }> = [
       { id: 'tank', label: t.tabTank, icon: UI_ICONS.tabTank },
       { id: 'substrate', label: t.tabSubstrate, icon: UI_ICONS.tabSubstrate },
-      {
-        id: 'hardscape',
-        label: t.tabHardscape,
-        icon: UI_ICONS.tabHardscape,
-        badge: hardCount > 0 ? `${hardCount}` : undefined,
-      },
-      {
-        id: 'plants',
-        label: t.tabPlants,
-        icon: UI_ICONS.tabPlants,
-        badge: plantCount > 0 ? `${plantCount}` : undefined,
-      },
-      {
-        id: 'fauna',
-        label: t.tabFauna,
-        icon: UI_ICONS.tabFauna,
-        badge: faunaCount > 0 ? `${faunaCount}` : undefined,
-      },
+      { id: 'hardscape', label: t.tabHardscape, icon: UI_ICONS.tabHardscape },
+      { id: 'plants', label: t.tabPlants, icon: UI_ICONS.tabPlants },
+      { id: 'fauna', label: t.tabFauna, icon: UI_ICONS.tabFauna },
       { id: 'lighting', label: t.tabLighting, icon: UI_ICONS.tabLight },
     ];
 
@@ -1224,7 +1279,6 @@ export class UIManager implements IUIModule {
       .map(
         (tab) => `
         <button type="button" class="aq-tab-btn ${this.activeTab === tab.id ? 'active' : ''}" data-tab="${tab.id}">
-          ${tab.badge ? `<span class="aq-tab-badge">${tab.badge}</span>` : ''}
           ${tab.icon}
           <span>${escapeHtml(tab.label)}</span>
         </button>
@@ -1269,34 +1323,18 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 1: 鱼缸 / Tank (语言设置 · 缸体尺寸预设 · 背板设置 · 造景存档)
+   * TAB 1: 鱼缸 / Tank (Compact 5-Size List · 3-Btn Backdrop · Save/Import · Lang)
    * ------------------------------------------------------------------------ */
   private renderTankTab(): void {
     const t = this.t;
-    const customStyle = this.customBackdropThumbUrl
+    const customDotStyle = this.customBackdropThumbUrl
       ? `style="background-image: url('${this.customBackdropThumbUrl}')"`
       : '';
 
     this.drawerBodyEl.innerHTML = `
       <div class="aq-section">
         <div class="aq-section-header">
-          <span class="aq-section-title">${escapeHtml(t.langSectionTitle)}</span>
-          <span class="aq-section-meta">${escapeHtml(t.langSectionMeta)}</span>
-        </div>
-        <div class="aq-preset-grid-2">
-          <button type="button" class="aq-btn ${this.lang === 'zh' ? 'active' : ''}" data-panel-lang="zh">
-            ${UI_ICONS.globe}<span>简体中文</span>
-          </button>
-          <button type="button" class="aq-btn ${this.lang === 'en' ? 'active' : ''}" data-panel-lang="en">
-            ${UI_ICONS.globe}<span>English</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="aq-section">
-        <div class="aq-section-header">
           <span class="aq-section-title">${escapeHtml(t.tankSectionTitle)}</span>
-          <span class="aq-section-meta">${escapeHtml(t.tankSectionMeta)}</span>
         </div>
         <div class="aq-tank-list">
           ${this.tankPresets
@@ -1305,16 +1343,10 @@ export class UIManager implements IUIModule {
               const isActive = spec.id === this.activeTankPresetId;
               const disp = getTankPresetDisplay(spec, this.lang);
               return `
-                <button type="button" class="aq-tank-card ${isActive ? 'active' : ''}" data-tank-id="${spec.id}">
-                  <div class="aq-tank-preview">${renderTankPresetSvg(spec)}</div>
-                  <div class="aq-tank-info">
-                    <div class="aq-tank-name-row">
-                      <span class="aq-tank-name">${escapeHtml(disp.label)}</span>
-                      <span class="aq-tank-vol">≈ ${spec.volumeLiters} L</span>
-                    </div>
-                    <div class="aq-tank-dims">${length} × ${width} × ${height} cm</div>
-                    <div class="aq-tank-desc">${escapeHtml(disp.subtitle)}</div>
-                  </div>
+                <button type="button" class="aq-tank-row ${isActive ? 'active' : ''}" data-tank-id="${spec.id}" title="${escapeHtml(`${disp.subtitle} (≈ ${spec.volumeLiters} L)`)}">
+                  <span class="aq-tank-mini-svg">${renderTankPresetSvg(spec)}</span>
+                  <span class="aq-tank-row-name">${escapeHtml(disp.label)}</span>
+                  <span class="aq-tank-row-dims">${length}×${width}×${height}cm</span>
                 </button>
               `;
             })
@@ -1325,22 +1357,19 @@ export class UIManager implements IUIModule {
       <div class="aq-section">
         <div class="aq-section-header">
           <span class="aq-section-title">${escapeHtml(t.backdropTitle)}</span>
-          <span class="aq-section-meta">${escapeHtml(t.backdropMeta)}</span>
         </div>
         <div class="aq-backdrop-grid">
-          <button type="button" class="aq-backdrop-card ${this.activeBackdrop === 'transparent' ? 'active' : ''}" data-backdrop="transparent">
-            <div class="aq-backdrop-swatch transparent"></div>
-            <span class="aq-backdrop-label">${escapeHtml(t.backdropClear)}</span>
+          <button type="button" class="aq-backdrop-btn ${this.activeBackdrop === 'transparent' ? 'active' : ''}" data-backdrop="transparent">
+            <span class="aq-bd-dot transparent"></span>
+            <span>${escapeHtml(t.backdropClear)}</span>
           </button>
-          <button type="button" class="aq-backdrop-card ${this.activeBackdrop === 'black' ? 'active' : ''}" data-backdrop="black">
-            <div class="aq-backdrop-swatch black"></div>
-            <span class="aq-backdrop-label">${escapeHtml(t.backdropBlack)}</span>
+          <button type="button" class="aq-backdrop-btn ${this.activeBackdrop === 'black' ? 'active' : ''}" data-backdrop="black">
+            <span class="aq-bd-dot black"></span>
+            <span>${escapeHtml(t.backdropBlack)}</span>
           </button>
-          <button type="button" class="aq-backdrop-card ${this.activeBackdrop === 'custom' ? 'active' : ''}" data-backdrop="custom">
-            <div class="aq-backdrop-swatch custom" ${customStyle}>
-              ${this.customBackdropThumbUrl ? '' : UI_ICONS.uploadImage}
-            </div>
-            <span class="aq-backdrop-label">${escapeHtml(t.backdropCustom)}</span>
+          <button type="button" class="aq-backdrop-btn ${this.activeBackdrop === 'custom' ? 'active' : ''}" data-backdrop="custom">
+            <span class="aq-bd-dot custom" ${customDotStyle}></span>
+            <span>${escapeHtml(t.backdropCustom)}</span>
           </button>
         </div>
       </div>
@@ -1349,17 +1378,23 @@ export class UIManager implements IUIModule {
         <div class="aq-section-header">
           <span class="aq-section-title">${escapeHtml(t.archiveTitle)}</span>
         </div>
-        <div class="aq-control-card aq-archive-card">
-          <div class="aq-archive-desc">${escapeHtml(t.archiveDesc)}</div>
-          <div class="aq-preset-grid-2">
-            <button type="button" class="aq-btn aqua" id="aq-tank-export-scene" title="${escapeHtml(t.saveArchiveTip)}">
-              ${UI_ICONS.download}<span>${escapeHtml(t.archiveExportBtn)}</span>
-            </button>
-            <button type="button" class="aq-btn" id="aq-tank-import-scene" title="${escapeHtml(t.importArchiveTip)}">
-              ${UI_ICONS.folderOpen}<span>${escapeHtml(t.archiveImportBtn)}</span>
-            </button>
+        <div class="aq-preset-grid-2">
+          <button type="button" class="aq-btn aqua" id="aq-tank-export-scene" title="${escapeHtml(t.saveArchiveTip)}">
+            ${UI_ICONS.download}<span>${escapeHtml(t.archiveExportBtn)}</span>
+          </button>
+          <button type="button" class="aq-btn" id="aq-tank-import-scene" title="${escapeHtml(t.importArchiveTip)}">
+            ${UI_ICONS.folderOpen}<span>${escapeHtml(t.archiveImportBtn)}</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="aq-section">
+        <div class="aq-control-row-inline" style="padding: 4px 2px;">
+          <span class="aq-section-title">${escapeHtml(t.langSectionTitle)}</span>
+          <div class="aq-lang-pill">
+            <button type="button" class="aq-lang-btn ${this.lang === 'zh' ? 'active' : ''}" data-panel-lang="zh">中文</button>
+            <button type="button" class="aq-lang-btn ${this.lang === 'en' ? 'active' : ''}" data-panel-lang="en">English</button>
           </div>
-          <div class="aq-archive-tip">${escapeHtml(t.archiveTip)}</div>
         </div>
       </div>
     `;
@@ -1380,7 +1415,7 @@ export class UIManager implements IUIModule {
           this.activeTankPresetId = id;
           this.cb.onTankPresetChange?.(id);
           this.renderTankTab();
-          this.renderTelemetry();
+          this.renderDrawerFooter();
           const spec = TANK_PRESETS[id];
           const label = spec ? getTankPresetDisplay(spec, this.lang).label : id;
           this.showToast(this.t.toastTankSwitched(label), 'info');
@@ -1410,7 +1445,7 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 2: 底砂 / Soil (PBR 颗粒底床材质 & 铲子坡度塑形)
+   * TAB 2: 底砂 / Soil (Clean Swatch List · 4-Btn Slope Grid · Shovel)
    * ------------------------------------------------------------------------ */
   private renderSubstrateTab(): void {
     const t = this.t;
@@ -1418,7 +1453,6 @@ export class UIManager implements IUIModule {
       <div class="aq-section">
         <div class="aq-section-header">
           <span class="aq-section-title">${escapeHtml(t.subSectionTitle)}</span>
-          <span class="aq-section-meta">${escapeHtml(t.subSectionMeta(this.substrates.length))}</span>
         </div>
         <div class="aq-substrate-list">
           ${this.substrates
@@ -1426,15 +1460,10 @@ export class UIManager implements IUIModule {
               const active = sub.id === this.activeSubstrateId;
               const disp = getSubstrateDisplay(sub, this.lang);
               return `
-                <button type="button" class="aq-substrate-card ${active ? 'active' : ''}" data-sub-id="${sub.id}">
-                  <div class="aq-substrate-swatch">${renderSubstrateSwatchSvg(sub)}</div>
-                  <div class="aq-tank-info">
-                    <div class="aq-tank-name-row">
-                      <span class="aq-tank-name">${escapeHtml(disp.name)}</span>
-                      ${active ? `<span class="aq-tank-vol">${escapeHtml(t.subActiveBadge)}</span>` : ''}
-                    </div>
-                    <div class="aq-tank-desc" style="white-space:normal; margin-top:3px;">${escapeHtml(disp.description)}</div>
-                  </div>
+                <button type="button" class="aq-substrate-row ${active ? 'active' : ''}" data-sub-id="${sub.id}" title="${escapeHtml(disp.description)}">
+                  <span class="aq-substrate-swatch">${renderSubstrateSwatchSvg(sub)}</span>
+                  <span class="aq-tank-row-name">${escapeHtml(disp.name)}</span>
+                  ${active ? `<span class="aq-fauna-count-badge">${escapeHtml(t.subActiveBadge)}</span>` : ''}
                 </button>
               `;
             })
@@ -1447,10 +1476,10 @@ export class UIManager implements IUIModule {
           <span class="aq-section-title">${escapeHtml(t.slopeSectionTitle)}</span>
         </div>
         <div class="aq-preset-grid-2">
-          <button type="button" class="aq-btn" data-slope-preset="front_low_back_high">${escapeHtml(t.slopeBack)}</button>
-          <button type="button" class="aq-btn" data-slope-preset="island_center">${escapeHtml(t.slopeIslandFull)}</button>
-          <button type="button" class="aq-btn" data-slope-preset="triangle">${escapeHtml(t.slopeTriangle)}</button>
-          <button type="button" class="aq-btn" data-slope-preset="flat">${escapeHtml(t.slopeFlatFull)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="front_low_back_high">${escapeHtml(t.slopeBackShort)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="island_center">${escapeHtml(t.slopeIslandShort)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="triangle">${escapeHtml(t.slopeTriangleShort)}</button>
+          <button type="button" class="aq-btn" data-slope-preset="flat">${escapeHtml(t.slopeFlatShort)}</button>
         </div>
       </div>
 
@@ -1465,25 +1494,27 @@ export class UIManager implements IUIModule {
           </button>
 
           <div class="aq-segmented" style="width:100%; justify-content:space-between">
-            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'raise' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="raise">${escapeHtml(t.shovelRaise)}</button>
-            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'lower' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="lower">${escapeHtml(t.shovelLower)}</button>
-            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'smooth' ? 'active' : ''}" style="flex:1; justify-content:center" data-panel-shovel="smooth">${escapeHtml(t.shovelSmooth)}</button>
+            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'raise' ? 'active' : ''}" style="flex:1" data-panel-shovel="raise">${escapeHtml(t.shovelRaise)}</button>
+            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'lower' ? 'active' : ''}" style="flex:1" data-panel-shovel="lower">${escapeHtml(t.shovelLower)}</button>
+            <button type="button" class="aq-seg-btn ${this.shovelConfig.action === 'smooth' ? 'active' : ''}" style="flex:1" data-panel-shovel="smooth">${escapeHtml(t.shovelSmooth)}</button>
           </div>
 
-          <div class="aq-control-row">
-            <div class="aq-control-label">
-              <span>${escapeHtml(t.shovelRadiusLabel)}</span>
-              <span class="aq-control-val" id="aq-panel-rad-val">${Math.round(this.shovelConfig.radius * 10)} cm</span>
+          <div class="aq-spot-grid-2">
+            <div class="aq-control-row">
+              <div class="aq-control-label">
+                <span>${escapeHtml(t.shovelRadiusLabel)}</span>
+                <span class="aq-control-val" id="aq-panel-rad-val">${Math.round(this.shovelConfig.radius * 10)}cm</span>
+              </div>
+              <input type="range" class="aq-slider" id="aq-panel-rad" min="0.25" max="2.5" step="0.05" value="${this.shovelConfig.radius}" />
             </div>
-            <input type="range" class="aq-slider" id="aq-panel-rad" min="0.25" max="2.5" step="0.05" value="${this.shovelConfig.radius}" />
-          </div>
 
-          <div class="aq-control-row">
-            <div class="aq-control-label">
-              <span>${escapeHtml(t.shovelStrengthLabel)}</span>
-              <span class="aq-control-val" id="aq-panel-str-val">${Math.round(this.shovelConfig.strength * 100)}%</span>
+            <div class="aq-control-row">
+              <div class="aq-control-label">
+                <span>${escapeHtml(t.shovelStrengthLabel)}</span>
+                <span class="aq-control-val" id="aq-panel-str-val">${Math.round(this.shovelConfig.strength * 100)}%</span>
+              </div>
+              <input type="range" class="aq-slider" id="aq-panel-str" min="0.05" max="1.0" step="0.05" value="${this.shovelConfig.strength}" />
             </div>
-            <input type="range" class="aq-slider" id="aq-panel-str" min="0.05" max="1.0" step="0.05" value="${this.shovelConfig.strength}" />
           </div>
         </div>
       </div>
@@ -1533,7 +1564,7 @@ export class UIManager implements IUIModule {
     const radVal = this.drawerBodyEl.querySelector<HTMLElement>('#aq-panel-rad-val');
     radSlider?.addEventListener('input', () => {
       this.shovelConfig.radius = parseFloat(radSlider.value);
-      if (radVal) radVal.textContent = `${Math.round(this.shovelConfig.radius * 10)} cm`;
+      if (radVal) radVal.textContent = `${Math.round(this.shovelConfig.radius * 10)}cm`;
       this.cb.onShovelConfigChange?.({ ...this.shovelConfig });
       this.renderSubbar();
     });
@@ -1549,7 +1580,7 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 3: 硬景 / Scape (30+ 造景石/沉木 + 双语检索 + 自定义 .glb/.gltf 导入)
+   * TAB 3: 硬景 / Scape (1-Line GLTF Import · Horizontal Chips · Clean 2-Col Grid)
    * ------------------------------------------------------------------------ */
   private renderHardscapeTab(): void {
     const t = this.t;
@@ -1564,50 +1595,35 @@ export class UIManager implements IUIModule {
     ];
 
     this.drawerBodyEl.innerHTML = `
-      <!-- Custom GLB / GLTF Upload Card -->
-      <div class="aq-upload-card" id="aq-gltf-upload-card" role="button" tabindex="0" title="${escapeHtml(t.gltfTip)}">
-        <div class="aq-upload-icon">${UI_ICONS.upload3D}</div>
-        <div class="aq-upload-text">
-          <div class="aq-upload-title">${escapeHtml(t.gltfTitle)}</div>
-          <div class="aq-upload-desc">${escapeHtml(t.gltfDesc)}</div>
-        </div>
+      <button type="button" class="aq-upload-row-btn" id="aq-gltf-upload-card" title="${escapeHtml(t.gltfTip)}">
+        ${UI_ICONS.upload3D}
+        <span>${escapeHtml(t.gltfTitle)}</span>
+      </button>
+
+      <div class="aq-search-wrap">
+        <span class="aq-search-icon">${UI_ICONS.search}</span>
+        <input type="text" class="aq-search-input" id="aq-hard-search" placeholder="${escapeHtml(t.hardSearchPlaceholder)}" value="${escapeHtml(this.hardscapeSearch)}" />
+        <button type="button" class="aq-search-clear ${this.hardscapeSearch ? '' : 'aq-hidden'}" id="aq-hard-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
       </div>
 
-      <!-- Search & Filter Controls -->
-      <div class="aq-section">
-        <div class="aq-section-header">
-          <span class="aq-section-title">${escapeHtml(t.hardSectionTitle)}</span>
-          <span class="aq-section-meta" id="aq-hard-count-meta">${escapeHtml(t.hardCountMeta(this.hardscapeCatalog.length))}</span>
-        </div>
-
-        <div class="aq-search-wrap">
-          <span class="aq-search-icon">${UI_ICONS.search}</span>
-          <input type="text" class="aq-search-input" id="aq-hard-search" placeholder="${escapeHtml(t.hardSearchPlaceholder)}" value="${escapeHtml(this.hardscapeSearch)}" />
-          <button type="button" class="aq-search-clear ${this.hardscapeSearch ? '' : 'aq-hidden'}" id="aq-hard-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
-        </div>
-
-        <div class="aq-pills-row" id="aq-hard-pills">
-          ${filters
-            .map((f) => {
-              const label =
-                this.lang === 'en'
-                  ? HARDSCAPE_SUBCATEGORY_EN[f] ?? f
-                  : f === 'all'
-                    ? '全部'
-                    : f;
-              const cnt = this.hardscapeCatalog.filter((it) => matchesHardscapeFilter(it, f)).length;
-              return `
-                <button type="button" class="aq-filter-pill ${this.hardscapeFilter === f ? 'active' : ''}" data-hard-filter="${f}">
-                  <span>${escapeHtml(label)}</span>
-                  <span class="aq-pill-count">${cnt}</span>
-                </button>
-              `;
-            })
-            .join('')}
-        </div>
+      <div class="aq-chips-scroll" id="aq-hard-pills">
+        ${filters
+          .map((f) => {
+            const label =
+              this.lang === 'en'
+                ? HARDSCAPE_SUBCATEGORY_EN[f] ?? f
+                : f === 'all'
+                  ? '全部'
+                  : f;
+            return `
+              <button type="button" class="aq-filter-pill ${this.hardscapeFilter === f ? 'active' : ''}" data-hard-filter="${f}">
+                ${escapeHtml(label)}
+              </button>
+            `;
+          })
+          .join('')}
       </div>
 
-      <!-- Results Grid Slot -->
       <div id="aq-hard-grid-slot"></div>
     `;
 
@@ -1681,20 +1697,15 @@ export class UIManager implements IUIModule {
             const isArmed =
               this.activeCatalogItem?.type === 'hardscape' && this.activeCatalogItem.id === item.id;
             const disp = getHardscapeDisplay(item, this.lang);
-            const sizeText = item.sizeClass
-              ? t.hardSizeLabels[item.sizeClass] ?? item.sizeClass
-              : disp.subcategory;
             return `
               <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-hard-card="${escapeHtml(item.id)}" draggable="true" title="${escapeHtml(disp.description)}">
                 <div class="aq-asset-thumb">
-                  ${item.canGlue ? `<span class="aq-epiphyte-badge">${escapeHtml(t.hardGlueBadge)}</span>` : ''}
+                  ${item.canGlue ? `<span class="aq-glue-tag">${escapeHtml(t.hardGlueBadge)}</span>` : ''}
                   ${renderHardscapePreviewSvg(item)}
                   <button type="button" class="aq-quick-action-mini" data-hard-drop="${escapeHtml(item.id)}" title="${escapeHtml(t.hardQuickDropTip)}">${escapeHtml(t.hardQuickDrop)}</button>
                 </div>
-                <div class="aq-asset-title">${escapeHtml(disp.name)}</div>
-                <div class="aq-asset-sub">
-                  <span>${escapeHtml(disp.subcategory)}</span>
-                  <span>${escapeHtml(sizeText)}</span>
+                <div class="aq-asset-title">
+                  <span style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(disp.name)}</span>
                 </div>
               </div>
             `;
@@ -1777,58 +1788,35 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 4: 水草 / Plants (50+ 水草 · 前景/中景/后景 · 密度笔刷 · 可粘附硬景)
+   * TAB 4: 水草 / Plants (3-Way Segmented · Search · 1-Line Brush · Clean 2-Col Grid)
    * ------------------------------------------------------------------------ */
   private renderPlantsTab(): void {
     const t = this.t;
-    const fgCount = this.plantCatalog.filter((p) => p.category === 'foreground').length;
-    const mgCount = this.plantCatalog.filter((p) => p.category === 'midground').length;
-    const bgCount = this.plantCatalog.filter((p) => p.category === 'background').length;
 
     this.drawerBodyEl.innerHTML = `
-      <div class="aq-section">
-        <div class="aq-section-header">
-          <span class="aq-section-title">${escapeHtml(t.plantSectionTitle)}</span>
-          <span class="aq-section-meta">${escapeHtml(t.speciesCountMeta(this.plantCatalog.length))}</span>
-        </div>
-
-        <!-- Explicit Sub-tabs -->
-        <div class="aq-subtabs" role="tablist">
-          <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'foreground' ? 'active' : ''}" data-plant-cat="foreground">
-            <span>${escapeHtml(t.plantFg)}</span>
-            <span class="aq-subtab-count">${fgCount}</span>
-          </button>
-          <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'midground' ? 'active' : ''}" data-plant-cat="midground">
-            <span>${escapeHtml(t.plantMg)}</span>
-            <span class="aq-subtab-count">${mgCount}</span>
-          </button>
-          <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'background' ? 'active' : ''}" data-plant-cat="background">
-            <span>${escapeHtml(t.plantBg)}</span>
-            <span class="aq-subtab-count">${bgCount}</span>
-          </button>
-        </div>
-
-        <!-- Search Input -->
-        <div class="aq-search-wrap">
-          <span class="aq-search-icon">${UI_ICONS.search}</span>
-          <input type="text" class="aq-search-input" id="aq-plant-search" placeholder="${escapeHtml(t.plantSearchPlaceholder)}" value="${escapeHtml(this.plantSearch)}" />
-          <button type="button" class="aq-search-clear ${this.plantSearch ? '' : 'aq-hidden'}" id="aq-plant-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
-        </div>
-
-        <!-- Density Brush & Epiphyte Glue Controls -->
-        <div class="aq-control-row-inline" style="gap:5px; flex-wrap:wrap;">
-          <div class="aq-segmented" style="flex:1">
-            <button type="button" class="aq-seg-btn ${!this.plantBrush.multiClump ? 'active' : ''}" style="flex:1; justify-content:center" data-plant-density="single" title="${escapeHtml(t.plantSingleTip)}">${escapeHtml(t.plantSingle)}</button>
-            <button type="button" class="aq-seg-btn ${this.plantBrush.multiClump ? 'active' : ''}" style="flex:1; justify-content:center" data-plant-density="multi" title="${escapeHtml(t.plantMultiTip)}">${escapeHtml(t.plantMulti(this.plantBrush.clumpCount))}</button>
-          </div>
-          <button type="button" class="aq-btn ${this.toolMode === 'glue' ? 'active' : ''}" id="aq-plant-glue-toggle" title="${escapeHtml(t.plantGlueBtnTip)}">
-            ${UI_ICONS.toolGlue}
-            <span>${escapeHtml(t.plantGlueBtn)}</span>
-          </button>
-        </div>
+      <div class="aq-subtabs" role="tablist">
+        <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'foreground' ? 'active' : ''}" data-plant-cat="foreground">${escapeHtml(t.plantFg)}</button>
+        <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'midground' ? 'active' : ''}" data-plant-cat="midground">${escapeHtml(t.plantMg)}</button>
+        <button type="button" class="aq-subtab-btn ${this.plantSubTab === 'background' ? 'active' : ''}" data-plant-cat="background">${escapeHtml(t.plantBg)}</button>
       </div>
 
-      <!-- Plant Cards Slot -->
+      <div class="aq-search-wrap">
+        <span class="aq-search-icon">${UI_ICONS.search}</span>
+        <input type="text" class="aq-search-input" id="aq-plant-search" placeholder="${escapeHtml(t.plantSearchPlaceholder)}" value="${escapeHtml(this.plantSearch)}" />
+        <button type="button" class="aq-search-clear ${this.plantSearch ? '' : 'aq-hidden'}" id="aq-plant-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
+      </div>
+
+      <div class="aq-control-row-inline" style="gap:5px;">
+        <div class="aq-segmented" style="flex:1">
+          <button type="button" class="aq-seg-btn ${!this.plantBrush.multiClump ? 'active' : ''}" style="flex:1" data-plant-density="single" title="${escapeHtml(t.plantSingleTip)}">${escapeHtml(t.plantSingle)}</button>
+          <button type="button" class="aq-seg-btn ${this.plantBrush.multiClump ? 'active' : ''}" style="flex:1" data-plant-density="multi" title="${escapeHtml(t.plantMultiTip)}">${escapeHtml(t.plantMulti(this.plantBrush.clumpCount))}</button>
+        </div>
+        <button type="button" class="aq-btn ${this.toolMode === 'glue' ? 'active' : ''}" id="aq-plant-glue-toggle" title="${escapeHtml(t.plantGlueBtnTip)}">
+          ${UI_ICONS.toolGlue}
+          <span>${escapeHtml(t.plantGlueBtn)}</span>
+        </button>
+      </div>
+
       <div id="aq-plant-grid-slot"></div>
     `;
 
@@ -1932,11 +1920,12 @@ export class UIManager implements IUIModule {
             const lightText = plant.lightDemand ? t.lightDemand[plant.lightDemand] ?? '' : '';
             const dotCol = plant.highLightColor || plant.matureColor || plant.baseColor;
             const disp = getPlantDisplay(plant, this.lang);
+            const tip = `${disp.tooltip} · ${t.plantHeight(heightCm)}${lightText ? ` · ${lightText}` : ''}`;
 
             return `
-              <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-plant-card="${escapeHtml(plant.id)}" draggable="true" title="${escapeHtml(disp.tooltip)}">
+              <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-plant-card="${escapeHtml(plant.id)}" draggable="true" title="${escapeHtml(tip)}">
                 <div class="aq-asset-thumb">
-                  ${isEpiphyte ? `<span class="aq-epiphyte-badge">${escapeHtml(t.epiphyteBadge)}</span>` : ''}
+                  ${isEpiphyte ? `<span class="aq-glue-tag">${escapeHtml(t.epiphyteBadge)}</span>` : ''}
                   ${renderPlantPreviewSvg(plant)}
                   ${
                     isEpiphyte
@@ -1944,13 +1933,9 @@ export class UIManager implements IUIModule {
                       : ''
                   }
                 </div>
-                <div class="aq-asset-title" style="display:flex; align-items:center; justify-content:space-between; gap:4px;">
+                <div class="aq-asset-title">
                   <span style="overflow:hidden; text-overflow:ellipsis;">${escapeHtml(disp.name)}</span>
-                  <span style="width:8px; height:8px; border-radius:50%; background:${dotCol}; flex-shrink:0; border:1px solid rgba(255,255,255,0.3)"></span>
-                </div>
-                <div class="aq-asset-sub">
-                  <span>${escapeHtml(t.plantHeight(heightCm))}</span>
-                  <span>${escapeHtml(lightText)}</span>
+                  <span style="width:7px; height:7px; border-radius:50%; background:${dotCol}; flex-shrink:0; border:1px solid rgba(255,255,255,0.28)"></span>
                 </div>
               </div>
             `;
@@ -2035,7 +2020,7 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 5: 生物 / Fauna (60+ 观赏鱼、虾类、蟹螺奇趣 · 双语检索 + 7 分类过滤)
+   * TAB 5: 生物 / Fauna (Horizontal Chips · Compact Summary · Clean 1-Row Items)
    * ------------------------------------------------------------------------ */
   private renderFaunaTab(): void {
     const t = this.t;
@@ -2059,41 +2044,26 @@ export class UIManager implements IUIModule {
           : ''
       }
 
-      <!-- Active Population Box -->
-      <div class="aq-population-box" id="aq-fauna-pop-slot"></div>
+      <div id="aq-fauna-pop-slot"></div>
 
-      <!-- Search & 60+ Sub-category Filter Pills -->
-      <div class="aq-section">
-        <div class="aq-section-header">
-          <span class="aq-section-title">${escapeHtml(t.faunaSectionTitle)}</span>
-          <span class="aq-section-meta">${escapeHtml(t.speciesCountMeta(this.faunaCatalog.length))}</span>
-        </div>
-
-        <div class="aq-search-wrap">
-          <span class="aq-search-icon">${UI_ICONS.search}</span>
-          <input type="text" class="aq-search-input" id="aq-fauna-search" placeholder="${escapeHtml(t.faunaSearchPlaceholder)}" value="${escapeHtml(this.faunaSearch)}" />
-          <button type="button" class="aq-search-clear ${this.faunaSearch ? '' : 'aq-hidden'}" id="aq-fauna-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
-        </div>
-
-        <div class="aq-pills-row">
-          ${subFilters
-            .map((sf) => {
-              const cnt =
-                sf.id === 'all'
-                  ? this.faunaCatalog.length
-                  : this.faunaCatalog.filter((sp) => classifyFaunaSubgroup(sp) === sf.id).length;
-              return `
-                <button type="button" class="aq-filter-pill ${this.faunaSubFilter === sf.id ? 'active' : ''}" data-fauna-filter="${sf.id}">
-                  <span>${escapeHtml(sf.label)}</span>
-                  <span class="aq-pill-count">${cnt}</span>
-                </button>
-              `;
-            })
-            .join('')}
-        </div>
+      <div class="aq-search-wrap">
+        <span class="aq-search-icon">${UI_ICONS.search}</span>
+        <input type="text" class="aq-search-input" id="aq-fauna-search" placeholder="${escapeHtml(t.faunaSearchPlaceholder)}" value="${escapeHtml(this.faunaSearch)}" />
+        <button type="button" class="aq-search-clear ${this.faunaSearch ? '' : 'aq-hidden'}" id="aq-fauna-search-clear" title="${escapeHtml(t.clearSearchTip)}">×</button>
       </div>
 
-      <!-- Fauna Species List Slot -->
+      <div class="aq-chips-scroll">
+        ${subFilters
+          .map(
+            (sf) => `
+              <button type="button" class="aq-filter-pill ${this.faunaSubFilter === sf.id ? 'active' : ''}" data-fauna-filter="${sf.id}">
+                ${escapeHtml(sf.label)}
+              </button>
+            `
+          )
+          .join('')}
+      </div>
+
       <div id="aq-fauna-list-slot"></div>
     `;
 
@@ -2162,40 +2132,47 @@ export class UIManager implements IUIModule {
     const totalCount = Math.max(this.stats.faunaCount, trackedSum);
 
     popSlot.innerHTML = `
-      <div class="aq-section-header">
-        <span class="aq-section-title">${escapeHtml(t.faunaPopTitle(totalCount))}</span>
-        <button type="button" class="aq-mini-chip" id="aq-clear-fauna-btn" ${totalCount === 0 ? 'disabled style="opacity:0.4;cursor:not-allowed"' : 'style="color:#fda4af;border-color:rgba(251,113,133,0.3)"'}>${escapeHtml(t.faunaClearBtn)}</button>
-      </div>
-      ${
-        activeEntries.length > 0
-          ? `<div class="aq-pop-chips">
-              ${activeEntries
-                .map(
-                  (e) => `
-                  <span class="aq-pop-chip">
-                    <span>${escapeHtml(e.name)} ×${e.count}</span>
-                    ${
-                      this.cb.onRemoveFaunaSpecies
-                        ? `<button type="button" class="aq-pop-remove" data-remove-sp="${escapeHtml(e.id)}" title="${escapeHtml(t.faunaRemoveSpTip)}">×</button>`
-                        : ''
-                    }
-                  </span>
-                `
-                )
-                .join('')}
-            </div>`
-          : `<div style="font-size:11px; color:var(--aq-text-muted)">${escapeHtml(
-              totalCount > 0 ? t.faunaActiveSummary(totalCount) : t.faunaEmptyPopHint
-            )}</div>`
-      }
+      <details class="aq-pop-details" id="aq-pop-details-el" ${this.faunaPopExpanded ? 'open' : ''}>
+        <summary class="aq-pop-summary">
+          <span>${escapeHtml(t.faunaPopTitle(totalCount))} ${activeEntries.length > 0 ? '▾' : ''}</span>
+          <button type="button" class="aq-mini-chip" id="aq-clear-fauna-btn" ${totalCount === 0 ? 'disabled style="opacity:0.35;cursor:not-allowed"' : 'style="color:#fda4af;border-color:rgba(251,113,133,0.3)"'}>${escapeHtml(t.faunaClearBtn)}</button>
+        </summary>
+        ${
+          activeEntries.length > 0
+            ? `<div class="aq-pop-chips">
+                ${activeEntries
+                  .map(
+                    (e) => `
+                    <span class="aq-pop-chip">
+                      <span>${escapeHtml(e.name)} ×${e.count}</span>
+                      ${
+                        this.cb.onRemoveFaunaSpecies
+                          ? `<button type="button" class="aq-pop-remove" data-remove-sp="${escapeHtml(e.id)}" title="${escapeHtml(t.faunaRemoveSpTip)}">×</button>`
+                          : ''
+                      }
+                    </span>
+                  `
+                  )
+                  .join('')}
+              </div>`
+            : ''
+        }
+      </details>
     `;
 
-    popSlot.querySelector('#aq-clear-fauna-btn')?.addEventListener('click', () => {
+    const detailsEl = popSlot.querySelector<HTMLDetailsElement>('#aq-pop-details-el');
+    detailsEl?.addEventListener('toggle', () => {
+      this.faunaPopExpanded = detailsEl.open;
+    });
+
+    popSlot.querySelector<HTMLButtonElement>('#aq-clear-fauna-btn')?.addEventListener('click', (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
       if (totalCount === 0) return;
       this.faunaCountsBySpecies.clear();
       this.stats.faunaCount = 0;
       this.cb.onClearFauna?.();
-      this.renderTelemetry();
+      this.renderDrawerFooter();
       this.renderFaunaPopulationBox();
       this.renderFaunaListOnly();
       this.showToast(this.t.toastFaunaCleared, 'info');
@@ -2240,32 +2217,21 @@ export class UIManager implements IUIModule {
           .map((sp) => {
             const disp = getFaunaDisplay(sp, this.lang);
             const curCount = this.faunaCountsBySpecies.get(sp.id) ?? 0;
-            const batchLabel = sp.category === 'fish' ? t.faunaSpawn5Fish : t.faunaSpawn5Other;
+            const firstTag = disp.habitTags[0] ?? '';
 
             return `
-              <div class="aq-fauna-card" title="${escapeHtml(disp.tooltip)}">
-                <div class="aq-fauna-top">
-                  <div class="aq-fauna-thumb">${renderFaunaPreviewSvg(sp)}</div>
-                  <div class="aq-fauna-info">
-                    <div class="aq-fauna-title-row">
-                      <span class="aq-fauna-name">${escapeHtml(disp.name)}</span>
-                      ${curCount > 0 ? `<span class="aq-fauna-count-badge">${escapeHtml(t.faunaInTankBadge(curCount))}</span>` : `<span class="aq-section-meta">~${(sp.bodyLength * 10).toFixed(1)}cm</span>`}
-                    </div>
-                    <div class="aq-habit-tags">
-                      ${disp.habitTags
-                        .slice(0, 3)
-                        .map((tag) => `<span class="aq-habit-tag">${escapeHtml(tag)}</span>`)
-                        .join('')}
-                    </div>
+              <div class="aq-fauna-row" title="${escapeHtml(`${disp.tooltip}${disp.habitTags.length ? ` · ${disp.habitTags.join(' / ')}` : ''}`)}">
+                <div class="aq-fauna-thumb">${renderFaunaPreviewSvg(sp)}</div>
+                <div class="aq-fauna-meta">
+                  <div class="aq-fauna-name-line">
+                    <span class="aq-fauna-name">${escapeHtml(disp.name)}</span>
+                    ${curCount > 0 ? `<span class="aq-fauna-count-badge">${escapeHtml(t.faunaInTankBadge(curCount))}</span>` : ''}
                   </div>
+                  ${firstTag ? `<span class="aq-fauna-subtag">${escapeHtml(firstTag)}</span>` : ''}
                 </div>
-                <div class="aq-fauna-actions">
-                  <button type="button" class="aq-btn" data-spawn-id="${escapeHtml(sp.id)}" data-spawn-cnt="1">
-                    ${UI_ICONS.plus}<span>${escapeHtml(t.faunaSpawn1)}</span>
-                  </button>
-                  <button type="button" class="aq-btn primary" data-spawn-id="${escapeHtml(sp.id)}" data-spawn-cnt="5">
-                    ${UI_ICONS.plus}<span>${escapeHtml(batchLabel)}</span>
-                  </button>
+                <div class="aq-fauna-btns">
+                  <button type="button" class="aq-spawn-pill" data-spawn-id="${escapeHtml(sp.id)}" data-spawn-cnt="1">${escapeHtml(t.faunaSpawn1)}</button>
+                  <button type="button" class="aq-spawn-pill batch" data-spawn-id="${escapeHtml(sp.id)}" data-spawn-cnt="5">${escapeHtml(t.faunaSpawn5Fish)}</button>
                 </div>
               </div>
             `;
@@ -2288,7 +2254,7 @@ export class UIManager implements IUIModule {
   }
 
   /* --------------------------------------------------------------------------
-   * TAB 6: 灯光与环境 / Lights (水草主灯 WRGB · 多射灯扩展 · 焦散/丁达尔/水流)
+   * TAB 6: 灯光 / Lights (Clean Main WRGB + Collapsible <details> Optics + Spotlights)
    * ------------------------------------------------------------------------ */
   private renderLightingTab(): void {
     const t = this.t;
@@ -2297,7 +2263,6 @@ export class UIManager implements IUIModule {
     const halfD = Number((tankSpec.depth * 0.48).toFixed(2));
 
     this.drawerBodyEl.innerHTML = `
-      <!-- 1. Main WRGB Fixture -->
       <div class="aq-section">
         <div class="aq-section-header">
           <span class="aq-section-title">${escapeHtml(t.mainLightTitle)}</span>
@@ -2308,20 +2273,11 @@ export class UIManager implements IUIModule {
         </div>
 
         <div class="aq-control-card">
-          <!-- Quick Lighting Presets -->
           <div class="aq-preset-grid-2">
             <button type="button" class="aq-btn" data-light-preset="noon">${escapeHtml(t.presetNoon)}</button>
             <button type="button" class="aq-btn" data-light-preset="wrgb">${escapeHtml(t.presetWrgb)}</button>
             <button type="button" class="aq-btn" data-light-preset="sunset">${escapeHtml(t.presetSunset)}</button>
             <button type="button" class="aq-btn" data-light-preset="night">${escapeHtml(t.presetNight)}</button>
-          </div>
-
-          <div class="aq-control-row">
-            <div class="aq-control-label">
-              <span>${escapeHtml(t.mlHeight)}</span>
-              <span class="aq-control-val" id="aq-ml-height-val">${Math.round(this.mainLight.fixtureHeight * 10)} cm</span>
-            </div>
-            <input type="range" class="aq-slider" id="aq-ml-height" min="0.25" max="2.5" step="0.05" value="${this.mainLight.fixtureHeight}" />
           </div>
 
           <div class="aq-control-row">
@@ -2335,31 +2291,63 @@ export class UIManager implements IUIModule {
           <div class="aq-control-row">
             <div class="aq-control-label">
               <span>${escapeHtml(t.mlKelvin)}</span>
-              <span class="aq-control-val" id="aq-ml-kelvin-val">${Math.round(this.mainLight.colorTempK)}K</span>
+              <span style="display:inline-flex; align-items:center; gap:6px;">
+                <span class="aq-control-val" id="aq-ml-kelvin-val">${Math.round(this.mainLight.colorTempK)}K</span>
+                <input type="color" class="aq-color-input" id="aq-ml-color" value="${this.mainLight.colorHex}" title="${escapeHtml(t.mlTint)}" />
+              </span>
             </div>
             <input type="range" class="aq-slider kelvin-track" id="aq-ml-kelvin" min="3000" max="10000" step="100" value="${this.mainLight.colorTempK}" />
           </div>
 
-          <div class="aq-control-row-inline">
-            <span class="aq-control-label">${escapeHtml(t.mlTint)}</span>
-            <label class="aq-color-picker-wrap">
-              <input type="color" class="aq-color-input" id="aq-ml-color" value="${this.mainLight.colorHex}" />
-              <span class="aq-color-hex" id="aq-ml-color-hex">${escapeHtml(this.mainLight.colorHex)}</span>
-            </label>
-          </div>
+          <!-- Collapsible Advanced Fixture & Water Optics -->
+          <details class="aq-adv-details" id="aq-light-adv-details" ${this.lightAdvOpen ? 'open' : ''}>
+            <summary class="aq-adv-summary">${escapeHtml(t.advOpticsTitle)}</summary>
+            <div class="aq-adv-body">
+              <div class="aq-control-row">
+                <div class="aq-control-label">
+                  <span>${escapeHtml(t.mlHeight)}</span>
+                  <span class="aq-control-val" id="aq-ml-height-val">${Math.round(this.mainLight.fixtureHeight * 10)} cm</span>
+                </div>
+                <input type="range" class="aq-slider" id="aq-ml-height" min="0.25" max="2.5" step="0.05" value="${this.mainLight.fixtureHeight}" />
+              </div>
+
+              <div class="aq-control-row">
+                <div class="aq-control-label">
+                  <span>${escapeHtml(t.atmCaustics)}</span>
+                  <span class="aq-control-val" id="aq-atm-caustics-val">${Math.round(this.atmosphere.causticsIntensity * 100)}%</span>
+                </div>
+                <input type="range" class="aq-slider" id="aq-atm-caustics" min="0" max="1.8" step="0.05" value="${this.atmosphere.causticsIntensity}" />
+              </div>
+
+              <div class="aq-control-row">
+                <div class="aq-control-label">
+                  <span>${escapeHtml(t.atmTyndall)}</span>
+                  <span class="aq-control-val" id="aq-atm-tyndall-val">${Math.round(this.atmosphere.tyndallIntensity * 100)}%</span>
+                </div>
+                <input type="range" class="aq-slider" id="aq-atm-tyndall" min="0" max="1.8" step="0.05" value="${this.atmosphere.tyndallIntensity}" />
+              </div>
+
+              <div class="aq-control-row">
+                <div class="aq-control-label">
+                  <span>${escapeHtml(t.atmFlow)}</span>
+                  <span class="aq-control-val" id="aq-atm-flow-val">${Math.round(this.atmosphere.flowStrength * 100)}%</span>
+                </div>
+                <input type="range" class="aq-slider" id="aq-atm-flow" min="0" max="2.0" step="0.05" value="${this.atmosphere.flowStrength}" />
+              </div>
+            </div>
+          </details>
         </div>
       </div>
 
-      <!-- 2. Multi-Spotlight Expansion -->
       <div class="aq-section">
         <div class="aq-section-header">
           <span class="aq-section-title">${escapeHtml(t.spotSectionTitle(this.spotlights.length))}</span>
-          <button type="button" class="aq-btn aqua" id="aq-add-spotlight-btn" style="padding:4px 9px; font-size:11.5px;">
+          <button type="button" class="aq-btn aqua" id="aq-add-spotlight-btn" style="padding:3.5px 8px; font-size:11px;">
             ${UI_ICONS.plus}<span>${escapeHtml(t.addSpotBtn)}</span>
           </button>
         </div>
 
-        <div id="aq-spotlights-list" style="display:flex; flex-direction:column; gap:8px;">
+        <div id="aq-spotlights-list" style="display:flex; flex-direction:column; gap:7px;">
           ${
             this.spotlights.length === 0
               ? `<div class="aq-empty-state">${escapeHtml(t.spotEmpty)}</div>`
@@ -2372,7 +2360,7 @@ export class UIManager implements IUIModule {
                       <div class="aq-spotlight-card" data-spot-card="${escapeHtml(sp.id)}">
                         <div class="aq-spotlight-header">
                           <span class="aq-spotlight-title">
-                            <span class="aq-spot-dot" style="background:${sp.colorHex}; color:${sp.colorHex}"></span>
+                            <input type="color" class="aq-color-input" data-spot-col="${escapeHtml(sp.id)}" value="${sp.colorHex}" title="${escapeHtml(t.spotColor)}" />
                             <span>${escapeHtml(spotTitle)}</span>
                           </span>
                           <div style="display:inline-flex; align-items:center; gap:6px;">
@@ -2384,44 +2372,38 @@ export class UIManager implements IUIModule {
                           </div>
                         </div>
 
-                        <div class="aq-control-row">
-                          <div class="aq-control-label">
-                            <span>${escapeHtml(t.spotAimX)}</span>
-                            <span class="aq-control-val" data-spot-tx-val="${escapeHtml(sp.id)}">${(tx * 10).toFixed(0)} cm</span>
+                        <div class="aq-spot-grid-2">
+                          <div class="aq-control-row">
+                            <div class="aq-control-label">
+                              <span>${escapeHtml(t.spotAimX)}</span>
+                              <span class="aq-control-val" data-spot-tx-val="${escapeHtml(sp.id)}">${(tx * 10).toFixed(0)}cm</span>
+                            </div>
+                            <input type="range" class="aq-slider" data-spot-tx="${escapeHtml(sp.id)}" min="${-halfW}" max="${halfW}" step="0.05" value="${tx}" />
                           </div>
-                          <input type="range" class="aq-slider" data-spot-tx="${escapeHtml(sp.id)}" min="${-halfW}" max="${halfW}" step="0.05" value="${tx}" />
-                        </div>
 
-                        <div class="aq-control-row">
-                          <div class="aq-control-label">
-                            <span>${escapeHtml(t.spotAimZ)}</span>
-                            <span class="aq-control-val" data-spot-tz-val="${escapeHtml(sp.id)}">${(tz * 10).toFixed(0)} cm</span>
+                          <div class="aq-control-row">
+                            <div class="aq-control-label">
+                              <span>${escapeHtml(t.spotAimZ)}</span>
+                              <span class="aq-control-val" data-spot-tz-val="${escapeHtml(sp.id)}">${(tz * 10).toFixed(0)}cm</span>
+                            </div>
+                            <input type="range" class="aq-slider" data-spot-tz="${escapeHtml(sp.id)}" min="${-halfD}" max="${halfD}" step="0.05" value="${tz}" />
                           </div>
-                          <input type="range" class="aq-slider" data-spot-tz="${escapeHtml(sp.id)}" min="${-halfD}" max="${halfD}" step="0.05" value="${tz}" />
-                        </div>
 
-                        <div class="aq-control-row">
-                          <div class="aq-control-label">
-                            <span>${escapeHtml(t.spotCone)}</span>
-                            <span class="aq-control-val" data-spot-cone-val="${escapeHtml(sp.id)}">${Math.round(sp.coneAngleDeg)}°</span>
+                          <div class="aq-control-row">
+                            <div class="aq-control-label">
+                              <span>${escapeHtml(t.spotCone)}</span>
+                              <span class="aq-control-val" data-spot-cone-val="${escapeHtml(sp.id)}">${Math.round(sp.coneAngleDeg)}°</span>
+                            </div>
+                            <input type="range" class="aq-slider" data-spot-cone="${escapeHtml(sp.id)}" min="12" max="65" step="1" value="${sp.coneAngleDeg}" />
                           </div>
-                          <input type="range" class="aq-slider" data-spot-cone="${escapeHtml(sp.id)}" min="12" max="65" step="1" value="${sp.coneAngleDeg}" />
-                        </div>
 
-                        <div class="aq-control-row">
-                          <div class="aq-control-label">
-                            <span>${escapeHtml(t.spotIntensity)}</span>
-                            <span class="aq-control-val" data-spot-int-val="${escapeHtml(sp.id)}">${sp.intensity.toFixed(2)}</span>
+                          <div class="aq-control-row">
+                            <div class="aq-control-label">
+                              <span>${escapeHtml(t.spotIntensity)}</span>
+                              <span class="aq-control-val" data-spot-int-val="${escapeHtml(sp.id)}">${sp.intensity.toFixed(1)}</span>
+                            </div>
+                            <input type="range" class="aq-slider" data-spot-int="${escapeHtml(sp.id)}" min="0.1" max="4.0" step="0.05" value="${sp.intensity}" />
                           </div>
-                          <input type="range" class="aq-slider" data-spot-int="${escapeHtml(sp.id)}" min="0.1" max="4.0" step="0.05" value="${sp.intensity}" />
-                        </div>
-
-                        <div class="aq-control-row-inline">
-                          <span class="aq-control-label">${escapeHtml(t.spotColor)}</span>
-                          <label class="aq-color-picker-wrap">
-                            <input type="color" class="aq-color-input" data-spot-col="${escapeHtml(sp.id)}" value="${sp.colorHex}" />
-                            <span class="aq-color-hex" data-spot-col-hex="${escapeHtml(sp.id)}">${escapeHtml(sp.colorHex)}</span>
-                          </label>
                         </div>
                       </div>
                     `;
@@ -2430,41 +2412,13 @@ export class UIManager implements IUIModule {
           }
         </div>
       </div>
-
-      <!-- 3. Water & Optical Atmosphere -->
-      <div class="aq-section">
-        <div class="aq-section-header">
-          <span class="aq-section-title">${escapeHtml(t.atmTitle)}</span>
-        </div>
-        <div class="aq-control-card">
-          <div class="aq-control-row">
-            <div class="aq-control-label">
-              <span>${escapeHtml(t.atmCaustics)}</span>
-              <span class="aq-control-val" id="aq-atm-caustics-val">${Math.round(this.atmosphere.causticsIntensity * 100)}%</span>
-            </div>
-            <input type="range" class="aq-slider" id="aq-atm-caustics" min="0" max="1.8" step="0.05" value="${this.atmosphere.causticsIntensity}" />
-          </div>
-
-          <div class="aq-control-row">
-            <div class="aq-control-label">
-              <span>${escapeHtml(t.atmTyndall)}</span>
-              <span class="aq-control-val" id="aq-atm-tyndall-val">${Math.round(this.atmosphere.tyndallIntensity * 100)}%</span>
-            </div>
-            <input type="range" class="aq-slider" id="aq-atm-tyndall" min="0" max="1.8" step="0.05" value="${this.atmosphere.tyndallIntensity}" />
-          </div>
-
-          <div class="aq-control-row">
-            <div class="aq-control-label">
-              <span>${escapeHtml(t.atmFlow)}</span>
-              <span class="aq-control-val" id="aq-atm-flow-val">${Math.round(this.atmosphere.flowStrength * 100)}%</span>
-            </div>
-            <input type="range" class="aq-slider" id="aq-atm-flow" min="0" max="2.0" step="0.05" value="${this.atmosphere.flowStrength}" />
-          </div>
-        </div>
-      </div>
     `;
 
-    // Bind Main Light Controls
+    const advDetails = this.drawerBodyEl.querySelector<HTMLDetailsElement>('#aq-light-adv-details');
+    advDetails?.addEventListener('toggle', () => {
+      this.lightAdvOpen = advDetails.open;
+    });
+
     const powerChk = this.drawerBodyEl.querySelector<HTMLInputElement>('#aq-mainlight-power');
     powerChk?.addEventListener('change', () => {
       this.mainLight.enabled = powerChk.checked;
@@ -2531,7 +2485,6 @@ export class UIManager implements IUIModule {
     const mlKelvin = this.drawerBodyEl.querySelector<HTMLInputElement>('#aq-ml-kelvin');
     const mlKelvinVal = this.drawerBodyEl.querySelector<HTMLElement>('#aq-ml-kelvin-val');
     const mlColor = this.drawerBodyEl.querySelector<HTMLInputElement>('#aq-ml-color');
-    const mlColorHex = this.drawerBodyEl.querySelector<HTMLElement>('#aq-ml-color-hex');
 
     mlKelvin?.addEventListener('input', () => {
       const k = parseInt(mlKelvin.value, 10);
@@ -2541,18 +2494,15 @@ export class UIManager implements IUIModule {
       this.mainLight.useCustomColor = false;
       if (mlKelvinVal) mlKelvinVal.textContent = `${k}K`;
       if (mlColor) mlColor.value = hex;
-      if (mlColorHex) mlColorHex.textContent = hex;
       this.cb.onMainLightChange?.({ colorTempK: k, colorHex: hex, useCustomColor: false });
     });
 
     mlColor?.addEventListener('input', () => {
       this.mainLight.colorHex = mlColor.value;
       this.mainLight.useCustomColor = true;
-      if (mlColorHex) mlColorHex.textContent = mlColor.value;
       this.cb.onMainLightChange?.({ colorHex: mlColor.value, useCustomColor: true });
     });
 
-    // Bind Add Spotlight
     this.drawerBodyEl.querySelector('#aq-add-spotlight-btn')?.addEventListener('click', () => {
       const created = this.cb.onAddSpotlight?.();
       if (created && typeof created === 'object' && 'id' in created) {
@@ -2563,7 +2513,6 @@ export class UIManager implements IUIModule {
       }
     });
 
-    // Bind Per-Spotlight Controls
     this.drawerBodyEl.querySelectorAll<HTMLInputElement>('[data-spot-enable]').forEach((chk) => {
       chk.addEventListener('change', () => {
         const id = chk.dataset.spotEnable!;
@@ -2593,7 +2542,7 @@ export class UIManager implements IUIModule {
           sp.azimuthDeg = azimuthDeg;
         }
         const valEl = this.drawerBodyEl.querySelector<HTMLElement>(`[data-spot-tx-val="${id}"]`);
-        if (valEl) valEl.textContent = `${(targetX * 10).toFixed(0)} cm`;
+        if (valEl) valEl.textContent = `${(targetX * 10).toFixed(0)}cm`;
         this.cb.onUpdateSpotlight?.(id, { targetX, azimuthDeg });
       });
     });
@@ -2609,7 +2558,7 @@ export class UIManager implements IUIModule {
           sp.tiltDeg = tiltDeg;
         }
         const valEl = this.drawerBodyEl.querySelector<HTMLElement>(`[data-spot-tz-val="${id}"]`);
-        if (valEl) valEl.textContent = `${(targetZ * 10).toFixed(0)} cm`;
+        if (valEl) valEl.textContent = `${(targetZ * 10).toFixed(0)}cm`;
         this.cb.onUpdateSpotlight?.(id, { targetZ, tiltDeg });
       });
     });
@@ -2633,7 +2582,7 @@ export class UIManager implements IUIModule {
         const sp = this.spotlights.find((s) => s.id === id);
         if (sp) sp.intensity = intensity;
         const valEl = this.drawerBodyEl.querySelector<HTMLElement>(`[data-spot-int-val="${id}"]`);
-        if (valEl) valEl.textContent = intensity.toFixed(2);
+        if (valEl) valEl.textContent = intensity.toFixed(1);
         this.cb.onUpdateSpotlight?.(id, { intensity });
       });
     });
@@ -2644,20 +2593,10 @@ export class UIManager implements IUIModule {
         const colorHex = picker.value;
         const sp = this.spotlights.find((s) => s.id === id);
         if (sp) sp.colorHex = colorHex;
-        const hexEl = this.drawerBodyEl.querySelector<HTMLElement>(`[data-spot-col-hex="${id}"]`);
-        if (hexEl) hexEl.textContent = colorHex;
-        const dotEl = this.drawerBodyEl.querySelector<HTMLElement>(
-          `[data-spot-card="${id}"] .aq-spot-dot`
-        );
-        if (dotEl) {
-          dotEl.style.background = colorHex;
-          dotEl.style.color = colorHex;
-        }
         this.cb.onUpdateSpotlight?.(id, { colorHex });
       });
     });
 
-    // Bind Atmosphere Sliders
     const causticsSlider = this.drawerBodyEl.querySelector<HTMLInputElement>('#aq-atm-caustics');
     const causticsVal = this.drawerBodyEl.querySelector<HTMLElement>('#aq-atm-caustics-val');
     causticsSlider?.addEventListener('input', () => {
@@ -2718,13 +2657,12 @@ export class UIManager implements IUIModule {
     this.applyDocumentLanguage();
 
     const prevScroll = this.drawerBodyEl ? this.drawerBodyEl.scrollTop : 0;
-    this.updateDrawerHandleDOM();
     this.renderImmersiveRestoreBtn();
-    this.renderTopbar();
-    this.renderTelemetry();
+    this.renderTopIslands();
     this.renderBottomCluster();
     this.renderTabsNav();
     this.renderActiveDrawerTab();
+    this.renderDrawerFooter();
     if (this.drawerBodyEl) {
       this.drawerBodyEl.scrollTop = prevScroll;
     }
@@ -2773,25 +2711,32 @@ export class UIManager implements IUIModule {
       this.setTimeAcceleration(stats.timeSpeed);
     }
 
-    const fpsEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-fps');
-    const dotEl = this.telemetryEl.querySelector<HTMLElement>('.aq-stat-dot');
-    const hardEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-hard');
-    const plantEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-plant');
-    const faunaEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-fauna');
-    const waterEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-water');
-    const growthEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-growth');
-
     const fpsRound = Math.max(0, Math.round(stats.fps));
+
+    // Drawer 1-line footer stats
+    const fpsEl = this.drawerFooterEl?.querySelector<HTMLElement>('#aq-stat-fps');
+    const hardEl = this.drawerFooterEl?.querySelector<HTMLElement>('#aq-stat-hard');
+    const plantEl = this.drawerFooterEl?.querySelector<HTMLElement>('#aq-stat-plant');
+    const faunaEl = this.drawerFooterEl?.querySelector<HTMLElement>('#aq-stat-fauna');
     if (fpsEl) fpsEl.textContent = `${fpsRound}`;
-    if (dotEl) dotEl.classList.toggle('warn', fpsRound < 28);
     if (hardEl) hardEl.textContent = `${stats.hardscapeCount}`;
     if (plantEl) plantEl.textContent = `${stats.plantCount}`;
     if (faunaEl) faunaEl.textContent = `${stats.faunaCount}`;
-    if (waterEl) waterEl.textContent = `${Math.round(stats.waterPercent)}%`;
-    if (growthEl) {
-      growthEl.textContent = this.t.statGrowthUnit(this.simulatedGrowthDays.toFixed(1));
+
+    // Scene menu stats (if open)
+    if (this.openPopover === 'scene') {
+      const mFps = this.islandRightEl.querySelector<HTMLElement>('#aq-menu-fps');
+      const mHard = this.islandRightEl.querySelector<HTMLElement>('#aq-menu-hard');
+      const mPlant = this.islandRightEl.querySelector<HTMLElement>('#aq-menu-plant');
+      const mFauna = this.islandRightEl.querySelector<HTMLElement>('#aq-menu-fauna');
+      if (mFps) mFps.textContent = `${fpsRound}`;
+      if (mHard) mHard.textContent = `${stats.hardscapeCount}`;
+      if (mPlant) mPlant.textContent = `${stats.plantCount}`;
+      if (mFauna) mFauna.textContent = `${stats.faunaCount}`;
     }
 
+    // Growth button day tag
+    this.updateGrowthDayTagDOM();
     this.updateWaterButtonDOM();
 
     if (prevUndo !== stats.canUndo || prevRedo !== stats.canRedo) {
@@ -2809,6 +2754,21 @@ export class UIManager implements IUIModule {
       if (stats.faunaCount === 0) this.faunaCountsBySpecies.clear();
       this.renderFaunaPopulationBox();
     }
+  }
+
+  private updateGrowthDayTagDOM(): void {
+    const daysEl = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-btn-days');
+    if (!daysEl) return;
+    const norm = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
+    const showDays = norm > 0 || this.simulatedGrowthDays >= 0.1;
+    const txt =
+      this.lang === 'en'
+        ? `${this.simulatedGrowthDays.toFixed(1)}d`
+        : `${this.simulatedGrowthDays.toFixed(1)}天`;
+    if (daysEl.textContent !== txt) {
+      daysEl.textContent = txt;
+    }
+    daysEl.classList.toggle('aq-hidden', !showDays);
   }
 
   public syncFaunaPopulation(spawned: SpawnedFauna[] | Record<string, number>): void {
@@ -2831,6 +2791,7 @@ export class UIManager implements IUIModule {
       }
       this.stats.faunaCount = sum;
     }
+    this.renderDrawerFooter();
     if (this.activeTab === 'fauna') {
       this.renderFaunaPopulationBox();
       this.renderFaunaListOnly();
@@ -2840,7 +2801,7 @@ export class UIManager implements IUIModule {
   public setAppMode(mode: AppMode): void {
     if (this.appMode === mode) return;
     this.appMode = mode;
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-app-mode]').forEach((btn) => {
+    this.islandLeftEl.querySelectorAll<HTMLButtonElement>('[data-app-mode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.appMode === mode);
     });
     this.renderBottomCluster();
@@ -2863,7 +2824,7 @@ export class UIManager implements IUIModule {
 
   public setTankPreset(id: TankPresetId): void {
     this.activeTankPresetId = id;
-    this.renderTelemetry();
+    this.renderDrawerFooter();
     if (this.activeTab === 'tank' || this.activeTab === 'lighting') {
       this.renderActiveDrawerTab();
     }
@@ -2894,21 +2855,23 @@ export class UIManager implements IUIModule {
   public setTimeAcceleration(speed: number): void {
     this.timeSpeed = speed;
     const norm = speed >= 15 ? 20 : speed >= 2 ? 5 : 0;
-    const grp = this.topbarEl.querySelector<HTMLElement>('#aq-time-group');
-    if (grp) {
-      grp.classList.toggle('speed-5x', norm === 5);
-      grp.classList.toggle('speed-20x', norm === 20);
+    const btn = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-cycle-btn');
+    const lbl = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-btn-label');
+    if (btn) {
+      btn.classList.toggle('speed-5x', norm === 5);
+      btn.classList.toggle('speed-20x', norm === 20);
     }
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-speed]').forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.speed) === norm);
-    });
+    if (lbl) {
+      lbl.textContent = norm > 0 ? `${norm}x` : this.t.timeLabel;
+    }
+    this.updateGrowthDayTagDOM();
   }
 
   public setCameraPreset(preset: CameraPreset): void {
     this.cameraPreset = preset;
-    this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-cam]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.cam === preset);
-    });
+    if (this.openPopover === 'camera') {
+      this.renderRightIsland();
+    }
   }
 
   public syncMainLight(config: MainLightConfig): void {
@@ -2943,11 +2906,17 @@ export class UIManager implements IUIModule {
   public setDrawerCollapsed(collapsed: boolean): void {
     this.drawerCollapsed = collapsed;
     this.rootEl.classList.toggle('aq-drawer-collapsed', collapsed);
+    this.syncStageLayoutOffset(true);
   }
 
   public setImmersive(immersive: boolean): void {
     this.immersive = immersive;
+    if (immersive) {
+      this.openPopover = null;
+      this.renderRightIsland();
+    }
     this.rootEl.classList.toggle('aq-ui-immersive', immersive);
+    this.syncStageLayoutOffset(true);
     this.cb.onImmersiveChange?.(immersive);
   }
 
@@ -2959,10 +2928,7 @@ export class UIManager implements IUIModule {
   public syncGrowthDays(days: number): void {
     this.simulatedGrowthDays = Number.isFinite(days) ? Math.max(0, days) : 0;
     this.lastGrowthTickMs = performance.now();
-    const growthEl = this.telemetryEl.querySelector<HTMLElement>('#aq-stat-growth');
-    if (growthEl) {
-      growthEl.textContent = this.t.statGrowthUnit(this.simulatedGrowthDays.toFixed(1));
-    }
+    this.updateGrowthDayTagDOM();
   }
 
   /** Current displayed simulated growth days (for saving into .aquascape.json) */
@@ -2991,6 +2957,8 @@ export class UIManager implements IUIModule {
 
   public dispose(): void {
     window.removeEventListener('keydown', this.boundKeyHandler);
+    window.removeEventListener('pointerdown', this.boundOutsidePointerHandler, true);
+    window.removeEventListener('resize', this.boundResizeHandler);
     if (this.customBackdropThumbUrl) {
       URL.revokeObjectURL(this.customBackdropThumbUrl);
       this.customBackdropThumbUrl = null;

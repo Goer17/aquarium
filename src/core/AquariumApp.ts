@@ -230,6 +230,10 @@ export class AquariumApp {
       if (modules.ui.getLanguage) {
         this.language = modules.ui.getLanguage();
       }
+      if (modules.ui.getOccupiedRightPx) {
+        this.cameraController.setRightInsetPx(modules.ui.getOccupiedRightPx(), true);
+        this.cameraController.applyPreset('iso45', true);
+      }
     }
     this.pushRuntimeStats();
   }
@@ -367,8 +371,15 @@ export class AquariumApp {
       this.viewport.clearSelection();
       this.viewport.setActiveCatalogItem(null);
       this.uiModule?.setActiveCatalogItem?.(null);
+      this.cameraController.setRightInsetPx(0);
+    } else if (this.uiModule?.getOccupiedRightPx) {
+      this.cameraController.setRightInsetPx(this.uiModule.getOccupiedRightPx());
     }
     this.pushRuntimeStats();
+  }
+
+  public setDrawerRightInset(occupiedRightPx: number, immediate = false): void {
+    this.cameraController.setRightInsetPx(occupiedRightPx, immediate);
   }
 
   public setAppMode(mode: AppMode, autoFillOnView = true): void {
@@ -437,12 +448,14 @@ export class AquariumApp {
   public quickDropHardscape(assetId: string): PlacedHardscape | null {
     if (!this.hardscapeModule) return null;
     const spec = this.getTankSpec();
+    const assetDef = this.hardscapeModule.getCatalog().find((a) => a.id === assetId);
     const jitterX = (Math.random() - 0.5) * spec.width * 0.28;
     const jitterZ = (Math.random() - 0.5) * spec.depth * 0.24;
     const subY = this.hardscapeModule.getSubstrateHeightAt(jitterX, jitterZ);
+    const isUpright = Boolean(assetDef?.uprightInSoil);
     const dropPos = new THREE.Vector3(
       jitterX,
-      Math.min(spec.height * 0.72, subY + 0.55),
+      isUpright ? subY : Math.min(spec.height * 0.72, subY + 0.32),
       jitterZ
     );
     const rot = new THREE.Euler(0, Math.random() * Math.PI * 2, 0);
@@ -452,6 +465,7 @@ export class AquariumApp {
     if (!placed) return null;
 
     let trackedUid = placed.uid;
+    const savedPos = placed.mesh.position.clone();
     const savedScale = placed.mesh.scale.clone();
     this.undoManager.push({
       label: `投放 ${placed.name}`,
@@ -462,7 +476,7 @@ export class AquariumApp {
         }
       },
       redo: () => {
-        const re = this.hardscapeModule?.addHardscape(assetId, dropPos.clone(), {
+        const re = this.hardscapeModule?.addHardscape(assetId, savedPos.clone(), {
           rotation: rot.clone(),
           scale: savedScale.clone(),
           uid: trackedUid,
@@ -1058,6 +1072,9 @@ export class AquariumApp {
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.renderer.setSize(w, h);
+    if (this.uiModule?.getOccupiedRightPx) {
+      this.cameraController.setRightInsetPx(this.uiModule.getOccupiedRightPx(), true);
+    }
     this.cameraController.onViewportResize(w, h);
   };
 
