@@ -697,7 +697,7 @@ export class UIManager implements IUIModule {
       <button type="button" class="aq-btn aq-water-btn" id="aq-btn-water-toggle" title="${escapeHtml(t.waterBtnTip)}">
         <div class="aq-water-fill-bg" id="aq-water-fill-bg" style="height: ${pct}%"></div>
         <span class="aq-water-btn-content">
-          ${this.waterFilled ? UI_ICONS.waterDrain : UI_ICONS.waterDrop}
+          <span id="aq-water-btn-icon" style="display:inline-flex;align-items:center">${this.waterFilled ? UI_ICONS.waterDrain : UI_ICONS.waterDrop}</span>
           <span id="aq-water-btn-label">${escapeHtml(waterLabel)}</span>
           <span class="aq-water-pct ${isTransitioning ? '' : 'aq-hidden'}" id="aq-water-btn-pct">${pct}%</span>
         </span>
@@ -769,12 +769,18 @@ export class UIManager implements IUIModule {
         }
       </div>
 
-      <!-- 2. Growth Speed Cycling Button (Off -> 5x -> 20x) -->
-      <button type="button" class="aq-btn ghost aq-growth-btn ${speedClass}" id="aq-growth-cycle-btn" title="${escapeHtml(t.timeTip)}">
-        ${UI_ICONS.leafPulse}
-        <span id="aq-growth-btn-label">${escapeHtml(growthText)}</span>
-        <span class="aq-growth-day-tag ${showDays ? '' : 'aq-hidden'}" id="aq-growth-btn-days">${escapeHtml(daysText)}</span>
-      </button>
+      <!-- 2. Growth Speed Cycling Pill (Off -> 5x -> 20x -> Off) + 1-Click Stop -->
+      <div class="aq-growth-pill ${speedClass}" id="aq-growth-pill-wrap">
+        <button type="button" class="aq-growth-main-btn" id="aq-growth-cycle-btn" title="${escapeHtml(t.timeTip)}">
+          ${UI_ICONS.leafPulse}
+          <span id="aq-growth-btn-label">${escapeHtml(growthText)}</span>
+          <span class="aq-growth-day-tag ${showDays ? '' : 'aq-hidden'}" id="aq-growth-btn-days">${escapeHtml(daysText)}</span>
+        </button>
+        <button type="button" class="aq-growth-stop-btn ${normSpeed > 0 ? '' : 'aq-hidden'}" id="aq-growth-stop-btn" title="${escapeHtml(t.timeStopTip)}">
+          ${UI_ICONS.stopSquare}
+          <span>${escapeHtml(t.timeStopLabel)}</span>
+        </button>
+      </div>
 
       <!-- 3. Scene Menu (⋯) Popover -->
       <div class="aq-popover-wrap">
@@ -850,13 +856,26 @@ export class UIManager implements IUIModule {
       this.setImmersive(true);
     });
 
-    // Growth Speed Cycling (0 -> 5 -> 20 -> 0)
+    // Growth Speed Cycling (reads live this.timeSpeed: 0 -> 5 -> 20 -> 0)
     this.islandRightEl.querySelector('#aq-growth-cycle-btn')?.addEventListener('click', () => {
-      const nextSpd = normSpeed === 0 ? 5 : normSpeed === 5 ? 20 : 0;
+      const cur = this.timeSpeed >= 15 ? 20 : this.timeSpeed >= 2 ? 5 : 0;
+      const nextSpd = cur === 0 ? 5 : cur === 5 ? 20 : 0;
       this.setTimeAcceleration(nextSpd);
       this.cb.onTimeAccelerationChange?.(nextSpd);
       if (nextSpd > 0) {
         this.showToast(this.t.toastSpeedOn(nextSpd), 'success');
+      } else {
+        this.showToast(this.t.toastSpeedOff, 'info');
+      }
+    });
+
+    // 1-Click Direct Pause / Stop Growth Button
+    this.islandRightEl.querySelector('#aq-growth-stop-btn')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.timeSpeed !== 0) {
+        this.setTimeAcceleration(0);
+        this.cb.onTimeAccelerationChange?.(0);
+        this.showToast(this.t.toastSpeedOff, 'info');
       }
     });
 
@@ -883,6 +902,8 @@ export class UIManager implements IUIModule {
     this.islandRightEl.querySelector('#aq-btn-reset')?.addEventListener('click', () => {
       this.openPopover = null;
       this.simulatedGrowthDays = 0;
+      this.setTimeAcceleration(0);
+      this.cb.onTimeAccelerationChange?.(0);
       this.faunaCountsBySpecies.clear();
       this.setActiveCatalogItem(null);
       this.cb.onResetTank?.();
@@ -961,12 +982,14 @@ export class UIManager implements IUIModule {
 
   private updateWaterButtonDOM(): void {
     const fillBg = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-fill-bg');
+    const iconEl = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-btn-icon');
     const labelEl = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-btn-label');
     const pctEl = this.islandLeftEl.querySelector<HTMLElement>('#aq-water-btn-pct');
     const pct = Math.max(0, Math.min(100, Math.round(this.waterPercent)));
     const isTransitioning = pct > 3 && pct < 97;
 
     if (fillBg) fillBg.style.height = `${pct}%`;
+    if (iconEl) iconEl.innerHTML = this.waterFilled ? UI_ICONS.waterDrain : UI_ICONS.waterDrop;
     if (pctEl) {
       pctEl.textContent = `${pct}%`;
       pctEl.classList.toggle('aq-hidden', !isTransitioning);
@@ -2168,7 +2191,7 @@ export class UIManager implements IUIModule {
     popSlot.querySelector<HTMLButtonElement>('#aq-clear-fauna-btn')?.addEventListener('click', (e: MouseEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (totalCount === 0) return;
+      if (this.stats.faunaCount === 0 && this.faunaCountsBySpecies.size === 0) return;
       this.faunaCountsBySpecies.clear();
       this.stats.faunaCount = 0;
       this.cb.onClearFauna?.();
@@ -2855,14 +2878,18 @@ export class UIManager implements IUIModule {
   public setTimeAcceleration(speed: number): void {
     this.timeSpeed = speed;
     const norm = speed >= 15 ? 20 : speed >= 2 ? 5 : 0;
-    const btn = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-cycle-btn');
+    const pill = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-pill-wrap');
     const lbl = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-btn-label');
-    if (btn) {
-      btn.classList.toggle('speed-5x', norm === 5);
-      btn.classList.toggle('speed-20x', norm === 20);
+    const stopBtn = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-stop-btn');
+    if (pill) {
+      pill.classList.toggle('speed-5x', norm === 5);
+      pill.classList.toggle('speed-20x', norm === 20);
     }
     if (lbl) {
       lbl.textContent = norm > 0 ? `${norm}x` : this.t.timeLabel;
+    }
+    if (stopBtn) {
+      stopBtn.classList.toggle('aq-hidden', norm === 0);
     }
     this.updateGrowthDayTagDOM();
   }

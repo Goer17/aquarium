@@ -707,6 +707,7 @@ export class AquariumApp {
     ) {
       return;
     }
+    this.setTimeAcceleration(0);
     this.viewport.clearSelection();
     this.viewport.setActiveCatalogItem(null);
     this.uiModule?.setActiveCatalogItem?.(null);
@@ -741,6 +742,7 @@ export class AquariumApp {
   }
 
   public clearTank(): void {
+    this.setTimeAcceleration(0);
     this.viewport.clearSelection();
     this.viewport.setActiveCatalogItem(null);
     this.uiModule?.setActiveCatalogItem?.(null);

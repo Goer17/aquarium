@@ -176,6 +176,10 @@ export const UI_ICONS = {
     <path d="M5 12.5l4.5 4.5L19 7.5"/>
   </svg>`,
 
+  stopSquare: `<svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+    <rect x="6.5" y="6.5" width="11" height="11" rx="2.2"/>
+  </svg>`,
+
   plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
     <path d="M12 5v14M5 12h14"/>
   </svg>`,
