@@ -121,7 +121,8 @@ float hCurve = hNorm * hNorm;
 float dryFactor = (1.0 - localSub) * flex * hCurve;
 vec2 outDir = rawWorldPos.xz - baseWorldPos.xz;
 float outLen = length(outDir);
-vec2 leanDir = outLen > 1e-4 ? (outDir / outLen) : vec2(cos(phase), sin(phase));
+// Smooth C-infinity radial lean (vanishes smoothly over clump center so leaves crossing (0,0) never tear!)
+vec2 leanDir = outDir / max(outLen, 0.20);
 float clumpScaleEst = max(length(c1), 0.2);
 
 wDisp.y -= dryFactor * 0.21 * min(clumpScaleEst, 1.6);
@@ -174,8 +175,8 @@ if (dot(wallPush, wallPush) > 1e-8) {
 }
 `;
 
-const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v2';
-const PLANT_DEPTH_CACHE_KEY = 'aquarium-plant-depth-sway-v2';
+const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v3';
+const PLANT_DEPTH_CACHE_KEY = 'aquarium-plant-depth-sway-v3';
 
 /**
  * Creates a species-tuned PBR MeshStandardMaterial with GPU underwater sway,
