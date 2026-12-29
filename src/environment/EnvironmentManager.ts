@@ -738,6 +738,7 @@ export class EnvironmentManager implements IEnvironmentModule {
     this.waterVolumeMesh.visible = hasWater;
     if (hasWater) {
       this.waterVolumeUniforms.uTime.value = elapsed;
+      this.waterVolumeUniforms.uFlowStrength.value = this.flowStrength;
       this.waterVolumeUniforms.uWaterSurfaceY.value = waterSurfaceY;
       this.waterVolumeUniforms.uMaxWaterY.value = maxWaterY;
       this.waterVolumeUniforms.uLightScale.value = THREE.MathUtils.clamp(

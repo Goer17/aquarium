@@ -12,54 +12,38 @@ export interface TankGeometryDimensions {
 }
 
 /**
- * Builds a precision 45-degree chamfered rectangular glass slab geometry
+ * Builds a precision 45-degree chamfered rectangular block geometry
  * centered at (0, 0, 0) with outer dimensions (sizeX, sizeY, sizeZ).
- * Every edge has a crisp 45-degree bevel of width `chamfer`, giving realistic
- * specular highlights along low-iron aquarium glass edges.
+ * Computes true world-scale planar UVs so wood/slate cabinet textures and
+ * glass surfaces never stretch or squash across wildly different aspect ratios.
  */
 export function createChamferedBoxGeometry(
   sizeX: number,
   sizeY: number,
   sizeZ: number,
-  chamfer: number
+  chamfer: number,
+  uvWorldScale = 0.65
 ): THREE.BufferGeometry {
   const c = Math.min(chamfer, sizeX * 0.24, sizeY * 0.24, sizeZ * 0.24);
   const hx = sizeX * 0.5;
   const hy = sizeY * 0.5;
   const hz = sizeZ * 0.5;
-  const ix = hx - c;
-  const iy = hy - c;
-  const iz = hz - c;
 
-  // Build 2D chamfered octagon profile in XY, extruded along Z with 45° front/back bevel
-  const shape = new THREE.Shape();
-  shape.moveTo(-ix, -hy + c);
-  shape.lineTo(-ix + c, -hy);
-  shape.lineTo(ix - c, -hy);
-  shape.lineTo(ix, -hy + c);
-  shape.lineTo(ix, iy - c);
-  shape.lineTo(ix - c, iy);
-  shape.lineTo(-ix + c, iy);
-  shape.lineTo(-ix, iy - c);
-  shape.closePath();
-
-  const extrudeDepth = Math.max(0.001, (iz - c) * 2 + c * 0.0001);
-  // Better: construct exact chamfered prism vertices directly for crisp normals & zero artifacts!
-  void shape;
-  void extrudeDepth;
-
-  return buildExactChamferedPrism(hx, hy, hz, c);
+  return buildExactChamferedPrism(hx, hy, hz, c, uvWorldScale);
 }
 
+type Vec3Tuple = [number, number, number];
+
 /**
- * Exact 24-vertex chamfered rectangular block with flat face normals and
- * 45-degree bevel faces along all 12 edges + 8 corner triangles.
+ * Exact chamfered rectangular block with flat face normals, 45-degree bevel faces
+ * along all 12 edges + 8 corner triangles, and distortion-free world-space UVs.
  */
 function buildExactChamferedPrism(
   hx: number,
   hy: number,
   hz: number,
-  c: number
+  c: number,
+  uvScale: number
 ): THREE.BufferGeometry {
   const positions: number[] = [];
   const uvs: number[] = [];
@@ -68,24 +52,57 @@ function buildExactChamferedPrism(
   const iy = Math.max(0.0001, hy - c);
   const iz = Math.max(0.0001, hz - c);
 
-  const pushQuad = (
-    a: [number, number, number],
-    b: [number, number, number],
-    d: [number, number, number],
-    e: [number, number, number]
-  ) => {
-    // Two CCW triangles: (a, b, d) and (a, d, e)
+  const projectWorldUv = (
+    p: Vec3Tuple,
+    axU: Vec3Tuple,
+    axV: Vec3Tuple
+  ): [number, number] => [
+    (p[0] * axU[0] + p[1] * axU[1] + p[2] * axU[2]) * uvScale + 0.5,
+    (p[0] * axV[0] + p[1] * axV[1] + p[2] * axV[2]) * uvScale + 0.5,
+  ];
+
+  const pushQuad = (a: Vec3Tuple, b: Vec3Tuple, d: Vec3Tuple, e: Vec3Tuple) => {
+    // Compute local orthonormal tangent basis (axU, axV) in world-unit scale
+    const ux = b[0] - a[0];
+    const uy = b[1] - a[1];
+    const uz = b[2] - a[2];
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    const axU: Vec3Tuple = [ux / uLen, uy / uLen, uz / uLen];
+
+    const vx = e[0] - a[0];
+    const vy = e[1] - a[1];
+    const vz = e[2] - a[2];
+    const vLen = Math.hypot(vx, vy, vz) || 1;
+    const axV: Vec3Tuple = [vx / vLen, vy / vLen, vz / vLen];
+
+    const uvA = projectWorldUv(a, axU, axV);
+    const uvB = projectWorldUv(b, axU, axV);
+    const uvD = projectWorldUv(d, axU, axV);
+    const uvE = projectWorldUv(e, axU, axV);
+
     positions.push(...a, ...b, ...d, ...a, ...d, ...e);
-    uvs.push(0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1);
+    uvs.push(...uvA, ...uvB, ...uvD, ...uvA, ...uvD, ...uvE);
   };
 
-  const pushTri = (
-    a: [number, number, number],
-    b: [number, number, number],
-    d: [number, number, number]
-  ) => {
+  const pushTri = (a: Vec3Tuple, b: Vec3Tuple, d: Vec3Tuple) => {
+    const ux = b[0] - a[0];
+    const uy = b[1] - a[1];
+    const uz = b[2] - a[2];
+    const uLen = Math.hypot(ux, uy, uz) || 1;
+    const axU: Vec3Tuple = [ux / uLen, uy / uLen, uz / uLen];
+
+    const vx = d[0] - a[0];
+    const vy = d[1] - a[1];
+    const vz = d[2] - a[2];
+    const vLen = Math.hypot(vx, vy, vz) || 1;
+    const axV: Vec3Tuple = [vx / vLen, vy / vLen, vz / vLen];
+
     positions.push(...a, ...b, ...d);
-    uvs.push(0, 0, 1, 0, 0.5, 1);
+    uvs.push(
+      ...projectWorldUv(a, axU, axV),
+      ...projectWorldUv(b, axU, axV),
+      ...projectWorldUv(d, axU, axV)
+    );
   };
 
   // 6 Main Faces
@@ -103,50 +120,30 @@ function buildExactChamferedPrism(
   pushQuad([-ix, -hy, -iz], [ix, -hy, -iz], [ix, -hy, iz], [-ix, -hy, iz]);
 
   // 12 45-degree Chamfer Edge Quads
-  // Top-Front (+Y, +Z)
   pushQuad([-ix, iy, hz], [ix, iy, hz], [ix, hy, iz], [-ix, hy, iz]);
-  // Top-Back (+Y, -Z)
   pushQuad([ix, iy, -hz], [-ix, iy, -hz], [-ix, hy, -iz], [ix, hy, -iz]);
-  // Bottom-Front (-Y, +Z)
   pushQuad([-ix, -hy, iz], [ix, -hy, iz], [ix, -iy, hz], [-ix, -iy, hz]);
-  // Bottom-Back (-Y, -Z)
   pushQuad([ix, -hy, -iz], [-ix, -hy, -iz], [-ix, -iy, -hz], [ix, -iy, -hz]);
 
-  // Top-Right (+Y, +X)
   pushQuad([hx, iy, iz], [hx, iy, -iz], [ix, hy, -iz], [ix, hy, iz]);
-  // Top-Left (+Y, -X)
   pushQuad([-hx, iy, -iz], [-hx, iy, iz], [-ix, hy, iz], [-ix, hy, -iz]);
-  // Bottom-Right (-Y, +X)
   pushQuad([ix, -hy, iz], [ix, -hy, -iz], [hx, -iy, -iz], [hx, -iy, iz]);
-  // Bottom-Left (-Y, -X)
   pushQuad([-ix, -hy, -iz], [-ix, -hy, iz], [-hx, -iy, iz], [-hx, -iy, -iz]);
 
-  // Front-Right (+Z, +X)
   pushQuad([ix, -iy, hz], [hx, -iy, iz], [hx, iy, iz], [ix, iy, hz]);
-  // Front-Left (+Z, -X)
   pushQuad([-hx, -iy, iz], [-ix, -iy, hz], [-ix, iy, hz], [-hx, iy, iz]);
-  // Back-Right (-Z, +X)
   pushQuad([hx, -iy, -iz], [ix, -iy, -hz], [ix, iy, -hz], [hx, iy, -iz]);
-  // Back-Left (-Z, -X)
   pushQuad([-ix, -iy, -hz], [-hx, -iy, -iz], [-hx, iy, -iz], [-ix, iy, -hz]);
 
   // 8 Corner Chamfer Triangles
-  // (+X, +Y, +Z)
   pushTri([ix, iy, hz], [hx, iy, iz], [ix, hy, iz]);
-  // (-X, +Y, +Z)
   pushTri([-hx, iy, iz], [-ix, iy, hz], [-ix, hy, iz]);
-  // (+X, +Y, -Z)
   pushTri([hx, iy, -iz], [ix, iy, -hz], [ix, hy, -iz]);
-  // (-X, +Y, -Z)
   pushTri([-ix, iy, -hz], [-hx, iy, -iz], [-ix, hy, -iz]);
 
-  // (+X, -Y, +Z)
   pushTri([hx, -iy, iz], [ix, -iy, hz], [ix, -hy, iz]);
-  // (-X, -Y, +Z)
   pushTri([-ix, -iy, hz], [-hx, -iy, iz], [-ix, -hy, iz]);
-  // (+X, -Y, -Z)
   pushTri([ix, -iy, -hz], [hx, -iy, -iz], [ix, -hy, -iz]);
-  // (-X, -Y, -Z)
   pushTri([-hx, -iy, -iz], [-ix, -iy, -hz], [-ix, -hy, -iz]);
 
   const geom = new THREE.BufferGeometry();
@@ -157,27 +154,28 @@ function buildExactChamferedPrism(
 }
 
 /**
- * Builds the green-tinted refractive bevelled edge strips along the top rim,
- * 45-degree vertical miter corners, and bottom glass thickness band.
- * Low-iron ultra-clear glass ("超白玻璃") exhibits a crisp crystal-emerald/cyan
- * tint specifically along polished cut edges & 45-degree bevels where optical
- * path length through glass is long.
+ * Builds non-overlapping green-tinted refractive bevelled edge strips along
+ * the top rim, 4 vertical miter corners, and bottom glass perimeter band.
+ * Carefully miter-trimmed at all 8 corners so semi-transparent strips never
+ * overlap or double-blend.
  */
 export function createGreenBevelRimGroup(
   dims: TankGeometryDimensions,
   edgeMaterial: THREE.Material,
-  includeBackRim: boolean
+  includeBackRim: boolean,
+  eps = 0.002
 ): THREE.Group {
   const { width: W, height: H, depth: D, thickness: t } = dims;
   const group = new THREE.Group();
   group.name = 'GlassGreenBevelRims';
 
   const outerW = W + 2 * t;
-  const outerD = D + 2 * t;
   const bevelH = Math.max(0.012, t * 0.24);
+  const gap = 0.0008;
 
   const addStrip = (sx: number, sy: number, sz: number, px: number, py: number, pz: number) => {
-    const geom = createChamferedBoxGeometry(sx, sy, sz, Math.min(sx, sy, sz) * 0.28);
+    if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
+    const geom = createChamferedBoxGeometry(sx, sy, sz, Math.min(sx, sy, sz) * 0.26);
     const mesh = new THREE.Mesh(geom, edgeMaterial);
     mesh.position.set(px, py, pz);
     mesh.renderOrder = 46;
@@ -185,34 +183,44 @@ export function createGreenBevelRimGroup(
     group.add(mesh);
   };
 
-  // Top polished glass edges (Front, Left, Right, and Back if transparent)
-  // Front top rim (+Z)
-  addStrip(outerW, bevelH, t * 0.96, 0, H - bevelH * 0.45, D * 0.5 + t * 0.5);
-  // Left top rim (-X)
-  addStrip(t * 0.96, bevelH, D, -W * 0.5 - t * 0.5, H - bevelH * 0.45, 0);
-  // Right top rim (+X)
-  addStrip(t * 0.96, bevelH, D, W * 0.5 + t * 0.5, H - bevelH * 0.45, 0);
-  // Back top rim (-Z)
+  const topRimY = H - bevelH * 0.5;
+  const rimThick = t * 0.94;
+
+  // 1. Top polished glass edges (Front & Back span outerW; Left & Right fit cleanly between them)
+  addStrip(outerW, bevelH, rimThick, 0, topRimY, D * 0.5 + t * 0.5 + eps);
+  addStrip(rimThick, bevelH, Math.max(0.02, D - gap * 2), -W * 0.5 - t * 0.5 - eps, topRimY, 0);
+  addStrip(rimThick, bevelH, Math.max(0.02, D - gap * 2), W * 0.5 + t * 0.5 + eps, topRimY, 0);
   if (includeBackRim) {
-    addStrip(outerW, bevelH, t * 0.96, 0, H - bevelH * 0.45, -D * 0.5 - t * 0.5);
+    addStrip(outerW, bevelH, rimThick, 0, topRimY, -D * 0.5 - t * 0.5 - eps);
   }
 
-  // 4 Vertical 45-degree mitered glass thickness corners
-  const cornerSize = t * 0.92;
-  const fullH = H + t;
-  const cornerY = (H - t) * 0.5;
-  addStrip(cornerSize, fullH, cornerSize, -W * 0.5 - t * 0.5, cornerY, D * 0.5 + t * 0.5);
-  addStrip(cornerSize, fullH, cornerSize, W * 0.5 + t * 0.5, cornerY, D * 0.5 + t * 0.5);
-  addStrip(cornerSize, fullH, cornerSize, -W * 0.5 - t * 0.5, cornerY, -D * 0.5 - t * 0.5);
-  addStrip(cornerSize, fullH, cornerSize, W * 0.5 + t * 0.5, cornerY, -D * 0.5 - t * 0.5);
+  // 2. 4 Vertical 45-degree mitered glass thickness corners (strictly between bottom slab & top rim)
+  const cornerSize = t * 0.9;
+  const vertBottomY = 0;
+  const vertTopY = H - bevelH - gap;
+  const vertH = Math.max(0.02, vertTopY - vertBottomY);
+  const vertCenterY = (vertBottomY + vertTopY) * 0.5;
+  const cornerX = W * 0.5 + t * 0.5 + eps;
+  const cornerZ = D * 0.5 + t * 0.5 + eps;
 
-  // Bottom slab visible perimeter thickness edge (y in [-t, 0])
-  const botEdgeThick = Math.max(0.014, t * 0.35);
-  addStrip(outerW, t * 0.88, botEdgeThick, 0, -t * 0.5, D * 0.5 + t - botEdgeThick * 0.5);
-  addStrip(botEdgeThick, t * 0.88, outerD, -W * 0.5 - t + botEdgeThick * 0.5, -t * 0.5, 0);
-  addStrip(botEdgeThick, t * 0.88, outerD, W * 0.5 + t - botEdgeThick * 0.5, -t * 0.5, 0);
+  addStrip(cornerSize, vertH, cornerSize, -cornerX, vertCenterY, cornerZ);
+  addStrip(cornerSize, vertH, cornerSize, cornerX, vertCenterY, cornerZ);
+  addStrip(cornerSize, vertH, cornerSize, -cornerX, vertCenterY, -cornerZ);
+  addStrip(cornerSize, vertH, cornerSize, cornerX, vertCenterY, -cornerZ);
+
+  // 3. Bottom slab visible perimeter thickness edge (y in [-t - eps, -eps], non-overlapping corners)
+  const botEdgeThick = Math.max(0.014, t * 0.34);
+  const botY = -t * 0.5 - eps;
+  const botH = t * 0.86;
+  const botFrontZ = D * 0.5 + t - botEdgeThick * 0.5 + eps;
+  const botSideX = W * 0.5 + t - botEdgeThick * 0.5 + eps;
+  const innerBotSideSpan = Math.max(0.02, D + 2 * t - 2 * botEdgeThick - gap * 2);
+
+  addStrip(outerW, botH, botEdgeThick, 0, botY, botFrontZ);
+  addStrip(botEdgeThick, botH, innerBotSideSpan, -botSideX, botY, 0);
+  addStrip(botEdgeThick, botH, innerBotSideSpan, botSideX, botY, 0);
   if (includeBackRim) {
-    addStrip(outerW, t * 0.88, botEdgeThick, 0, -t * 0.5, -D * 0.5 - t + botEdgeThick * 0.5);
+    addStrip(outerW, botH, botEdgeThick, 0, botY, -botFrontZ);
   }
 
   return group;
@@ -220,7 +228,8 @@ export function createGreenBevelRimGroup(
 
 /**
  * Builds thin translucent silicone glue seams (超薄透明硅胶接缝) along the 4
- * vertical inner corners and 4 bottom inner perimeter joints of the aquarium.
+ * vertical inner corners and 4 bottom inner perimeter joints of the aquarium,
+ * trimmed cleanly at junctions so corner boxes never overlap or double-composite.
  */
 export function createSiliconeSeamsGroup(
   dims: TankGeometryDimensions,
@@ -230,11 +239,13 @@ export function createSiliconeSeamsGroup(
   const group = new THREE.Group();
   group.name = 'SiliconeSeams';
 
-  const seamWidth = Math.max(0.011, t * 0.19);
+  const seamWidth = Math.max(0.011, t * 0.18);
   const halfW = W * 0.5;
   const halfD = D * 0.5;
+  const gap = 0.0006;
 
   const addSeam = (sx: number, sy: number, sz: number, px: number, py: number, pz: number) => {
+    if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
     const geom = new THREE.BoxGeometry(sx, sy, sz);
     const mesh = new THREE.Mesh(geom, siliconeMaterial);
     mesh.position.set(px, py, pz);
@@ -243,18 +254,25 @@ export function createSiliconeSeamsGroup(
     group.add(mesh);
   };
 
-  // 4 vertical inner corner fillets
-  const inset = seamWidth * 0.45;
-  addSeam(seamWidth, H, seamWidth, -halfW + inset, H * 0.5, halfD - inset);
-  addSeam(seamWidth, H, seamWidth, halfW - inset, H * 0.5, halfD - inset);
-  addSeam(seamWidth, H, seamWidth, -halfW + inset, H * 0.5, -halfD + inset);
-  addSeam(seamWidth, H, seamWidth, halfW - inset, H * 0.5, -halfD + inset);
+  const inset = seamWidth * 0.5 + 0.0005;
 
-  // 4 bottom inner perimeter seams at y = 0
+  // 4 bottom inner perimeter seams at y = 0 (X-seams full W; Z-seams trimmed between X-seams)
   addSeam(W, seamWidth, seamWidth, 0, inset, halfD - inset);
   addSeam(W, seamWidth, seamWidth, 0, inset, -halfD + inset);
-  addSeam(seamWidth, seamWidth, D, -halfW + inset, inset, 0);
-  addSeam(seamWidth, seamWidth, D, halfW - inset, inset, 0);
+  const zSeamSpan = Math.max(0.02, D - seamWidth * 2 - gap * 2);
+  addSeam(seamWidth, seamWidth, zSeamSpan, -halfW + inset, inset, 0);
+  addSeam(seamWidth, seamWidth, zSeamSpan, halfW - inset, inset, 0);
+
+  // 4 vertical inner corner fillets starting strictly above the bottom perimeter seam
+  const vertBottom = seamWidth + gap;
+  const vertTop = H - 0.003;
+  const vertH = Math.max(0.02, vertTop - vertBottom);
+  const vertCenterY = (vertBottom + vertTop) * 0.5;
+
+  addSeam(seamWidth, vertH, seamWidth, -halfW + inset, vertCenterY, halfD - inset);
+  addSeam(seamWidth, vertH, seamWidth, halfW - inset, vertCenterY, halfD - inset);
+  addSeam(seamWidth, vertH, seamWidth, -halfW + inset, vertCenterY, -halfD + inset);
+  addSeam(seamWidth, vertH, seamWidth, halfW - inset, vertCenterY, -halfD + inset);
 
   return group;
 }
@@ -301,9 +319,12 @@ let cachedCabinetTex: THREE.CanvasTexture | null = null;
 
 /**
  * Builds the dark EVA leveling mat + sleek ADA Cube Cabinet / Studio Pedestal
- * positioned cleanly under the bottom glass (`y <= -thickness`).
+ * positioned cleanly under the bottom glass (`y <= -thickness - eps`) with zero overlap.
  */
-export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Group {
+export function createTankPedestalGroup(
+  dims: TankGeometryDimensions,
+  bottomClearanceEps = 0.0025
+): THREE.Group {
   const { width: W, height: H, depth: D, thickness: t } = dims;
   const group = new THREE.Group();
   group.name = 'AquariumPedestal';
@@ -311,20 +332,23 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
   const outerW = W + 2 * t;
   const outerD = D + 2 * t;
 
-  // 1. Dark charcoal EVA shock-absorbing aquarium mat right under bottom glass (y = -t - matH .. -t)
+  let cursorY = -t - bottomClearanceEps;
+
+  // 1. Dark charcoal EVA shock-absorbing aquarium mat right under bottom glass
   const matH = Math.max(0.035, t * 0.55);
-  const matGeom = new THREE.BoxGeometry(outerW + 0.01, matH, outerD + 0.01);
+  const matGeom = new THREE.BoxGeometry(outerW + 0.008, matH, outerD + 0.008);
   const matMaterial = new THREE.MeshStandardMaterial({
     color: 0x15181c,
     roughness: 0.94,
     metalness: 0.02,
   });
   const evaMat = new THREE.Mesh(matGeom, matMaterial);
-  evaMat.position.set(0, -t - matH * 0.5, 0);
+  evaMat.position.set(0, cursorY - matH * 0.5, 0);
   evaMat.receiveShadow = true;
   evaMat.castShadow = false;
   evaMat.raycast = () => {};
   group.add(evaMat);
+  cursorY -= matH;
 
   // 2. ADA-style Satin Gunmetal-Slate Cabinet Top Plinth & Recessed Reveal Gap
   if (!cachedCabinetTex) {
@@ -348,11 +372,9 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
     metalness: 0.3,
   });
 
-  let cursorY = -t - matH;
-
   // Top cabinet counter slab
   const topSlab = new THREE.Mesh(
-    createChamferedBoxGeometry(outerW + 0.04, topSlabH, outerD + 0.04, 0.015),
+    createChamferedBoxGeometry(outerW + 0.036, topSlabH, outerD + 0.036, 0.015, 0.85),
     cabinetMat
   );
   topSlab.position.set(0, cursorY - topSlabH * 0.5, 0);
@@ -375,7 +397,7 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
 
   // Main cabinet body
   const bodyMesh = new THREE.Mesh(
-    createChamferedBoxGeometry(outerW + 0.03, standBodyH, outerD + 0.03, 0.015),
+    createChamferedBoxGeometry(outerW + 0.028, standBodyH, outerD + 0.028, 0.015, 0.85),
     cabinetMat
   );
   bodyMesh.position.set(0, cursorY - standBodyH * 0.5, 0);
@@ -384,36 +406,38 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
   bodyMesh.raycast = () => {};
   group.add(bodyMesh);
 
-  // Proportional vertical cabinet door seam grooves on the +Z front face
+  // Proportional vertical cabinet door seam grooves on the +Z front face (offset cleanly outside front face)
   const doorCount = W >= 13 ? 3 : W >= 6 ? 2 : 1;
+  const frontCabZ = (outerD + 0.028) * 0.5;
   if (doorCount > 1) {
-    const seamDepth = 0.016;
-    const seamWidth = 0.018;
+    const seamDepth = 0.008;
+    const seamWidth = 0.016;
     for (let i = 1; i < doorCount; i++) {
       const seamX = -outerW * 0.5 + (outerW * i) / doorCount;
       const doorSeam = new THREE.Mesh(
-        new THREE.BoxGeometry(seamWidth, standBodyH * 0.94, seamDepth),
+        new THREE.BoxGeometry(seamWidth, standBodyH * 0.92, seamDepth),
         revealMat
       );
-      doorSeam.position.set(seamX, cursorY - standBodyH * 0.5, (outerD + 0.03) * 0.5 + 0.001);
+      doorSeam.position.set(seamX, cursorY - standBodyH * 0.5, frontCabZ + seamDepth * 0.5 + 0.0005);
       doorSeam.raycast = () => {};
       group.add(doorSeam);
     }
   }
 
   // Subtle brushed silver metallic emblem plate on lower-right front cabinet face
-  const badgeW = Math.min(0.32, outerW * 0.12);
+  const badgeW = Math.min(0.28, outerW * 0.11);
   const badgeH = badgeW * 0.28;
+  const badgeThick = 0.008;
   const badgeMat = new THREE.MeshStandardMaterial({
     color: 0xcbd5e1,
     roughness: 0.25,
     metalness: 0.88,
   });
-  const badge = new THREE.Mesh(new THREE.BoxGeometry(badgeW, badgeH, 0.012), badgeMat);
+  const badge = new THREE.Mesh(new THREE.BoxGeometry(badgeW, badgeH, badgeThick), badgeMat);
   badge.position.set(
-    outerW * 0.5 - badgeW * 1.1,
+    outerW * 0.5 - badgeW * 1.15,
     cursorY - standBodyH + badgeH * 2.2,
-    (outerD + 0.03) * 0.5 + 0.006
+    frontCabZ + badgeThick * 0.5 + 0.001
   );
   badge.raycast = () => {};
   group.add(badge);

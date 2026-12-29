@@ -131,18 +131,31 @@ wDisp.xz += leanDir * dryFactor * 0.13 * min(clumpScaleEst, 1.4);
 // Buoyant lift once submerged
 wDisp.y += localSub * flex * hNorm * 0.042;
 
-// Graceful horizontal draping when tall background stems / Vallisneria reach water surface
+// 2b. Progressive outward lateral bouquet splay during growth (splayVec is C-infinity smooth across clump center!)
+float growthArch = surfaceBend;
+if (growthArch > 0.001 && hNorm > 0.05) {
+  float bendT = clamp((hNorm - 0.14) / 0.86, 0.0, 1.0);
+  float archCurve = bendT * bendT;
+  vec2 clumpBias = vec2(cos(phase * 1.73), sin(phase * 1.73));
+  vec2 splayVec = leanDir * 0.78 + clumpBias * 0.32 + vec2(0.22, 0.08) * localSub;
+  float splayScale = growthArch * flex * archCurve * min(clumpScaleEst, 1.45);
+  wDisp.xz += splayVec * splayScale * 0.42;
+  wDisp.y -= splayScale * 0.16;
+}
+
+// 2c. C1-smooth staggered water-surface deflection: converts excess height into outward horizontal drape (ZERO flat ceiling squish!)
 if (uWaterActive > 0.5 && uSubmerged > 0.25) {
-  float nearSurf = clamp((rawWorldPos.y + wDisp.y - (uWaterSurfaceY - 0.28)) / 0.34, 0.0, 1.0);
-  float drape = max(nearSurf, surfaceBend * clamp((hNorm - 0.50) / 0.50, 0.0, 1.0)) * flex;
-  if (drape > 0.001) {
-    vec2 flowDir = normalize(vec2(0.84, 0.32 + 0.25 * sin(phase)));
-    wDisp.xz += flowDir * drape * drape * 0.44;
-    float targetMaxY = uWaterSurfaceY - 0.022;
-    float curY = rawWorldPos.y + wDisp.y;
-    if (curY > targetMaxY) {
-      wDisp.y -= (curY - targetMaxY) * clamp(hNorm * 1.25, 0.0, 0.96);
-    }
+  float instHash = fract(sin(phase * 12.9898 + 4.1414) * 43758.5453);
+  float personalCapY = uWaterSurfaceY - (0.045 + instHash * 0.22);
+  float softStart = personalCapY - 0.32;
+  float curY = rawWorldPos.y + wDisp.y;
+  if (curY > softStart) {
+    float over = curY - softStart;
+    float softY = softStart + 0.30 * (1.0 - exp(-over / 0.30));
+    float deflected = max(0.0, curY - softY) * clamp(hNorm * 1.2, 0.0, 1.0);
+    wDisp.y -= deflected;
+    vec2 surfFlow = normalize(leanDir * 0.45 + vec2(0.82, 0.30 + 0.26 * sin(phase)));
+    wDisp.xz += surfFlow * deflected * (0.95 + 0.35 * flex);
   }
 }
 
@@ -162,11 +175,11 @@ if (swayGate > 0.001 && hNorm > 0.001) {
 
 transformed += plantWorldToLocal(wDisp, c0, c1, c2);
 
-// 4. Inner glass wall & waterline containment across all 5 tank presets (15..160cm)
+// 4. Inner glass wall & waterline containment across all 5 tank presets (15..160cm; y floor 0.002 allows buried soil roots!)
 vec3 preClampWorld = (plantWorldMat * vec4(transformed, 1.0)).xyz;
 vec3 clampedWorld = vec3(
   clamp(preClampWorld.x, -uTankHalfW, uTankHalfW),
-  clamp(preClampWorld.y, 0.01, uTankMaxY),
+  clamp(preClampWorld.y, 0.002, uTankMaxY),
   clamp(preClampWorld.z, -uTankHalfD, uTankHalfD)
 );
 vec3 wallPush = clampedWorld - preClampWorld;
@@ -175,8 +188,8 @@ if (dot(wallPush, wallPush) > 1e-8) {
 }
 `;
 
-const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v4';
-const PLANT_DEPTH_CACHE_KEY = 'aquarium-plant-depth-sway-v3';
+const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v5';
+const PLANT_DEPTH_CACHE_KEY = 'aquarium-plant-depth-sway-v4';
 
 interface SharedPlantTextures {
   leafDetailMap: THREE.Texture;

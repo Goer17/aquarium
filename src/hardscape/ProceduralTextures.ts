@@ -422,18 +422,32 @@ export function getHardscapeTextureBundle(family: HardscapeMaterialFamily): PBRT
   return bundle;
 }
 
+export interface WetShaderOptions {
+  /** Multiplier applied to roughness when submerged (default 0.52 for wet rock; ~0.88 for matte porous soil) */
+  wetRoughnessScale?: number;
+  /** Floor on wet roughness (default 0.18 for wet stone; ~0.72 for matte aqua soil) */
+  minWetRoughness?: number;
+  /** Submerged albedo darkening factor (default 0.72) */
+  wetDarken?: number;
+}
+
 /**
  * Enhances a PBR MeshStandardMaterial with real-time submerged wet darkening,
- * reduced wet surface roughness (wet specular sheen), capillary waterline rim,
+ * calibrated wet surface roughness, capillary waterline rim, InstancedMesh world normals,
  * and a fast 2-tap optical caustics lookup into ./textures/env_caustics.webp (zero trig loops!).
  */
 export function applyWetSubmergedShader(
   material: THREE.MeshStandardMaterial,
-  cacheKeySuffix: string
+  cacheKeySuffix: string,
+  options?: WetShaderOptions
 ): THREE.MeshStandardMaterial {
   if (!SHARED_WET_UNIFORMS.uCausticsMap.value) {
     SHARED_WET_UNIFORMS.uCausticsMap.value = getEnvCausticsTexture();
   }
+
+  const wetRoughScale = (options?.wetRoughnessScale ?? 0.52).toFixed(3);
+  const minWetRough = (options?.minWetRoughness ?? 0.18).toFixed(3);
+  const wetDarken = (options?.wetDarken ?? 0.72).toFixed(3);
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWaterY = SHARED_WET_UNIFORMS.uWaterY;
@@ -453,12 +467,14 @@ varying vec3 vHsWorldNormal;`
         '#include <worldpos_vertex>',
         `#include <worldpos_vertex>
 vec4 hsWp = vec4(transformed, 1.0);
+vec3 hsObjN = objectNormal;
 #ifdef USE_INSTANCING
   hsWp = instanceMatrix * hsWp;
+  hsObjN = mat3(instanceMatrix) * hsObjN;
 #endif
 hsWp = modelMatrix * hsWp;
 vHsWorldPos = hsWp.xyz;
-vHsWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
+vHsWorldNormal = normalize(mat3(modelMatrix) * hsObjN);`
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -478,7 +494,7 @@ varying vec3 vHsWorldNormal;`
         `#include <map_fragment>
 float hsWetCapillary = 1.0 - smoothstep(-0.02, 0.07, vHsWorldPos.y - uWaterY);
 float hsWetness = hsWetCapillary * uWaterActive;
-diffuseColor.rgb *= mix(1.0, 0.72, hsWetness);
+diffuseColor.rgb *= mix(1.0, ${wetDarken}, hsWetness);
 
 float hsSubmerged = (1.0 - smoothstep(-0.03, 0.01, vHsWorldPos.y - uWaterY)) * uWaterActive;
 float hsUpFacing = clamp(dot(normalize(vHsWorldNormal), vec3(0.0, 1.0, 0.0)), 0.0, 1.0);
@@ -498,10 +514,11 @@ if (hsSubmerged > 0.01 && uCausticsIntensity > 0.001 && hsUpFacing > 0.05) {
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
 float hsWetRoughMask = (1.0 - smoothstep(-0.02, 0.07, vHsWorldPos.y - uWaterY)) * uWaterActive;
-roughnessFactor = mix(roughnessFactor, max(0.18, roughnessFactor * 0.52), hsWetRoughMask);`
+roughnessFactor = mix(roughnessFactor, max(${minWetRough}, roughnessFactor * ${wetRoughScale}), hsWetRoughMask);`
       );
   };
 
-  material.customProgramCacheKey = () => `hardscape-wet-pbr-v2-${cacheKeySuffix}`;
+  material.customProgramCacheKey = () =>
+    `hardscape-wet-pbr-v3-${cacheKeySuffix}-${wetRoughScale}-${minWetRough}-${wetDarken}`;
   return material;
 }

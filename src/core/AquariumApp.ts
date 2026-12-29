@@ -198,6 +198,7 @@ export class AquariumApp {
     window.addEventListener('resize', this.handleWindowResize);
     window.addEventListener('dragover', this.handleWindowDragOver);
     window.addEventListener('drop', this.handleWindowDrop);
+    document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
 
   public attachModules(modules: AquariumModules): void {
@@ -1135,14 +1136,20 @@ export class AquariumApp {
     }
   };
 
+  private handleVisibilityChange = (): void => {
+    if (!document.hidden) {
+      this.lastFrameTime = performance.now();
+    }
+  };
+
   public start(): void {
     if (this.rafId !== 0) return;
     this.lastFrameTime = performance.now();
     const tick = (now: number) => {
       this.rafId = requestAnimationFrame(tick);
-      const rawDt = (now - this.lastFrameTime) / 1000;
+      const rawDt = Math.max(0, (now - this.lastFrameTime) / 1000);
       this.lastFrameTime = now;
-      // Clamp dt safely so tab-backgrounding never explodes physics or boids
+      // Strictly clamp dt <= 0.05s (and decouple from plant timeSpeed) so tab-switches or 20x plant growth NEVER teleport fauna
       const dt = Math.min(rawDt, 0.05);
       this.elapsedSeconds += dt;
 
@@ -1219,6 +1226,7 @@ export class AquariumApp {
     window.removeEventListener('resize', this.handleWindowResize);
     window.removeEventListener('dragover', this.handleWindowDragOver);
     window.removeEventListener('drop', this.handleWindowDrop);
+    document.removeEventListener('visibilitychange', this.handleVisibilityChange);
     this.viewport.dispose();
     this.cameraController.dispose();
     this.tankModule?.dispose?.();

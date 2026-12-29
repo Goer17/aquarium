@@ -205,6 +205,7 @@ export function createWaterSurfaceMaterial(): {
 export interface WaterVolumeUniforms {
   [uniform: string]: THREE.IUniform<unknown>;
   uTime: THREE.IUniform<number>;
+  uFlowStrength: THREE.IUniform<number>;
   uWaterSurfaceY: THREE.IUniform<number>;
   uMaxWaterY: THREE.IUniform<number>;
   uTopColor: THREE.IUniform<THREE.Color>;
@@ -215,6 +216,8 @@ export interface WaterVolumeUniforms {
 /**
  * Enclosed water body side-wall optical tint & meniscus cross-section sheen
  * visible through the front, left, right, and transparent back glass walls.
+ * Phase-locked with the perimeter wave height of `createWaterSurfaceMaterial`
+ * so the glass waterline never shows gaps or flat lips during wave motion!
  */
 export function createWaterVolumeMaterial(): {
   material: THREE.ShaderMaterial;
@@ -222,6 +225,7 @@ export function createWaterVolumeMaterial(): {
 } {
   const uniforms: WaterVolumeUniforms = {
     uTime: { value: 0 },
+    uFlowStrength: { value: 1.0 },
     uWaterSurfaceY: { value: 0 },
     uMaxWaterY: { value: 3.52 },
     uTopColor: { value: new THREE.Color(0x2899a8) },
@@ -245,6 +249,7 @@ export function createWaterVolumeMaterial(): {
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform float uFlowStrength;
       uniform float uWaterSurfaceY;
       uniform float uMaxWaterY;
       uniform vec3 uTopColor;
@@ -255,10 +260,24 @@ export function createWaterVolumeMaterial(): {
       varying vec3 vWorldNormal;
       varying vec2 vUv;
 
-      void main() {
-        if (uWaterSurfaceY <= 0.01 || vWorldPos.y > uWaterSurfaceY + 0.025) discard;
+      float evalWallWaveHeight(vec2 p, float rawTime, float flow) {
+        float t = rawTime * (0.55 + 0.55 * flow);
+        float amp = 0.016 * (0.25 + 0.75 * flow);
+        float w = 0.0;
+        w += sin(p.x * 2.3 + t * 1.85 + p.y * 0.7) * 0.45;
+        w += sin(p.y * 3.1 - t * 1.55 + p.x * 1.1) * 0.32;
+        w += cos((p.x + p.y) * 4.6 - t * 2.45) * 0.16;
+        w += sin((p.x * 6.8 - p.y * 5.9) + t * 3.2) * 0.07;
+        // Matches WaterSurface boundary wallDamp (0.35) + capillary meniscus lift (+0.020)
+        return w * amp * 0.35 + 0.020;
+      }
 
-        float hNorm = clamp(vWorldPos.y / max(0.15, uWaterSurfaceY), 0.0, 1.0);
+      void main() {
+        if (uWaterSurfaceY <= 0.01) discard;
+        float localTopY = uWaterSurfaceY + evalWallWaveHeight(vWorldPos.xz, uTime, max(0.0, uFlowStrength));
+        if (vWorldPos.y > localTopY) discard;
+
+        float hNorm = clamp(vWorldPos.y / max(0.15, localTopY), 0.0, 1.0);
         vec3 V = normalize(cameraPosition - vWorldPos);
         float ndotv = clamp(abs(dot(normalize(vWorldNormal), V)), 0.0, 1.0);
         float fresnel = pow(1.0 - ndotv, 2.6);
@@ -269,9 +288,9 @@ export function createWaterVolumeMaterial(): {
         float shimmer = sin(vWorldPos.x * 4.5 + uTime * 1.4) * cos(vWorldPos.z * 4.5 - uTime * 1.1);
         baseCol += vec3(0.06, 0.16, 0.18) * max(0.0, shimmer) * hNorm * uLightScale;
 
-        // Crisp meniscus bright band right along the glass-water contact line
-        float distToTop = abs(uWaterSurfaceY - vWorldPos.y);
-        float meniscusLine = exp(-distToTop * 65.0);
+        // Crisp phase-locked meniscus bright band right along the undulating glass waterline
+        float distToTop = max(0.0, localTopY - vWorldPos.y);
+        float meniscusLine = exp(-distToTop * 72.0);
         baseCol = mix(baseCol, vec3(0.78, 0.97, 1.0), meniscusLine * 0.85);
 
         float alpha = mix(0.055, 0.14, fresnel) * (1.15 - 0.3 * hNorm);
@@ -424,12 +443,12 @@ export function createTyndallBeamMaterial(
       void main() {
         if (uIntensity <= 0.001 || uWaterSurfaceY <= 0.08) discard;
 
-        // Strict smooth containment inside the water volume so tilted spotlight cones
-        // NEVER protrude above the water surface or outside glass tank walls!
-        float inWaterTop = smoothstep(uWaterSurfaceY + 0.015, uWaterSurfaceY - 0.10, vWorldPos.y);
-        float inWaterBottom = smoothstep(-0.02, 0.22, vWorldPos.y);
-        float inTankX = smoothstep(uHalfW + 0.01, uHalfW - 0.14, abs(vWorldPos.x));
-        float inTankZ = smoothstep(uHalfD + 0.01, uHalfD - 0.14, abs(vWorldPos.z));
+        // Strict smooth containment inside the inner water cavity so tilted spotlight cones
+        // NEVER protrude above the water surface or bleed outside inner glass walls!
+        float inWaterTop = smoothstep(uWaterSurfaceY - 0.002, uWaterSurfaceY - 0.11, vWorldPos.y);
+        float inWaterBottom = smoothstep(0.02, 0.24, vWorldPos.y);
+        float inTankX = smoothstep(uHalfW - 0.006, uHalfW - 0.14, abs(vWorldPos.x));
+        float inTankZ = smoothstep(uHalfD - 0.006, uHalfD - 0.14, abs(vWorldPos.z));
         float volumeMask = inWaterTop * inWaterBottom * inTankX * inTankZ;
         if (volumeMask <= 0.001) discard;
 

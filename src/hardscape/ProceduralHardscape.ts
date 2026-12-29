@@ -236,7 +236,8 @@ function mergeGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
  */
 function normalizeAndGroundGeometry(
   geometry: THREE.BufferGeometry,
-  targetDims: [number, number, number]
+  targetDims: [number, number, number],
+  reprojectWorldRockUvs = false
 ): THREE.Box3 {
   geometry.computeBoundingBox();
   const box = geometry.boundingBox ?? new THREE.Box3();
@@ -250,14 +251,28 @@ function normalizeAndGroundGeometry(
   const sz = targetDims[2] / Math.max(0.05, size.z);
 
   const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
+  const uv = geometry.getAttribute('uv') as THREE.BufferAttribute | undefined;
   const minY = box.min.y;
   for (let i = 0; i < pos.count; i++) {
     const x = (pos.getX(i) - center.x) * sx;
     const y = (pos.getY(i) - minY) * sy;
     const z = (pos.getZ(i) - center.z) * sz;
     pos.setXYZ(i, x, y, z);
+
+    if (reprojectWorldRockUvs && uv) {
+      // Aspect-preserving seamless 3D world-unit rock UV projection:
+      // zero atan2 back-seam tearing, zero top-pole pinching, and uniform mineral/vein scale across all rock sizes!
+      uv.setXY(
+        i,
+        (x * 0.80 + z * 0.60) * 0.72 + 0.5,
+        (y * 0.88 + z * 0.32 - x * 0.22) * 0.72 + 0.5
+      );
+    }
   }
   pos.needsUpdate = true;
+  if (reprojectWorldRockUvs && uv) {
+    uv.needsUpdate = true;
+  }
   geometry.computeVertexNormals();
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
@@ -605,7 +620,8 @@ function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
       const b = (i + 1) * (radialSegs + 1) + j;
       const c = (i + 1) * (radialSegs + 1) + (j + 1);
       const d = i * (radialSegs + 1) + (j + 1);
-      indices.push(a, b, d, b, c, d);
+      // Outward counter-clockwise front-face winding around arch tube cross-section
+      indices.push(a, d, b, b, d, c);
     }
   }
 
@@ -756,16 +772,21 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
       const b = (i + 1) * ringVerts + j;
       const c = (i + 1) * ringVerts + (j + 1);
       const d = i * ringVerts + (j + 1);
-      indices.push(a, b, d, b, c, d);
+      // Outward counter-clockwise front-face winding (since N x B = -T)
+      indices.push(a, d, b, b, d, c);
     }
   }
 
-  // Cap start & end rings cleanly
+  // Cap start & end rings cleanly with matching end-ring UVs (zero UV smearing) & outward normals
   const startCapIdx = (tSegs + 1) * ringVerts;
   const endCapIdx = startCapIdx + 1;
+  const endV = totalLen / Math.max(0.18, spec.rStart * 4.5);
+
   positions[startCapIdx * 3] = samplePts[0].x;
   positions[startCapIdx * 3 + 1] = samplePts[0].y;
   positions[startCapIdx * 3 + 2] = samplePts[0].z;
+  uvs[startCapIdx * 2] = 0.75;
+  uvs[startCapIdx * 2 + 1] = 0.0;
   colors[startCapIdx * 3] = 0.65;
   colors[startCapIdx * 3 + 1] = 0.62;
   colors[startCapIdx * 3 + 2] = 0.58;
@@ -774,11 +795,14 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
   positions[endCapIdx * 3] = endPt.x;
   positions[endCapIdx * 3 + 1] = endPt.y;
   positions[endCapIdx * 3 + 2] = endPt.z;
+  uvs[endCapIdx * 2] = 0.75;
+  uvs[endCapIdx * 2 + 1] = endV;
   colors[endCapIdx * 3] = 0.95;
   colors[endCapIdx * 3 + 1] = 0.90;
   colors[endCapIdx * 3 + 2] = 0.82;
 
   for (let j = 0; j < rSegs; j++) {
+    // Since N x B = +T: start cap outward is -T (j+1, j) and end cap outward is +T (j, j+1)
     indices.push(startCapIdx, j + 1, j);
     const lastRing = tSegs * ringVerts;
     indices.push(endCapIdx, lastRing + j, lastRing + j + 1);
@@ -1044,12 +1068,30 @@ function buildDriftwoodGeometry(
     }
 
     case 'azalea_cliff': {
-      // Asymmetric cliff-cascading root sweeping sideways and downward
+      // Sturdy ground-anchoring root collar + asymmetric cliff-cascading root sweeping sideways
+      parts.push(
+        buildSplineBranchGeometry({
+          points: [
+            new THREE.Vector3(-0.84, 0.0, -0.06),
+            new THREE.Vector3(-0.82, 0.32, -0.10),
+            new THREE.Vector3(-0.78, 0.64, -0.14),
+          ],
+          rStart: 0.19,
+          rEnd: 0.16,
+          tubularSegments: 10,
+          radialSegments: 9,
+          flutes: 7,
+          fluteAmp: 0.22,
+          twist: 1.8,
+          flareBase: 0.42,
+          seed: seed + 11,
+        })
+      );
       addRecursiveBranches(
-        new THREE.Vector3(-0.85, 0.65, -0.15),
+        new THREE.Vector3(-0.80, 0.62, -0.14),
         new THREE.Vector3(0.88, 0.25, 0.22),
         1.45,
-        0.19,
+        0.18,
         0,
         2,
         0.48,
@@ -1058,7 +1100,7 @@ function buildDriftwoodGeometry(
         false
       );
       addRecursiveBranches(
-        new THREE.Vector3(-0.75, 0.58, -0.1),
+        new THREE.Vector3(-0.75, 0.56, -0.10),
         new THREE.Vector3(0.55, -0.35, 0.55),
         1.15,
         0.13,
@@ -1089,8 +1131,26 @@ function buildDriftwoodGeometry(
     }
 
     case 'azalea_claw': {
-      // Elevated gnarled crown with 5 grasping downward dragon-claw roots
+      // Sculpted gnarled crown knot with 5 grasping downward dragon-claw roots
       const crown = new THREE.Vector3(0, 0.95, 0);
+      parts.push(
+        buildSplineBranchGeometry({
+          points: [
+            new THREE.Vector3(0, 0.74, 0),
+            new THREE.Vector3(0.03, 0.94, -0.02),
+            new THREE.Vector3(-0.04, 1.12, 0.03),
+          ],
+          rStart: 0.19,
+          rEnd: 0.11,
+          tubularSegments: 10,
+          radialSegments: 10,
+          flutes: 8,
+          fluteAmp: 0.22,
+          twist: 2.2,
+          brokenTip: true,
+          seed: seed + 7,
+        })
+      );
       for (let k = 0; k < 5; k++) {
         const ang = (k / 5) * Math.PI * 2 + 0.25;
         const mid = new THREE.Vector3(Math.cos(ang) * 0.48, 0.65, Math.sin(ang) * 0.48);
@@ -1326,8 +1386,26 @@ function buildDriftwoodGeometry(
     }
 
     case 'spiderwood_hanging': {
-      // High root knot cascading fine aerial tendrils downward
+      // Anchored root trunk rising to high knot and cascading fine aerial tendrils downward
       const top = new THREE.Vector3(-0.35, 1.35, -0.15);
+      parts.push(
+        buildSplineBranchGeometry({
+          points: [
+            new THREE.Vector3(-0.48, 0.0, -0.22),
+            new THREE.Vector3(-0.44, 0.68, -0.20),
+            top.clone(),
+          ],
+          rStart: 0.11,
+          rEnd: 0.085,
+          tubularSegments: 12,
+          radialSegments: 8,
+          flutes: 6,
+          fluteAmp: 0.16,
+          twist: 2.2,
+          flareBase: 0.38,
+          seed: seed + 23,
+        })
+      );
       for (let k = 0; k < 5; k++) {
         const ang = (k / 5) * Math.PI * 1.4 - 0.3;
         addRecursiveBranches(
@@ -1674,15 +1752,15 @@ function analyzePrototypeFeatures(
       new THREE.Vector3(hx * 0.45, size.y * 0.75, 0)
     );
   } else if (spec.woodArchetype === 'hollow_log') {
-    // True hollow tunnel collider (left wall, right wall, top bark roof)
+    // True hollow tunnel collider nestled 3.5mm into substrate granules
     colliderBoxes.push(
       {
-        halfExtents: new THREE.Vector3(hx * 0.90, hy * 0.65, hz * 0.16),
-        offset: new THREE.Vector3(0, hy * 0.65, -hz * 0.72),
+        halfExtents: new THREE.Vector3(hx * 0.90, Math.max(0.04, hy * 0.65 - 0.018), hz * 0.16),
+        offset: new THREE.Vector3(0, hy * 0.65 + 0.018, -hz * 0.72),
       },
       {
-        halfExtents: new THREE.Vector3(hx * 0.90, hy * 0.65, hz * 0.16),
-        offset: new THREE.Vector3(0, hy * 0.65, hz * 0.72),
+        halfExtents: new THREE.Vector3(hx * 0.90, Math.max(0.04, hy * 0.65 - 0.018), hz * 0.16),
+        offset: new THREE.Vector3(0, hy * 0.65 + 0.018, hz * 0.72),
       },
       {
         halfExtents: new THREE.Vector3(hx * 0.90, hy * 0.18, hz * 0.72),
@@ -1726,11 +1804,12 @@ function analyzePrototypeFeatures(
       new THREE.Vector3(-hx * 0.48, size.y * 0.60, -hz * 0.22)
     );
   } else {
-    // Tapered 2-tier rock compound collider (broad stable base + narrower upper peak) for natural stacking
+    // Tapered 2-tier rock compound collider nestled ~5.5mm into 3D substrate pellets so stones never hover on slopes
+    const baseHalfY = Math.max(0.03, hy * 0.48 - 0.028);
     colliderBoxes.push(
       {
-        halfExtents: new THREE.Vector3(hx * 0.80, hy * 0.48, hz * 0.80),
-        offset: new THREE.Vector3(0, hy * 0.48, 0),
+        halfExtents: new THREE.Vector3(hx * 0.76, baseHalfY, hz * 0.76),
+        offset: new THREE.Vector3(0, baseHalfY + 0.055, 0),
       },
       {
         halfExtents: new THREE.Vector3(hx * 0.52, hy * 0.44, hz * 0.52),
@@ -1868,7 +1947,13 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
     });
   }
 
-  const localBoundingBox = normalizeAndGroundGeometry(geometry, spec.baseDimensions);
+  const reprojectRockUvs =
+    spec.category === 'rock' && spec.rockArchetype !== 'lava_arch';
+  const localBoundingBox = normalizeAndGroundGeometry(
+    geometry,
+    spec.baseDimensions,
+    reprojectRockUvs
+  );
   const size = new THREE.Vector3();
   localBoundingBox.getSize(size);
   const boundingRadius = size.length() * 0.5;

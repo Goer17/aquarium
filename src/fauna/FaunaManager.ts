@@ -44,6 +44,7 @@ const _xAxis = new THREE.Vector3();
 const _yAxis = new THREE.Vector3();
 const _zAxis = new THREE.Vector3();
 const _mat4 = new THREE.Matrix4();
+const _zeroMat4 = new THREE.Matrix4().makeScale(0, 0, 0);
 
 let nextFaunaUidCounter = 1;
 
@@ -201,8 +202,9 @@ export class FaunaManager implements IFaunaModule {
             THREE.MathUtils.clamp(px, -halfW, halfW),
             THREE.MathUtils.clamp(pz, -halfD, halfD)
           );
-          const maxWallSpawnY = Math.max(wallSub + L * 0.7, effectiveWaterY - (L * 0.75 + 0.09));
-          py = randRange(Math.min(maxWallSpawnY, wallSub + L * 0.65), maxWallSpawnY);
+          const minWallSpawnY = wallSub + L * 1.1 * 0.84 + 0.11;
+          const maxWallSpawnY = Math.max(minWallSpawnY + 0.04, effectiveWaterY - (L * 1.1 * 0.8 + 0.09));
+          py = randRange(Math.min(maxWallSpawnY, minWallSpawnY), maxWallSpawnY);
           forward.set(randRange(-0.5, 0.5), randRange(-0.5, 0.8), randRange(-0.5, 0.5));
           forward.addScaledVector(up, -forward.dot(up)).normalize();
           targetNormal.copy(up);
@@ -388,6 +390,9 @@ export class FaunaManager implements IFaunaModule {
       const safeW = Math.max(0.04, halfW - margin);
       const safeD = Math.max(0.04, halfD - margin);
       const glassEps = Math.max(0.025, a.def.bodyLength * 0.14);
+      if (a.state === 'turn_corner') {
+        a.state = a.def.id === 'orange_rabbit_snail' ? 'crawl_substrate' : 'crawl_glass';
+      }
       if (a.state === 'crawl_glass' || a.state === 'perch_glass') {
         if (a.glassWall === 'front') {
           a.position.z = halfD - glassEps;
@@ -431,8 +436,9 @@ export class FaunaManager implements IFaunaModule {
   }
 
   public update(dt: number, elapsed: number): void {
-    if (this.agents.length === 0) return;
-    this.ai.update(this.agents, this.ctx, dt, elapsed);
+    if (this.agents.length === 0 || !Number.isFinite(dt) || dt <= 0) return;
+    const safeDt = Math.min(dt, 0.05);
+    this.ai.update(this.agents, this.ctx, safeDt, elapsed);
     this.syncInstancedBatches();
   }
 
@@ -499,6 +505,10 @@ export class FaunaManager implements IFaunaModule {
     mesh.renderOrder = asset.material.transparent ? 6 : 0;
     // Prevent premature culling when origin leaves frustum on large 100/160cm tanks!
     mesh.frustumCulled = false;
+    for (let k = 0; k < newCapacity; k++) {
+      mesh.setMatrixAt(k, _zeroMat4);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
     mesh.count = 0;
     mesh.visible = false;
 

@@ -61,6 +61,13 @@ interface InternalPlantRecord extends PlacedPlant {
   /** Throttled light-field cache (0.5s TTL shared between growth & pearling) */
   cachedLight: number;
   nextLightQueryTime: number;
+  /** Per-instance organic genetic stature, personal water-surface clearance & outward bouquet lean */
+  heightHash: number;
+  ceilingHash: number;
+  bushHash: number;
+  leanDirX: number;
+  leanDirZ: number;
+  leanStrength: number;
 }
 
 interface InstancedLodSlot {
@@ -330,6 +337,18 @@ export class PlantManager implements IPlantModule {
       options?.colorFactor ??
       (spec.reddeningSensitivity > 0.75 ? 0.36 : spec.reddeningSensitivity * 0.22);
 
+    const phase = Math.random() * Math.PI * 2;
+    const fractHash = (x: number): number => {
+      const s = Math.sin(x) * 43758.5453123;
+      return s - Math.floor(s);
+    };
+    const heightHash = fractHash(phase * 19.131 + pos.x * 3.71 + 1.37);
+    const ceilingHash = fractHash(phase * 47.713 + pos.z * 5.13 + 7.91);
+    const bushHash = fractHash(phase * 83.271 + pos.x * 2.19 - pos.z * 1.83 + 3.17);
+    const normX = clamp(pos.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96);
+    const normZ = clamp(pos.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96);
+    const leanVec = this.computeOutwardCanopyLean(pos.x, pos.z, normX, normZ, phase);
+
     const record: InternalPlantRecord = {
       uid,
       speciesId: spec.id,
@@ -344,7 +363,7 @@ export class PlantManager implements IPlantModule {
       glueAnchor,
       isRunnerChild: options?.isRunnerChild ?? false,
       spec,
-      phase: Math.random() * Math.PI * 2,
+      phase,
       runnerEnergy: Math.random() * 0.35,
       runnerSaturated: false,
       saturationCooldown: 0,
@@ -355,10 +374,21 @@ export class PlantManager implements IPlantModule {
       surfaceBend: 0,
       originScale: baseScale,
       originTankSpan: Math.max(1.0, tankSpan),
-      normX: clamp(pos.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96),
-      normZ: clamp(pos.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96),
+      normX,
+      normZ,
       cachedLight: 0.9,
       nextLightQueryTime: 0,
+      heightHash,
+      ceilingHash,
+      bushHash,
+      leanDirX: leanVec.x,
+      leanDirZ: leanVec.z,
+      leanStrength:
+        spec.category === 'background'
+          ? 0.11 + 0.15 * fractHash(phase * 31.7 + 2.5)
+          : spec.archetype === 'whorled_stem'
+            ? 0.09 + 0.11 * fractHash(phase * 31.7 + 2.5)
+            : 0.04 + 0.06 * fractHash(phase * 31.7 + 2.5),
     };
 
     this.computeGrowthMultipliers(record);
@@ -1202,6 +1232,12 @@ export class PlantManager implements IPlantModule {
     }
 
     this._tmpAlignUp.copy(rec.worldNormal).lerp(WORLD_UP, upBlend);
+    if (!rec.glueAnchor && rec.category !== 'foreground') {
+      // Progressive outward radial canopy splay as midground/background stems mature!
+      const growthSplay = clamp((rec.maturity - 0.35) / 1.35, 0, 1) * rec.leanStrength;
+      this._tmpAlignUp.x += rec.leanDirX * growthSplay;
+      this._tmpAlignUp.z += rec.leanDirZ * growthSplay;
+    }
     if (this._tmpAlignUp.lengthSq() < 1e-5) {
       this._tmpAlignUp.set(0.2, 1, 0).normalize();
     } else {
@@ -1218,10 +1254,10 @@ export class PlantManager implements IPlantModule {
     const sy = rec.scale * rec.heightGrowthMul * trimY;
     this._tmpScale.set(sxz, sy, sxz);
 
-    // Embed substrate roots 0.008 units (~0.8mm) into granular soil so zero gap appears on slopes
+    // Sub-soil root geometry (-0.075..-0.016) embeds directly into 3D granular aqua soil
     this._tmpPos.copy(rec.position);
     if (!rec.glueAnchor) {
-      this._tmpPos.y -= 0.008;
+      this._tmpPos.y -= 0.012;
     }
 
     outMat.compose(this._tmpPos, this._tmpQuatFinal, this._tmpScale);
@@ -1230,48 +1266,112 @@ export class PlantManager implements IPlantModule {
   /* ==========================================================================
    * INTERNAL: ECOLOGICAL GROWTH & RUNNER CARPETING (时间加速生长模拟)
    * ======================================================================== */
+  /**
+   * Computes an organic outward lateral splay vector pointing away from crowded neighbor clumps
+   * and glass walls so growing stem bushes fan outward like real Dutch/Nature aquascapes.
+   */
+  private computeOutwardCanopyLean(
+    x: number,
+    z: number,
+    normX: number,
+    normZ: number,
+    phase: number,
+    excludeUid?: string
+  ): { x: number; z: number } {
+    let rx = -normX * 0.32 + Math.cos(phase * 2.31) * 0.42;
+    let rz = -normZ * 0.38 + Math.sin(phase * 2.31) * 0.42;
+
+    const cx = Math.floor(x / this.gridCellSize);
+    const cz = Math.floor(z / this.gridCellSize);
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        const cell = this.spatialGrid.get(this.gridKey(cx + dx, cz + dz));
+        if (!cell) continue;
+        for (let i = 0; i < cell.length; i++) {
+          const other = cell[i];
+          if (other.uid === excludeUid || other.category === 'foreground') continue;
+          const ox = x - other.position.x;
+          const oz = z - other.position.z;
+          const dSq = ox * ox + oz * oz;
+          if (dSq > 1e-5 && dSq < 0.85 * 0.85) {
+            const inv = (0.85 - Math.sqrt(dSq)) / Math.sqrt(dSq);
+            rx += ox * inv * 0.65;
+            rz += oz * inv * 0.65;
+          }
+        }
+      }
+    }
+
+    const len = Math.hypot(rx, rz);
+    if (len < 1e-4) {
+      return { x: Math.cos(phase), z: Math.sin(phase) };
+    }
+    return { x: rx / len, z: rz / len };
+  }
+
   private computeGrowthMultipliers(rec: InternalPlantRecord): void {
     const m = rec.maturity;
     const waterState = this.ctx ? this.ctx.getWaterState() : FALLBACK_WATER_STATE;
+    const surfY =
+      waterState.waterSurfaceY > 0.25 ? waterState.waterSurfaceY : this.tankSpec.height * 0.9;
 
     if (rec.category === 'foreground') {
-      // Foreground carpets & moss cushions: emerge from compact shoots and widen into lush cushions
-      rec.bushGrowthMul = 0.42 + 0.72 * Math.min(1.45, Math.pow(m, 0.75));
-      rec.heightGrowthMul = 0.48 + 0.58 * Math.min(1.3, Math.pow(m, 0.8));
+      // Foreground carpets & moss cushions: undulating cushion mounds with per-clump stature variation
+      const stature = 0.82 + 0.36 * rec.heightHash;
+      rec.bushGrowthMul =
+        (0.42 + 0.74 * Math.min(1.48, Math.pow(m, 0.75))) * (0.9 + 0.2 * rec.bushHash);
+      rec.heightGrowthMul = (0.46 + 0.6 * Math.min(1.32, Math.pow(m, 0.8))) * stature;
       rec.surfaceBend = 0;
     } else if (rec.category === 'midground') {
-      // Midground rosettes & rhizome epiphytes: thicken bushiness & keep crowns cleanly below water surface in nano tanks
-      const rawBush = 0.56 + 0.62 * Math.min(1.5, Math.pow(m, 0.82));
-      const rawHeight = 0.62 + 0.52 * Math.min(1.42, Math.pow(m, 0.85));
-      const ceilingY =
-        waterState.waterSurfaceY > 0.25
-          ? waterState.waterSurfaceY - 0.06
-          : this.tankSpec.height * 0.86;
-      const availH = Math.max(0.22, ceilingY - rec.position.y);
+      // Midground rosettes, epiphytes & stem bushes: staggered ceilings + outward lateral crown spread
+      const stature = 0.74 + 0.42 * rec.heightHash;
+      const rawBush =
+        (0.56 + 0.7 * Math.min(1.55, Math.pow(m, 0.8))) * (0.9 + 0.22 * rec.bushHash);
+      const rawHeight = (0.58 + 0.56 * Math.min(1.45, Math.pow(m, 0.85))) * stature;
+
+      const personalCeilingY = surfY - (0.07 + rec.ceilingHash * 0.38);
+      const availH = Math.max(0.22, personalCeilingY - rec.position.y);
       const maxCrownH = Math.max(0.25, rec.spec.maxHeight * rec.scale);
-      const heightCap = clamp(availH / maxCrownH, 0.35, 1.5);
-      rec.heightGrowthMul = Math.min(rawHeight, heightCap);
-      rec.bushGrowthMul = Math.min(rawBush, Math.max(0.45, heightCap * 1.08));
-      rec.surfaceBend = 0;
+      const personalCap = clamp(availH / maxCrownH, 0.35, 1.55) * (0.86 + 0.22 * rec.heightHash);
+
+      const ratio = rawHeight / Math.max(0.25, personalCap);
+      const softRatio =
+        ratio <= 0.74 ? ratio : 0.74 + 0.26 * Math.tanh((ratio - 0.74) / 0.34);
+      rec.heightGrowthMul = personalCap * softRatio;
+      rec.bushGrowthMul = rawBush;
+      rec.surfaceBend =
+        rec.spec.archetype === 'whorled_stem'
+          ? clamp((m - 0.45) * 0.52 + Math.max(0, ratio - 0.72) * 0.45, 0, 0.9)
+          : clamp((m - 0.65) * 0.26, 0, 0.42);
     } else {
-      // Background stem/ribbon/whorl plants: elongate vertically toward water surface!
-      const rawHeightMul = 0.52 + 0.78 * m;
-      const waterTop =
-        waterState.waterSurfaceY > 0.25
-          ? waterState.waterSurfaceY + 0.12
-          : this.tankSpec.height * 0.88;
-      const headroom = Math.max(0.35, waterTop - rec.position.y);
-      const baseCrownH = Math.max(0.4, rec.spec.maxHeight * 0.72 * rec.scale);
-      const maxReachMul = clamp((headroom / baseCrownH) * 1.12, 0.55, 2.25);
+      // Background stem/ribbon/whorl plants:
+      // 1) Staggered personal genetic height (0.60x..1.18x) + personal water-surface clearance (waterY - (0.06..0.56))
+      // 2) Smooth tanh asymptotic arching instead of flat ceiling clamping (NEVER squishes or aligns whorl planes!)
+      // 3) Generous outward lateral canopy spread (bushGrowthMul & surfaceBend bouquet arch) during growth!
+      const stature = 0.6 + 0.58 * rec.heightHash;
+      const rawHeightMul = (0.46 + 0.74 * m) * stature;
 
-      rec.heightGrowthMul = Math.min(rawHeightMul, maxReachMul);
-      rec.bushGrowthMul = 0.65 + 0.42 * Math.min(1.45, Math.pow(m, 0.75));
+      const personalCeilingY = surfY - (0.06 + rec.ceilingHash * 0.5);
+      const headroom = Math.max(0.32, personalCeilingY - rec.position.y);
+      const baseCrownH = Math.max(0.38, rec.spec.maxHeight * 0.74 * rec.scale);
+      const personalMaxMul =
+        clamp(headroom / baseCrownH, 0.46, 2.25) * (0.8 + 0.28 * rec.heightHash);
 
-      const estCrownTop =
-        rec.position.y + baseCrownH * rec.heightGrowthMul * rec.trimHeightFactor;
-      const surfRef =
-        waterState.waterSurfaceY > 0.25 ? waterState.waterSurfaceY : this.tankSpec.height * 0.88;
-      rec.surfaceBend = clamp((estCrownTop - (surfRef - 0.35)) / 0.48, 0, 1);
+      const ratio = rawHeightMul / Math.max(0.25, personalMaxMul);
+      const softRatio =
+        ratio <= 0.72 ? ratio : 0.72 + 0.28 * Math.tanh((ratio - 0.72) / 0.36);
+      rec.heightGrowthMul = personalMaxMul * softRatio;
+
+      const growthProgress = clamp((m - 0.3) / 1.45, 0, 1);
+      rec.bushGrowthMul =
+        (0.62 + 0.72 * Math.pow(growthProgress, 0.78)) * (0.88 + 0.24 * rec.bushHash);
+
+      // Drive smooth parabolic outward bouquet splay & water-surface arch in GPU vertex shader!
+      rec.surfaceBend = clamp(
+        0.24 * growthProgress + 0.76 * clamp(ratio - 0.6, 0, 1.05),
+        0,
+        1.0
+      );
     }
   }
 
@@ -1308,8 +1408,8 @@ export class PlantManager implements IPlantModule {
       const deltaGrowth = simStep * spec.growthRate * lightGrowthFactor * submergenceBoost;
       let changed = false;
 
-      // 1. Advance maturity according to category ceiling
-      const maxMaturity =
+      // 1. Advance maturity according to staggered per-instance category ceiling
+      const baseMaxMaturity =
         rec.category === 'background'
           ? 1.85
           : rec.category === 'midground'
@@ -1317,13 +1417,26 @@ export class PlantManager implements IPlantModule {
             : rec.glueAnchor
               ? 1.42
               : 1.18;
+      const maxMaturity = baseMaxMaturity * (0.82 + 0.26 * rec.heightHash);
 
       if (rec.maturity < maxMaturity) {
         const prevM = rec.maturity;
-        // Baby runner shoots sprout briskly so new carpet runners visibly unfurl
+        // Baby runner shoots sprout briskly so new carpet & side-shoot runners visibly unfurl
         const sproutBoost = rec.maturity < 0.55 ? 1.65 : 1.0;
         rec.maturity = Math.min(maxMaturity, rec.maturity + deltaGrowth * sproutBoost);
         if (Math.abs(rec.maturity - prevM) > 0.0015) {
+          if (!rec.glueAnchor && rec.category !== 'foreground') {
+            const lean = this.computeOutwardCanopyLean(
+              rec.position.x,
+              rec.position.z,
+              rec.normX,
+              rec.normZ,
+              rec.phase,
+              rec.uid
+            );
+            rec.leanDirX = rec.leanDirX * 0.85 + lean.x * 0.15;
+            rec.leanDirZ = rec.leanDirZ * 0.85 + lean.z * 0.15;
+          }
           this.computeGrowthMultipliers(rec);
           changed = true;
         }
@@ -1370,11 +1483,17 @@ export class PlantManager implements IPlantModule {
         if (batch) batch.dirty = true;
       }
 
-      // 3. Horizontal runner spreading for foreground carpets (铺满成坪) & stolon Vallisneria
+      // 3. Horizontal runner spreading for foreground carpets (铺满成坪), stolon Vallisneria,
+      // AND stepped shorter peripheral side-shoots around mature stem/rosette bushes!
+      const isStemBushExpand =
+        !rec.isRunnerChild &&
+        rec.maturity >= 1.02 &&
+        (spec.spreadHabit === 'vertical_stem' || spec.spreadHabit === 'rosette_bush');
       const canSendRunners =
         !rec.glueAnchor &&
-        rec.maturity >= 0.68 &&
-        (rec.category === 'foreground' || spec.spreadHabit === 'ribbon_stolon') &&
+        (isStemBushExpand ||
+          (rec.maturity >= 0.68 &&
+            (rec.category === 'foreground' || spec.spreadHabit === 'ribbon_stolon'))) &&
         this.orderedPlants.length < maxTotalPlants &&
         runnerSpawnsThisFrame < maxSpawnsPerFrame;
 
@@ -1385,7 +1504,12 @@ export class PlantManager implements IPlantModule {
             rec.runnerSaturated = false;
           }
         } else {
-          const spreadSpeed = rec.category === 'foreground' ? 1.45 : 0.42;
+          const spreadSpeed =
+            rec.category === 'foreground'
+              ? 1.45
+              : spec.spreadHabit === 'ribbon_stolon'
+                ? 0.44
+                : 0.32;
           rec.runnerEnergy += deltaGrowth * spreadSpeed;
           if (rec.runnerEnergy >= 0.65) {
             rec.runnerEnergy = 0;
@@ -1404,18 +1528,26 @@ export class PlantManager implements IPlantModule {
     obstacles: HardscapeObstacle[]
   ): boolean {
     const spec = parent.spec;
-    const minSpacing = Math.max(0.14, spec.spreadRadius * 0.68);
+    const isBushSideShoot =
+      spec.spreadHabit === 'vertical_stem' || spec.spreadHabit === 'rosette_bush';
+    const minSpacing = isBushSideShoot
+      ? Math.max(0.24, spec.clumpRadius * 0.88)
+      : Math.max(0.14, spec.spreadRadius * 0.68);
     const minSpacingSq = minSpacing * minSpacing;
     const margin = this.getWallMargin(spec);
     const halfW = this.tankSpec.width * 0.5 - margin;
     const halfD = this.tankSpec.depth * 0.5 - margin;
 
-    const baseAngle = Math.random() * Math.PI * 2;
+    const outwardAngle = Math.atan2(parent.leanDirZ, parent.leanDirX);
+    const baseAngle = isBushSideShoot ? outwardAngle : Math.random() * Math.PI * 2;
     const attempts = 7;
 
     for (let a = 0; a < attempts; a++) {
-      const angle = baseAngle + (a / attempts) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
-      const dist = spec.spreadRadius * (0.76 + 0.36 * Math.random());
+      const spreadArc = isBushSideShoot ? (a === 0 ? 0 : ((a % 2 === 1 ? 1 : -1) * Math.ceil(a / 2) * 0.62)) : (a / attempts) * Math.PI * 2;
+      const angle = baseAngle + spreadArc + (Math.random() - 0.5) * 0.35;
+      const dist = isBushSideShoot
+        ? Math.max(spec.spreadRadius, spec.clumpRadius * 0.92) * (0.9 + 0.38 * Math.random())
+        : spec.spreadRadius * (0.76 + 0.36 * Math.random());
       const nx = parent.position.x + Math.cos(angle) * dist;
       const nz = parent.position.z + Math.sin(angle) * dist;
 
@@ -1430,10 +1562,13 @@ export class PlantManager implements IPlantModule {
 
       const mound = this.computeSpatialMoundFactor(nx, nz, spec.category);
       this._tmpCandidate.set(nx, ny, nz);
+      const childScale = isBushSideShoot
+        ? clamp(parent.scale * (0.68 + 0.24 * Math.random()), 0.32, 1.35)
+        : clamp(mound.scaleMul * (0.86 + Math.random() * 0.26), 0.52, 1.48);
       const child = this.addPlant(spec.id, this._tmpCandidate, {
-        scale: clamp(mound.scaleMul * (0.86 + Math.random() * 0.26), 0.52, 1.48),
+        scale: childScale,
         rotationY: Math.random() * Math.PI * 2,
-        maturity: 0.18,
+        maturity: isBushSideShoot ? 0.26 : 0.18,
         colorFactor: parent.colorFactor * 0.7,
         isRunnerChild: true,
       });

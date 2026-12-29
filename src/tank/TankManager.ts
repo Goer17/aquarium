@@ -265,8 +265,8 @@ export class TankManager implements ITankModule {
     const outerD = D + 2 * t;
     const eps = 0.002; // 0.2mm clearance to prevent z-fighting with inner substrate skirts
 
-    // 1. Pedestal Cabinet & EVA Mat below y = -t
-    const pedestal = createTankPedestalGroup(dims);
+    // 1. Pedestal Cabinet & EVA Mat strictly below BottomGlass (-t - eps)
+    const pedestal = createTankPedestalGroup(dims, eps + 0.0006);
     this.structureGroup.add(pedestal);
 
     // 2. Bottom Ultra-Clear Glass Slab (y in [-t - eps, -eps])
@@ -346,30 +346,32 @@ export class TankManager implements ITankModule {
     this.structureGroup.add(seams);
 
     // 8. Green-Tinted Refractive 45° Bevelled Glass Edge Rims
-    this.bevelRimGroup = createGreenBevelRimGroup(dims, this.greenBevelMaterial, true);
+    this.bevelRimGroup = createGreenBevelRimGroup(dims, this.greenBevelMaterial, true, eps);
     this.structureGroup.add(this.bevelRimGroup);
 
     // 9. Opaque Backdrop Sheet Group on -Z (for 'black' & 'custom' modes)
-    // Placed right behind the back glass outer face (-D/2 - t - 0.005) so it renders
-    // in the opaque pass (visible through transmissive front/side/back ultra-clear glass!)
+    // Placed right behind the back glass outer face (-D/2 - t - eps - 0.004) with generous
+    // clearance between frontSheet and backCasing so zero far-distance Z-fighting can occur.
     this.backdropBoardGroup = new THREE.Group();
     this.backdropBoardGroup.name = 'BackdropBoard';
 
-    const boardZ = -D * 0.5 - t - 0.006;
+    const boardZ = -D * 0.5 - t - eps - 0.005;
+    const sheetH = H + t + eps;
+    const sheetCenterY = (H - t - eps) * 0.5;
     const frontSheet = new THREE.Mesh(
-      new THREE.PlaneGeometry(outerW, H + t),
+      new THREE.PlaneGeometry(outerW, sheetH),
       this.backdropFrontMat
     );
-    frontSheet.position.set(0, (H - t) * 0.5, boardZ);
+    frontSheet.position.set(0, sheetCenterY, boardZ);
     frontSheet.receiveShadow = true;
     frontSheet.raycast = () => {};
     this.backdropBoardGroup.add(frontSheet);
 
     const backCasing = new THREE.Mesh(
-      new THREE.BoxGeometry(outerW, H + t, 0.016),
+      new THREE.BoxGeometry(outerW, sheetH, 0.018),
       this.backdropBackMat
     );
-    backCasing.position.set(0, (H - t) * 0.5, boardZ - 0.01);
+    backCasing.position.set(0, sheetCenterY, boardZ - 0.015);
     backCasing.castShadow = false;
     backCasing.raycast = () => {};
     this.backdropBoardGroup.add(backCasing);
@@ -460,6 +462,7 @@ export class TankManager implements ITankModule {
     tex.wrapT = THREE.ClampToEdgeWrapping;
     tex.minFilter = THREE.LinearMipmapLinearFilter;
     tex.magFilter = THREE.LinearFilter;
+    tex.anisotropy = 8;
     tex.generateMipmaps = true;
 
     const width =

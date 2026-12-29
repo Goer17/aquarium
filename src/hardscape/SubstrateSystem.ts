@@ -9,15 +9,18 @@ import {
   applyWetSubmergedShader,
   fbm3,
   getSubstrateTextureBundle,
+  mulberry32,
+  noise3,
 } from './ProceduralTextures';
 
-const SEG_X = 96;
-const SEG_Z = 64;
-const COLS = SEG_X + 1; // 97
-const ROWS = SEG_Z + 1; // 65
-const SKIRT_LAYERS = 4; // 5 horizontal rows from top contour down to y=0
+const SEG_X = 128;
+const SEG_Z = 88;
+const COLS = SEG_X + 1; // 129
+const ROWS = SEG_Z + 1; // 89
+const SKIRT_LAYERS = 5; // 6 horizontal rows: subtle top chamfer lip down to y=FLOOR_Y
 const WALL_INSET = 0.004; // Avoid Z-fighting against inner tank glass at +-W/2, +-D/2
 const FLOOR_Y = 0.003;
+const MAX_GRANULES = 3400;
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -25,6 +28,233 @@ function clamp(v: number, lo: number, hi: number): number {
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
+}
+
+interface GranuleTypeProfile {
+  baseCount: number;
+  minRadius: number;
+  maxRadius: number;
+  squashYMin: number;
+  squashYMax: number;
+  embedRatio: number; // Center Y offset relative to surface: +embedRatio * radiusY
+  geometryKind: 'smooth_pellet' | 'angular_grit';
+  roughness: number;
+  wetRoughnessScale: number;
+  minWetRoughness: number;
+  envMapIntensity: number;
+  palette: Array<[number, number, number]>;
+}
+
+const GRANULE_PROFILES: Record<SubstrateTypeId, GranuleTypeProfile> = {
+  aqua_soil: {
+    baseCount: 3400,
+    minRadius: 0.017,
+    maxRadius: 0.029,
+    squashYMin: 0.78,
+    squashYMax: 0.96,
+    embedRatio: 0.24,
+    geometryKind: 'smooth_pellet',
+    roughness: 0.93,
+    wetRoughnessScale: 0.90,
+    minWetRoughness: 0.78,
+    envMapIntensity: 0.32,
+    palette: [
+      [0.165, 0.138, 0.118],
+      [0.212, 0.174, 0.146],
+      [0.138, 0.116, 0.101],
+      [0.248, 0.198, 0.162],
+      [0.184, 0.152, 0.131],
+    ],
+  },
+  pebbles: {
+    baseCount: 2100,
+    minRadius: 0.042,
+    maxRadius: 0.095,
+    squashYMin: 0.44,
+    squashYMax: 0.64,
+    embedRatio: 0.18,
+    geometryKind: 'smooth_pellet',
+    roughness: 0.74,
+    wetRoughnessScale: 0.52,
+    minWetRoughness: 0.26,
+    envMapIntensity: 0.72,
+    palette: [
+      [0.34, 0.36, 0.38], // Slate river stone
+      [0.58, 0.48, 0.37], // Warm ochre sandstone
+      [0.68, 0.65, 0.59], // Cream quartz cobble
+      [0.43, 0.45, 0.40], // Olive greywacke
+      [0.50, 0.36, 0.30], // Terracotta porphyry
+      [0.25, 0.25, 0.27], // Dark river basalt
+    ],
+  },
+  lava_grit: {
+    baseCount: 2600,
+    minRadius: 0.022,
+    maxRadius: 0.048,
+    squashYMin: 0.68,
+    squashYMax: 0.95,
+    embedRatio: 0.20,
+    geometryKind: 'angular_grit',
+    roughness: 0.95,
+    wetRoughnessScale: 0.88,
+    minWetRoughness: 0.74,
+    envMapIntensity: 0.36,
+    palette: [
+      [0.15, 0.12, 0.12],
+      [0.34, 0.15, 0.12],
+      [0.24, 0.13, 0.11],
+      [0.42, 0.19, 0.15],
+      [0.12, 0.10, 0.11],
+    ],
+  },
+  stream_sand: {
+    baseCount: 850,
+    minRadius: 0.014,
+    maxRadius: 0.038,
+    squashYMin: 0.48,
+    squashYMax: 0.72,
+    embedRatio: 0.16,
+    geometryKind: 'smooth_pellet',
+    roughness: 0.82,
+    wetRoughnessScale: 0.76,
+    minWetRoughness: 0.54,
+    envMapIntensity: 0.46,
+    palette: [
+      [0.72, 0.60, 0.43],
+      [0.84, 0.79, 0.69],
+      [0.56, 0.45, 0.32],
+      [0.33, 0.30, 0.27],
+      [0.68, 0.48, 0.33],
+    ],
+  },
+  cosmetic_sand: {
+    baseCount: 650,
+    minRadius: 0.012,
+    maxRadius: 0.026,
+    squashYMin: 0.52,
+    squashYMax: 0.76,
+    embedRatio: 0.15,
+    geometryKind: 'smooth_pellet',
+    roughness: 0.78,
+    wetRoughnessScale: 0.76,
+    minWetRoughness: 0.52,
+    envMapIntensity: 0.50,
+    palette: [
+      [0.92, 0.89, 0.83],
+      [0.97, 0.96, 0.92],
+      [0.83, 0.78, 0.69],
+      [0.88, 0.84, 0.76],
+    ],
+  },
+};
+
+/**
+ * Builds a low-poly organic 3D granule geometry:
+ * - 'smooth_pellet' (42 verts, 80 tris): watertight subdivided icosphere slightly warped for natural clay/pebble irregularity
+ * - 'angular_grit' (12 verts -> faceted 20 tris): craggy volcanic scoria fragment
+ */
+function buildGranuleGeometry(kind: 'smooth_pellet' | 'angular_grit'): THREE.BufferGeometry {
+  if (kind === 'angular_grit') {
+    const geom = new THREE.IcosahedronGeometry(1.0, 0);
+    const pos = geom.getAttribute('position') as THREE.BufferAttribute;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      const z = pos.getZ(i);
+      const n = 0.76 + 0.42 * noise3(x * 2.3 + 4.1, y * 2.3 - 1.7, z * 2.3 + 2.9, 911);
+      pos.setXYZ(i, x * n, y * n, z * n);
+    }
+    geom.computeVertexNormals();
+    const cols = new Float32Array(pos.count * 3);
+    for (let i = 0; i < pos.count; i++) {
+      const shade = clamp(0.78 + pos.getY(i) * 0.24, 0.58, 1.08);
+      cols[i * 3] = shade;
+      cols[i * 3 + 1] = shade;
+      cols[i * 3 + 2] = shade;
+    }
+    geom.setAttribute('color', new THREE.BufferAttribute(cols, 3));
+    return geom;
+  }
+
+  // Watertight indexed subdivided icosphere (sub=1 -> 42 shared vertices, 80 smooth tris)
+  const t = (1 + Math.sqrt(5)) / 2;
+  const verts: number[] = [
+    -1,  t,  0,   1,  t,  0,  -1, -t,  0,   1, -t,  0,
+     0, -1,  t,   0,  1,  t,   0, -1, -t,   0,  1, -t,
+     t,  0, -1,   t,  0,  1,  -t,  0, -1,  -t,  0,  1,
+  ];
+  for (let i = 0; i < verts.length; i += 3) {
+    const l = Math.hypot(verts[i], verts[i + 1], verts[i + 2]);
+    verts[i] /= l;
+    verts[i + 1] /= l;
+    verts[i + 2] /= l;
+  }
+  const baseFaces = [
+    0, 11, 5,   0, 5, 1,    0, 1, 7,    0, 7, 10,   0, 10, 11,
+    1, 5, 9,    5, 11, 4,   11, 10, 2,  10, 7, 6,   7, 1, 8,
+    3, 9, 4,    3, 4, 2,    3, 2, 6,    3, 6, 8,    3, 8, 9,
+    4, 9, 5,    2, 4, 11,   6, 2, 10,   8, 6, 7,    9, 8, 1,
+  ];
+  const midCache = new Map<string, number>();
+  const mid = (a: number, b: number): number => {
+    const key = a < b ? `${a}_${b}` : `${b}_${a}`;
+    const hit = midCache.get(key);
+    if (hit !== undefined) return hit;
+    let mx = (verts[a * 3] + verts[b * 3]) * 0.5;
+    let my = (verts[a * 3 + 1] + verts[b * 3 + 1]) * 0.5;
+    let mz = (verts[a * 3 + 2] + verts[b * 3 + 2]) * 0.5;
+    const l = Math.hypot(mx, my, mz) || 1;
+    mx /= l;
+    my /= l;
+    mz /= l;
+    const idx = verts.length / 3;
+    verts.push(mx, my, mz);
+    midCache.set(key, idx);
+    return idx;
+  };
+  const indices: number[] = [];
+  for (let i = 0; i < baseFaces.length; i += 3) {
+    const v0 = baseFaces[i];
+    const v1 = baseFaces[i + 1];
+    const v2 = baseFaces[i + 2];
+    const a = mid(v0, v1);
+    const b = mid(v1, v2);
+    const c = mid(v2, v0);
+    indices.push(v0, a, c, v1, b, a, v2, c, b, a, b, c);
+  }
+
+  const vCount = verts.length / 3;
+  const posArr = new Float32Array(vCount * 3);
+  const uvArr = new Float32Array(vCount * 2);
+  const colArr = new Float32Array(vCount * 3);
+
+  for (let i = 0; i < vCount; i++) {
+    const nx = verts[i * 3];
+    const ny = verts[i * 3 + 1];
+    const nz = verts[i * 3 + 2];
+    // Subtle organic clay-pellet/cobble lumpiness
+    const lump = 0.90 + 0.19 * noise3(nx * 2.1 + 1.3, ny * 2.1 + 3.7, nz * 2.1 - 2.2, 547);
+    posArr[i * 3] = nx * lump;
+    posArr[i * 3 + 1] = ny * lump;
+    posArr[i * 3 + 2] = nz * lump;
+
+    uvArr[i * 2] = nx * 0.35 + 0.5;
+    uvArr[i * 2 + 1] = nz * 0.35 + 0.5;
+
+    // Gentle underside self-shadow AO so embedded granules nestle richly into soil crevices
+    const ao = clamp(0.76 + (ny * 0.5 + 0.5) * 0.32, 0.62, 1.06);
+    colArr[i * 3] = ao;
+    colArr[i * 3 + 1] = ao;
+    colArr[i * 3 + 2] = ao;
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geom.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+  geom.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+  geom.setIndex(indices);
+  geom.computeVertexNormals();
+  return geom;
 }
 
 export class SubstrateSystem {
@@ -41,6 +271,22 @@ export class SubstrateSystem {
   private readonly skirtGeometry: THREE.BufferGeometry;
   private readonly materials = new Map<SubstrateTypeId, THREE.MeshStandardMaterial>();
 
+  /** 3D surface pellets / pebbles / volcanic gravel (single-draw-call InstancedMesh!) */
+  private readonly smoothPelletGeom: THREE.BufferGeometry;
+  private readonly angularGritGeom: THREE.BufferGeometry;
+  private readonly granuleMaterials = new Map<SubstrateTypeId, THREE.MeshStandardMaterial>();
+  private readonly granuleMesh: THREE.InstancedMesh;
+  private activeGranuleCount = 0;
+
+  // Precomputed normalized granule placement & 3x3 scaled-rotation basis for O(1) height sync
+  private readonly granU = new Float32Array(MAX_GRANULES);
+  private readonly granV = new Float32Array(MAX_GRANULES);
+  private readonly granRadiusXZ = new Float32Array(MAX_GRANULES);
+  private readonly granEmbedY = new Float32Array(MAX_GRANULES);
+  private readonly granBasis = new Float32Array(MAX_GRANULES * 9);
+  private readonly granWorldX = new Float32Array(MAX_GRANULES);
+  private readonly granWorldZ = new Float32Array(MAX_GRANULES);
+
   /** Number of skirt perimeter columns: front (COLS) + right (ROWS) + back (COLS) + left (ROWS) */
   private readonly perimeterCount = (COLS + ROWS) * 2;
 
@@ -55,6 +301,8 @@ export class SubstrateSystem {
 
     this.topGeometry = this.createTopGeometry();
     this.skirtGeometry = this.createSkirtGeometry();
+    this.smoothPelletGeom = buildGranuleGeometry('smooth_pellet');
+    this.angularGritGeom = buildGranuleGeometry('angular_grit');
 
     const mat = this.getOrCreateMaterial(this.substrateType);
 
@@ -76,9 +324,20 @@ export class SubstrateSystem {
       surface: 'substrate',
     };
 
+    const granMat = this.getOrCreateGranuleMaterial(this.substrateType);
+    this.granuleMesh = new THREE.InstancedMesh(this.smoothPelletGeom, granMat, MAX_GRANULES);
+    this.granuleMesh.name = 'substrate-3d-granules';
+    this.granuleMesh.castShadow = false;
+    this.granuleMesh.receiveShadow = true;
+    this.granuleMesh.frustumCulled = false;
+    // Disable pointer raycasting on 3,400 micro-pellets so Shovel/Plant clicks hit topMesh in O(1)
+    this.granuleMesh.raycast = () => {};
+
     this.group.add(this.topMesh);
     this.group.add(this.skirtMesh);
+    this.group.add(this.granuleMesh);
 
+    this.rebuildGranuleLayout();
     this.applySlopePreset('front_low_back_high');
     this.syncMaterialTiling();
   }
@@ -107,23 +366,26 @@ export class SubstrateSystem {
     this.topMesh.material = mat;
     this.skirtMesh.material = mat;
     this.syncMaterialTiling();
+    this.rebuildGranuleLayout();
     this.syncTopAndSkirtGeometry();
   }
 
   private getTileDensity(type: SubstrateTypeId): number {
-    // Calibrated to 768x768 Nano Banana 3 macro .webp tiles so ADA soil pellets,
-    // river pebbles, and volcanic grains read crisply at normal 45-deg viewing distance
+    // Matched 1:1 across top bed and 4 glass cross-section skirts (1 world unit = 10 cm):
+    // - aqua_soil (~52 pellets/tile): 0.50 -> ~3.8 mm realistic ADA Amazonia pellets
+    // - pebbles (~16 cobbles/tile):   0.42 -> ~15 mm smooth river pebbles
+    // - lava_grit:                    0.48 -> ~6 mm volcanic scoria chunks
     switch (type) {
       case 'aqua_soil':
-        return 0.36;
+        return 0.50;
       case 'stream_sand':
-        return 0.44;
+        return 0.52;
       case 'pebbles':
-        return 0.34;
+        return 0.42;
       case 'cosmetic_sand':
-        return 0.48;
+        return 0.56;
       case 'lava_grit':
-        return 0.38;
+        return 0.48;
     }
   }
 
@@ -132,14 +394,15 @@ export class SubstrateSystem {
     if (cached) return cached;
 
     const bundle = getSubstrateTextureBundle(type);
+    const isPorousMatte = type === 'aqua_soil' || type === 'lava_grit';
+    const isSand = type === 'stream_sand' || type === 'cosmetic_sand';
+
     const bumpScale =
       type === 'pebbles'
-        ? 1.45
-        : type === 'aqua_soil' || type === 'lava_grit'
-        ? 1.35
-        : type === 'stream_sand'
-        ? 1.0
-        : 0.9;
+        ? 1.18
+        : isPorousMatte
+        ? 0.98
+        : 0.76;
 
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -147,23 +410,256 @@ export class SubstrateSystem {
       normalMap: bundle.normalMap,
       normalScale: new THREE.Vector2(bumpScale, bumpScale),
       roughnessMap: bundle.roughnessMap,
-      roughness: 1.0,
-      metalness: type === 'cosmetic_sand' ? 0.04 : 0.02,
+      roughness: isPorousMatte ? 0.95 : isSand ? 0.88 : 0.80,
+      metalness: 0.01,
+      envMapIntensity: isPorousMatte ? 0.34 : isSand ? 0.46 : 0.68,
       vertexColors: true,
     });
 
-    applyWetSubmergedShader(mat, `substrate-${type}`);
+    // Keep porous aqua soil & volcanic grit authentically matte-damp underwater (no shiny plastic glare!)
+    applyWetSubmergedShader(mat, `substrate-${type}`, {
+      wetRoughnessScale: isPorousMatte ? 0.90 : isSand ? 0.80 : 0.54,
+      minWetRoughness: isPorousMatte ? 0.78 : isSand ? 0.60 : 0.26,
+      wetDarken: isPorousMatte ? 0.76 : 0.72,
+    });
     this.materials.set(type, mat);
     return mat;
   }
 
+  private getOrCreateGranuleMaterial(type: SubstrateTypeId): THREE.MeshStandardMaterial {
+    const cached = this.granuleMaterials.get(type);
+    if (cached) return cached;
+
+    const profile = GRANULE_PROFILES[type];
+    const bundle = getSubstrateTextureBundle(type);
+
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      normalMap: bundle.normalMap,
+      normalScale: new THREE.Vector2(0.42, 0.42),
+      roughness: profile.roughness,
+      metalness: 0.01,
+      envMapIntensity: profile.envMapIntensity,
+      vertexColors: true,
+    });
+
+    applyWetSubmergedShader(mat, `granule-3d-${type}`, {
+      wetRoughnessScale: profile.wetRoughnessScale,
+      minWetRoughness: profile.minWetRoughness,
+      wetDarken: type === 'aqua_soil' ? 0.76 : 0.72,
+    });
+    this.granuleMaterials.set(type, mat);
+    return mat;
+  }
+
   private syncMaterialTiling(): void {
-    // Note: UVs are authored directly in world-space * tileDensity so top surface
-    // and vertical glass cross-section skirts share identical unstretched granule size!
     const bundle = getSubstrateTextureBundle(this.substrateType);
     bundle.albedoMap.repeat.set(1, 1);
     bundle.normalMap.repeat.set(1, 1);
     bundle.roughnessMap.repeat.set(1, 1);
+  }
+
+  /**
+   * Deterministic multi-octave 3D granular/ripple vertex micro-relief layered over sculpted heights
+   * so both the terrain surface and the 4 glass-wall top seams have tactile bumpy relief.
+   */
+  private computeMicroRelief(wx: number, wz: number): number {
+    switch (this.substrateType) {
+      case 'aqua_soil': {
+        const g1 = noise3(wx * 22.0 + 3.1, 0.4, wz * 22.0 - 1.7, 401) - 0.5;
+        const g2 = noise3(wx * 9.5 - 2.4, 1.1, wz * 9.5 + 4.3, 419) - 0.5;
+        return g1 * 0.014 + g2 * 0.010;
+      }
+      case 'pebbles': {
+        const p1 = noise3(wx * 11.0 + 1.9, 0.7, wz * 11.0 - 3.3, 503) - 0.5;
+        const p2 = noise3(wx * 5.2 - 4.1, 1.5, wz * 5.2 + 2.1, 521) - 0.5;
+        return p1 * 0.026 + p2 * 0.016;
+      }
+      case 'lava_grit': {
+        const l1 = noise3(wx * 16.5 + 5.2, 0.3, wz * 16.5 + 1.4, 607) - 0.5;
+        const l2 = noise3(wx * 7.5 - 1.8, 0.9, wz * 7.5 - 3.7, 619) - 0.5;
+        return l1 * 0.018 + l2 * 0.012;
+      }
+      case 'stream_sand':
+      case 'cosmetic_sand': {
+        const ripple =
+          Math.sin(wx * 5.4 + wz * 2.2 + noise3(wx * 1.8, 0.2, wz * 1.8, 709) * 2.4) * 0.0055;
+        const fine = (noise3(wx * 15.0, 0.6, wz * 15.0, 727) - 0.5) * 0.007;
+        return ripple + fine;
+      }
+    }
+  }
+
+  /**
+   * Precomputes deterministic 3D granule positions (rim-enriched along viewing glass + full-bed scatter),
+   * organic triaxial scales, random 3D rotations, and natural earth/stone instance colors.
+   */
+  private rebuildGranuleLayout(): void {
+    const profile = GRANULE_PROFILES[this.substrateType];
+    const targetGeom =
+      profile.geometryKind === 'angular_grit' ? this.angularGritGeom : this.smoothPelletGeom;
+    if (this.granuleMesh.geometry !== targetGeom) {
+      this.granuleMesh.geometry = targetGeom;
+    }
+    this.granuleMesh.material = this.getOrCreateGranuleMaterial(this.substrateType);
+
+    // Scale instance count gracefully for tiny 15/30cm nano cubes while capping at MAX_GRANULES
+    const areaRatio = clamp((this.tankSpec.width * this.tankSpec.depth) / (8.0 * 4.0), 0.28, 1.0);
+    const count = Math.min(MAX_GRANULES, Math.round(profile.baseCount * areaRatio));
+    this.activeGranuleCount = count;
+    this.granuleMesh.count = count;
+
+    const spanX = Math.max(0.2, this.tankSpec.width - WALL_INSET * 2);
+    const spanZ = Math.max(0.2, this.tankSpec.depth - WALL_INSET * 2);
+    const halfX = spanX * 0.5;
+    const halfZ = spanZ * 0.5;
+
+    const rng = mulberry32(
+      1907 +
+        this.substrateType.charCodeAt(0) * 131 +
+        Math.round(this.tankSpec.width * 10) * 17
+    );
+
+    const quat = new THREE.Quaternion();
+    const euler = new THREE.Euler();
+    const mat4 = new THREE.Matrix4();
+    const scaleVec = new THREE.Vector3();
+    const posZero = new THREE.Vector3();
+    const color = new THREE.Color();
+
+    // Dedicate ~34% of granules specifically along the front/side glass top rims so close-up edge views
+    // show tactile 3D pellets/pebbles cresting over the glass-soil seam!
+    const rimCount = Math.floor(count * 0.34);
+    const frontRimCount = Math.floor(rimCount * 0.62);
+    const sideRimCount = rimCount - frontRimCount;
+
+    for (let idx = 0; idx < count; idx++) {
+      let u = 0.5;
+      let v = 0.5;
+
+      if (idx < frontRimCount) {
+        // Dense band right along the front viewing glass (+Z, v near 1.0)
+        u = (idx + 0.15 + rng() * 0.7) / Math.max(1, frontRimCount);
+        const depthBand = (rng() ** 1.65) * Math.min(0.42, spanZ * 0.22);
+        v = 1.0 - depthBand / spanZ;
+      } else if (idx < rimCount) {
+        // Left (-X) and Right (+X) side glass top rims
+        const sIdx = idx - frontRimCount;
+        const isRight = sIdx % 2 === 0;
+        v = rng();
+        const sideBand = (rng() ** 1.6) * Math.min(0.30, spanX * 0.18);
+        u = isRight ? 1.0 - sideBand / spanX : sideBand / spanX;
+      } else {
+        // Stratified golden-ratio quasi-random scatter across entire terrain bed (foreground-weighted)
+        const bIdx = idx - rimCount;
+        const bTotal = Math.max(1, count - rimCount);
+        u = ((bIdx * 0.61803398875 + rng() * 0.018) % 1 + 1) % 1;
+        // Slight bias toward foreground/midground (+Z) where camera views closest
+        const rawV = (bIdx + rng() * 0.85) / bTotal;
+        v = clamp(rawV ** 0.82, 0.01, 0.99);
+      }
+
+      const rBase = lerp(profile.minRadius, profile.maxRadius, rng() ** 1.15);
+      const sx = rBase * (0.86 + rng() * 0.30);
+      const sy = rBase * lerp(profile.squashYMin, profile.squashYMax, rng());
+      const sz = rBase * (0.86 + rng() * 0.30);
+      const maxHorizR = Math.max(sx, sz) * 1.05;
+
+      // Clamp world XZ strictly inside inner glass walls so zero pellets ever poke through glass!
+      const safeHalfX = Math.max(0.05, halfX - maxHorizR - 0.002);
+      const safeHalfZ = Math.max(0.05, halfZ - maxHorizR - 0.002);
+      const wx = clamp((u - 0.5) * spanX, -safeHalfX, safeHalfX);
+      const wz = clamp((v - 0.5) * spanZ, -safeHalfZ, safeHalfZ);
+
+      this.granU[idx] = (wx + halfX) / spanX;
+      this.granV[idx] = (wz + halfZ) / spanZ;
+      this.granWorldX[idx] = wx;
+      this.granWorldZ[idx] = wz;
+      this.granRadiusXZ[idx] = maxHorizR;
+      this.granEmbedY[idx] = sy * profile.embedRatio;
+
+      // Random natural 3D orientation (flattened pebbles keep gentler tilt so they lie naturally)
+      const maxTilt = this.substrateType === 'pebbles' ? 0.42 : Math.PI;
+      euler.set((rng() - 0.5) * maxTilt, rng() * Math.PI * 2, (rng() - 0.5) * maxTilt);
+      quat.setFromEuler(euler);
+      scaleVec.set(sx, sy, sz);
+      mat4.compose(posZero, quat, scaleVec);
+
+      const el = mat4.elements;
+      const b9 = idx * 9;
+      this.granBasis[b9] = el[0];
+      this.granBasis[b9 + 1] = el[1];
+      this.granBasis[b9 + 2] = el[2];
+      this.granBasis[b9 + 3] = el[4];
+      this.granBasis[b9 + 4] = el[5];
+      this.granBasis[b9 + 5] = el[6];
+      this.granBasis[b9 + 6] = el[8];
+      this.granBasis[b9 + 7] = el[9];
+      this.granBasis[b9 + 8] = el[10];
+
+      const pal = profile.palette[Math.floor(rng() * profile.palette.length)];
+      const jitter = 0.88 + rng() * 0.24;
+      color.setRGB(
+        clamp(pal[0] * jitter, 0, 1),
+        clamp(pal[1] * jitter, 0, 1),
+        clamp(pal[2] * jitter, 0, 1)
+      );
+      this.granuleMesh.setColorAt(idx, color);
+    }
+
+    if (this.granuleMesh.instanceColor) {
+      this.granuleMesh.instanceColor.needsUpdate = true;
+    }
+  }
+
+  /**
+   * Fast O(N) typed-array update of 3D granule Y positions (or O(affected) inside a Shovel brush region).
+   */
+  private syncGranuleHeights(dirtyBrush?: { x: number; z: number; radius: number }): void {
+    const count = this.activeGranuleCount;
+    if (count <= 0) return;
+
+    const arr = this.granuleMesh.instanceMatrix.array as Float32Array;
+    const checkRegion = Boolean(dirtyBrush);
+    const bx = dirtyBrush?.x ?? 0;
+    const bz = dirtyBrush?.z ?? 0;
+    const brSq = dirtyBrush ? (dirtyBrush.radius + 0.12) ** 2 : 0;
+
+    for (let idx = 0; idx < count; idx++) {
+      const wx = this.granWorldX[idx];
+      const wz = this.granWorldZ[idx];
+      if (checkRegion) {
+        const dx = wx - bx;
+        const dz = wz - bz;
+        if (dx * dx + dz * dz > brSq) continue;
+      }
+
+      const wy = this.getHeightAt(wx, wz) + this.computeMicroRelief(wx, wz) + this.granEmbedY[idx];
+      const m16 = idx * 16;
+      const b9 = idx * 9;
+
+      if (!checkRegion) {
+        arr[m16] = this.granBasis[b9];
+        arr[m16 + 1] = this.granBasis[b9 + 1];
+        arr[m16 + 2] = this.granBasis[b9 + 2];
+        arr[m16 + 3] = 0;
+        arr[m16 + 4] = this.granBasis[b9 + 3];
+        arr[m16 + 5] = this.granBasis[b9 + 4];
+        arr[m16 + 6] = this.granBasis[b9 + 5];
+        arr[m16 + 7] = 0;
+        arr[m16 + 8] = this.granBasis[b9 + 6];
+        arr[m16 + 9] = this.granBasis[b9 + 7];
+        arr[m16 + 10] = this.granBasis[b9 + 8];
+        arr[m16 + 11] = 0;
+        arr[m16 + 15] = 1;
+      }
+
+      arr[m16 + 12] = wx;
+      arr[m16 + 13] = wy;
+      arr[m16 + 14] = wz;
+    }
+
+    this.granuleMesh.instanceMatrix.needsUpdate = true;
   }
 
   private createTopGeometry(): THREE.BufferGeometry {
@@ -181,8 +677,6 @@ export class SubstrateSystem {
         const b = a + 1;
         const c = (j + 1) * COLS + i;
         const d = c + 1;
-        // Counter-clockwise upward (+Y) winding since +Z is front and +X is right:
-        // (a: back-left, c: front-left, b: back-right) -> (c - a) x (b - a) = (0,0,+dz) x (+dx,0,0) = (0,+dx*dz,0)
         indices[ptr++] = a;
         indices[ptr++] = c;
         indices[ptr++] = b;
@@ -209,7 +703,6 @@ export class SubstrateSystem {
     const uvs = new Float32Array(vertCount * 2);
     const colors = new Float32Array(vertCount * 3);
 
-    // 4 walls: front (SEG_X), right (SEG_Z), back (SEG_X), left (SEG_Z)
     const wallSegments = [
       { startCol: 0, segs: SEG_X },
       { startCol: COLS, segs: SEG_Z },
@@ -256,13 +749,12 @@ export class SubstrateSystem {
     const [minH, maxH] = this.getHeightBounds();
 
     for (let j = 0; j < ROWS; j++) {
-      // tz: 0 at back (-Z), 1 at front (+Z)
       const tz = j / SEG_Z;
-      const depthFromFront = 1.0 - tz; // 0 at front (+Z), 1 at back (-Z)
+      const depthFromFront = 1.0 - tz;
       const wz = lerp(-D * 0.5, D * 0.5, tz);
 
       for (let i = 0; i < COLS; i++) {
-        const tx = i / SEG_X; // 0 left (-X), 1 right (+X)
+        const tx = i / SEG_X;
         const wx = lerp(-W * 0.5, W * 0.5, tx);
 
         const organic =
@@ -272,14 +764,12 @@ export class SubstrateSystem {
 
         switch (preset) {
           case 'front_low_back_high': {
-            // Classic ADA Nature Aquarium slope: ~0.35 front rising smoothly to ~0.85 back
             const slopeCurve = depthFromFront ** 1.18;
             const subtleValley = Math.sin((tx - 0.58) * Math.PI) * 0.04 * hScale * depthFromFront;
             h = lerp(0.35, 0.86, slopeCurve) * hScale + subtleValley + organic;
             break;
           }
           case 'island_center': {
-            // Central island mound tapering down to clean perimeter sand beach
             const nx = (tx - 0.5) * 2.0;
             const nz = (tz - 0.44) * 2.0;
             const rSq = nx * nx * 0.92 + nz * nz * 1.15;
@@ -288,8 +778,7 @@ export class SubstrateSystem {
             break;
           }
           case 'triangle': {
-            // Diagonal triangle composition: high left-back focal mound sloping to right-front open beach
-            const diag = ((1.0 - tx) * 0.62 + depthFromFront * 0.52);
+            const diag = (1.0 - tx) * 0.62 + depthFromFront * 0.52;
             const curve = clamp(diag, 0, 1.15) ** 1.35;
             h = (0.23 + curve * 0.82) * hScale + organic * 1.1;
             break;
@@ -365,7 +854,6 @@ export class SubstrateSystem {
         } else if (action === 'lower') {
           h -= deltaScale * gauss;
         } else if (action === 'smooth') {
-          // Local 3x3 weighted neighborhood average
           let sum = 0;
           let weightSum = 0;
           for (let nj = Math.max(0, j - 2); nj <= Math.min(SEG_Z, j + 2); nj++) {
@@ -384,7 +872,7 @@ export class SubstrateSystem {
       }
     }
 
-    this.syncTopAndSkirtGeometry();
+    this.syncTopAndSkirtGeometry({ x: worldX, z: worldZ, radius: safeRadius });
   }
 
   /**
@@ -439,7 +927,8 @@ export class SubstrateSystem {
   }
 
   /**
-   * Rescales substrate footprint and proportional height smoothly when switching tank presets (15..160).
+   * Rescales substrate footprint, proportional height, and 3D surface granules smoothly
+   * when switching tank presets (15..160).
    */
   public onTankChange(newSpec: TankSpec): void {
     const oldH = Math.max(0.5, this.tankSpec.height);
@@ -452,14 +941,15 @@ export class SubstrateSystem {
     }
 
     this.syncMaterialTiling();
+    this.rebuildGranuleLayout();
     this.syncTopAndSkirtGeometry();
   }
 
   /**
-   * Updates top heightfield vertices, finite-difference normals, vertex colors,
-   * and all 4 glass-wall cross-sectional side-skirt meshes in sync.
+   * Updates top heightfield vertices (with 3D granular micro-relief), finite-difference normals,
+   * vertex colors, 4 beveled/bumpy glass-wall cross-sectional side skirts, and 3D InstancedMesh granules.
    */
-  private syncTopAndSkirtGeometry(): void {
+  private syncTopAndSkirtGeometry(dirtyBrush?: { x: number; z: number; radius: number }): void {
     const spanX = Math.max(0.2, this.tankSpec.width - WALL_INSET * 2);
     const spanZ = Math.max(0.2, this.tankSpec.depth - WALL_INSET * 2);
     const halfX = spanX * 0.5;
@@ -479,6 +969,32 @@ export class SubstrateSystem {
     const uvArr = uvAttr.array as Float32Array;
     const colArr = colAttr.array as Float32Array;
 
+    // First pass: write micro-relieved world positions & 1:1 world-space UVs
+    for (let j = 0; j < ROWS; j++) {
+      const z = -halfZ + j * dz;
+      for (let i = 0; i < COLS; i++) {
+        const x = -halfX + i * dx;
+        const idx = j * COLS + i;
+        const baseH = this.heights[idx];
+        const micro = this.computeMicroRelief(x, z);
+        const y = Math.max(FLOOR_Y + 0.02, baseH + micro);
+
+        // Gently round down the outermost 1 vertex ring by 2.5mm so top bed meets glass skirt without a razor 90-deg edge
+        const isRim = i === 0 || i === SEG_X || j === 0 || j === SEG_Z;
+        const rimSoften = isRim ? 0.003 : 0.0;
+
+        const p3 = idx * 3;
+        posArr[p3] = x;
+        posArr[p3 + 1] = y - rimSoften;
+        posArr[p3 + 2] = z;
+
+        const p2 = idx * 2;
+        uvArr[p2] = (x + halfX) * density;
+        uvArr[p2 + 1] = (z + halfZ) * density;
+      }
+    }
+
+    // Second pass: compute crisp finite-difference normals over micro-relieved surface + organic earthy shading
     for (let j = 0; j < ROWS; j++) {
       const z = -halfZ + j * dz;
       const jm = j > 0 ? j - 1 : j;
@@ -488,16 +1004,17 @@ export class SubstrateSystem {
       for (let i = 0; i < COLS; i++) {
         const x = -halfX + i * dx;
         const idx = j * COLS + i;
-        const y = this.heights[idx];
+        const p3 = idx * 3;
+        const y = posArr[p3 + 1];
 
         const im = i > 0 ? i - 1 : i;
         const ip = i < SEG_X ? i + 1 : i;
         const xSpan = (ip - im) * dx || dx;
 
-        const hL = this.heights[j * COLS + im];
-        const hR = this.heights[j * COLS + ip];
-        const hB = this.heights[jm * COLS + i];
-        const hF = this.heights[jp * COLS + i];
+        const hL = posArr[(j * COLS + im) * 3 + 1];
+        const hR = posArr[(j * COLS + ip) * 3 + 1];
+        const hB = posArr[(jm * COLS + i) * 3 + 1];
+        const hF = posArr[(jp * COLS + i) * 3 + 1];
 
         let nx = -(hR - hL) / xSpan;
         let ny = 1.0;
@@ -507,27 +1024,21 @@ export class SubstrateSystem {
         ny *= invLen;
         nz *= invLen;
 
-        const p3 = idx * 3;
-        posArr[p3] = x;
-        posArr[p3 + 1] = y;
-        posArr[p3 + 2] = z;
-
         normArr[p3] = nx;
         normArr[p3 + 1] = ny;
         normArr[p3 + 2] = nz;
 
-        const p2 = idx * 2;
-        uvArr[p2] = (x + halfX) * density;
-        uvArr[p2 + 1] = (z + halfZ) * density;
-
-        // Subtle height & slope cavity shading + organic earthy patch variation
         const hNorm = clamp((y - minH) / Math.max(0.1, maxH - minH), 0, 1);
         const patch = fbm3(x * 0.9, y * 0.9, z * 0.9, 2, 313);
-        const shade = clamp(0.84 + hNorm * 0.16 + (ny - 0.85) * 0.25 + (patch - 0.5) * 0.14, 0.68, 1.12);
+        const shade = clamp(
+          0.86 + hNorm * 0.14 + (ny - 0.88) * 0.22 + (patch - 0.5) * 0.12,
+          0.70,
+          1.08
+        );
 
         colArr[p3] = shade;
-        colArr[p3 + 1] = shade * (0.98 + (patch - 0.5) * 0.04);
-        colArr[p3 + 2] = shade * (0.96 - (patch - 0.5) * 0.04);
+        colArr[p3 + 1] = shade * (0.985 + (patch - 0.5) * 0.03);
+        colArr[p3 + 2] = shade * (0.97 - (patch - 0.5) * 0.03);
       }
     }
 
@@ -538,7 +1049,7 @@ export class SubstrateSystem {
     this.topGeometry.computeBoundingBox();
     this.topGeometry.computeBoundingSphere();
 
-    // Update all 4 vertical cross-section side skirts seamlessly
+    // Update all 4 vertical cross-section side skirts seamlessly with 1:1 matching UV density & bumpy top lip
     const sPosAttr = this.skirtGeometry.getAttribute('position') as THREE.BufferAttribute;
     const sNormAttr = this.skirtGeometry.getAttribute('normal') as THREE.BufferAttribute;
     const sUvAttr = this.skirtGeometry.getAttribute('uv') as THREE.BufferAttribute;
@@ -559,61 +1070,73 @@ export class SubstrateSystem {
       uAlong: number
     ) => {
       for (let layer = 0; layer <= SKIRT_LAYERS; layer++) {
-        const fracDown = layer / SKIRT_LAYERS; // 0 at top contour, 1 at floor y=FLOOR_Y
-        const wy = lerp(topY, FLOOR_Y, fracDown);
+        // Layer 0 connects flush with topMesh perimeter; Layer 1 forms a soft 6mm rounded granular shoulder
+        const fracDown =
+          layer === 0
+            ? 0.0
+            : layer === 1
+            ? Math.min(0.14, 0.018 / Math.max(0.06, topY - FLOOR_Y))
+            : (layer - 0.6) / (SKIRT_LAYERS - 0.6);
+        const wy = lerp(topY, FLOOR_Y, clamp(fracDown, 0, 1));
         const vIdx = layer * this.perimeterCount + colIdx;
         const p3 = vIdx * 3;
         sPos[p3] = wx;
         sPos[p3 + 1] = wy;
         sPos[p3 + 2] = wz;
 
-        sNorm[p3] = nx;
-        sNorm[p3 + 1] = 0;
-        sNorm[p3 + 2] = nz;
+        // Top lip normal blends smoothly upward at45 deg into top bed, eliminating hard 90-deg shading seam!
+        if (layer === 0) {
+          sNorm[p3] = nx * 0.62;
+          sNorm[p3 + 1] = 0.78;
+          sNorm[p3 + 2] = nz * 0.62;
+        } else {
+          sNorm[p3] = nx;
+          sNorm[p3 + 1] = layer === 1 ? 0.22 : 0.0;
+          sNorm[p3 + 2] = nz;
+        }
 
         const p2 = vIdx * 2;
         sUv[p2] = uAlong * density;
         sUv[p2 + 1] = wy * density;
 
-        // Cross-sectional soil compaction darkening & subtle strata banding near bottom glass
-        const strata = Math.sin(wy * 26.0 + uAlong * 1.8) * 0.04;
-        const depthDarken = lerp(0.95, 0.54, fracDown ** 0.85) + strata;
+        const strata = Math.sin(wy * 24.0 + uAlong * 1.8) * 0.035;
+        const depthDarken = lerp(0.92, 0.54, clamp(fracDown, 0, 1) ** 0.85) + strata;
         sCol[p3] = depthDarken;
-        sCol[p3 + 1] = depthDarken * 0.97;
-        sCol[p3 + 2] = depthDarken * 0.94;
+        sCol[p3 + 1] = depthDarken * 0.975;
+        sCol[p3 + 2] = depthDarken * 0.95;
       }
     };
 
-    // 1) Front wall (+Z): left (-X) -> right (+X), outward normal (0, 0, +1)
+    // 1) Front wall (+Z): left (-X) -> right (+X)
     for (let i = 0; i < COLS; i++) {
       const wx = -halfX + i * dx;
-      const topY = this.heights[SEG_Z * COLS + i];
+      const topY = posArr[(SEG_Z * COLS + i) * 3 + 1];
       writeSkirtColumn(i, wx, halfZ, topY, 0, 1, i * dx);
     }
 
-    // 2) Right wall (+X): front (+Z) -> back (-Z), outward normal (+1, 0, 0)
+    // 2) Right wall (+X): front (+Z) -> back (-Z)
     const rightBase = COLS;
     for (let k = 0; k < ROWS; k++) {
       const j = SEG_Z - k;
       const wz = -halfZ + j * dz;
-      const topY = this.heights[j * COLS + SEG_X];
+      const topY = posArr[(j * COLS + SEG_X) * 3 + 1];
       writeSkirtColumn(rightBase + k, halfX, wz, topY, 1, 0, k * dz);
     }
 
-    // 3) Back wall (-Z): right (+X) -> left (-X), outward normal (0, 0, -1)
+    // 3) Back wall (-Z): right (+X) -> left (-X)
     const backBase = COLS + ROWS;
     for (let k = 0; k < COLS; k++) {
       const i = SEG_X - k;
       const wx = -halfX + i * dx;
-      const topY = this.heights[i]; // j = 0
+      const topY = posArr[i * 3 + 1];
       writeSkirtColumn(backBase + k, wx, -halfZ, topY, 0, -1, k * dx);
     }
 
-    // 4) Left wall (-X): back (-Z) -> front (+Z), outward normal (-1, 0, 0)
+    // 4) Left wall (-X): back (-Z) -> front (+Z)
     const leftBase = COLS + ROWS + COLS;
     for (let j = 0; j < ROWS; j++) {
       const wz = -halfZ + j * dz;
-      const topY = this.heights[j * COLS]; // i = 0
+      const topY = posArr[(j * COLS) * 3 + 1];
       writeSkirtColumn(leftBase + j, -halfX, wz, topY, -1, 0, j * dz);
     }
 
@@ -623,14 +1146,24 @@ export class SubstrateSystem {
     sColAttr.needsUpdate = true;
     this.skirtGeometry.computeBoundingBox();
     this.skirtGeometry.computeBoundingSphere();
+
+    // Sync all 3D InstancedMesh surface pellets / pebbles / volcanic gravel!
+    this.syncGranuleHeights(dirtyBrush);
   }
 
   public dispose(): void {
     this.topGeometry.dispose();
     this.skirtGeometry.dispose();
+    this.smoothPelletGeom.dispose();
+    this.angularGritGeom.dispose();
+    this.granuleMesh.dispose();
     for (const mat of this.materials.values()) {
       mat.dispose();
     }
     this.materials.clear();
+    for (const mat of this.granuleMaterials.values()) {
+      mat.dispose();
+    }
+    this.granuleMaterials.clear();
   }
 }

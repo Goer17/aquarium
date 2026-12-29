@@ -122,7 +122,7 @@ export class CausticsGenerator {
           float edgeX = smoothstep(uHalfW, uHalfW - 0.15, abs(vWorldPos.x));
           float edgeZ = smoothstep(uHalfD, uHalfD - 0.15, abs(vWorldPos.z));
 
-          vec3 finalCol = caustic * uLightColor * (uIntensity * upFacing * depthFade * edgeX * edgeZ * 0.36);
+          vec3 finalCol = caustic * uLightColor * (uIntensity * upFacing * depthFade * edgeX * edgeZ * 0.24);
           float alpha = clamp(max(finalCol.r, max(finalCol.g, finalCol.b)), 0.0, 0.85);
           gl_FragColor = vec4(finalCol, alpha);
         }
@@ -131,8 +131,8 @@ export class CausticsGenerator {
       depthWrite: false,
       blending: THREE.AdditiveBlending,
       polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
     });
 
     this.overlayMesh = new THREE.Mesh(this.overlayGeom, this.overlayMat);
@@ -259,7 +259,7 @@ export class CausticsGenerator {
       const x = pos.getX(i);
       const z = pos.getZ(i);
       const h = getSubstrateHeightAt(x, z);
-      pos.setY(i, (Number.isFinite(h) ? h : 0.1) + 0.009);
+      pos.setY(i, (Number.isFinite(h) ? h : 0.1) + 0.016);
     }
     pos.needsUpdate = true;
     this.overlayGeom.computeVertexNormals();

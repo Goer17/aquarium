@@ -219,34 +219,50 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     if (!def) return null;
     const wx = nx * (W * 0.5);
     const wz = nz * (D * 0.5);
-    const wy = hardscape.getSubstrateHeightAt(wx, wz) + 0.04;
     const s = hardscapeScale * scaleMul;
+    // Sample minimum substrate height around base footprint so rocks/logs nestle into sloped soil with zero floating gap
+    let minGroundY = hardscape.getSubstrateHeightAt(wx, wz);
+    const footR = 0.22 * s;
+    for (let k = 0; k < 8; k++) {
+      const ang = (k / 8) * Math.PI * 2;
+      const sy = hardscape.getSubstrateHeightAt(
+        wx + Math.cos(ang) * footR,
+        wz + Math.sin(ang) * footR
+      );
+      if (sy < minGroundY) minGroundY = sy;
+    }
+    // Pass wy = 0 for uprightInSoil items so HardscapeManager runs computeSoilInsertionY deep burial;
+    // for horizontal logs/accent cobbles, seat ~4cm below min footprint height into the soil granules.
+    const wy = def.uprightInSoil ? 0 : Math.max(0.02, minGroundY - 0.042);
     const item = hardscape.addHardscape(def.id, new THREE.Vector3(wx, wy, wz), {
       rotation: new THREE.Euler(0, rotY, tiltZ),
       scale: new THREE.Vector3(s, s, s),
       skipDropPhysics: true,
     });
-    if (item) placedRocksAndWoods.push(item);
+    if (item) {
+      item.mesh.updateMatrixWorld(true);
+      placedRocksAndWoods.push(item);
+    }
     return item;
   };
 
-  // Left Golden-Ratio Primary Island (-0.42 .. -0.15)
-  const heroRock = placeItem(mainRockA, -0.42, -0.14, 0.35, -0.12, 1.18);
-  const leftSubRock = placeItem(subRock, -0.24, 0.08, 1.15, 0.08, 0.92);
-  const leftBackRock = placeItem(mainRockB, -0.62, -0.32, -0.45, 0.06, 0.96);
-  const heroWood = placeItem(azaleaMain, -0.36, -0.06, 0.42, -0.16, 1.16);
+  // Left Golden-Ratio Primary Island (cleanly spaced so stones frame the driftwood base without interpenetration)
+  const heroRock = placeItem(mainRockA, -0.47, -0.22, 0.32, -0.08, 1.14);
+  const leftSubRock = placeItem(subRock, -0.26, 0.16, 1.15, 0.06, 0.88);
+  const leftBackRock = placeItem(mainRockB, -0.71, -0.35, -0.45, 0.05, 0.94);
+  const heroWood = placeItem(azaleaMain, -0.35, 0.01, 0.16, -0.1, 1.02);
 
-  // Right Counterpoint Island (+0.28 .. +0.62)
-  const rightMainRock = placeItem(mainRockB, 0.46, -0.16, -0.58, 0.11, 1.04);
-  const rightShelterWood = placeItem(hollowLog, 0.34, 0.06, -0.75, 0.04, 0.94);
-  const rightSpider = placeItem(spiderBranch, 0.54, -0.08, -1.05, 0.14, 0.98);
+  // Right Counterpoint Island (clean separation between main stone, foreground crab shelter log & outer spiderwood)
+  const rightMainRock = placeItem(mainRockB, 0.49, -0.22, -0.58, 0.09, 1.02);
+  const rightShelterWood = placeItem(hollowLog, 0.31, 0.14, -0.68, 0.03, 0.9);
+  const rightSpider = placeItem(spiderBranch, 0.64, -0.04, -1.15, 0.1, 0.94);
 
   // Accent stones framing valley edges
-  placeItem(accentRock, -0.11, 0.24, 0.8, 0, 0.72);
-  placeItem(accentRock, 0.19, 0.22, -1.2, 0, 0.68);
+  placeItem(accentRock, -0.1, 0.28, 0.8, 0, 0.68);
+  placeItem(accentRock, 0.17, 0.26, -1.2, 0, 0.64);
   if (W >= 6.0) {
-    placeItem(subRock, 0.68, 0.12, 2.1, -0.05, 0.82);
-    placeItem(accentRock, -0.72, 0.16, 0.4, 0.05, 0.76);
+    placeItem(subRock, 0.72, 0.16, 2.1, -0.04, 0.8);
+    placeItem(accentRock, -0.75, 0.18, 0.4, 0.04, 0.72);
   }
 
   // 3. Glue Epiphyte Plants (Mosses, Anubias, Bucephalandra, Java Fern) onto Driftwood & Rocks!
@@ -368,14 +384,89 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     }
   }
 
-  const isInsideHardscapeCore = (wx: number, wz: number): boolean => {
-    for (const h of placedRocksAndWoods) {
-      const dx = wx - h.mesh.position.x;
-      const dz = wz - h.mesh.position.z;
-      const coreR = 0.22 * hardscapeScale;
-      if (dx * dx + dz * dz < coreR * coreR) return true;
+  const hardscapeMeshes = placedRocksAndWoods.map((h) => {
+    h.mesh.updateMatrixWorld(true);
+    return h.mesh;
+  });
+  const hardscapeBoxes = hardscapeMeshes.map((m) => new THREE.Box3().setFromObject(m));
+  const clearanceRay = new THREE.Raycaster();
+  const upVec = new THREE.Vector3(0, 1, 0);
+
+  /**
+   * Verifies 3D mesh & overhanging-branch clearance so no plant stem, rosette,
+   * or broad Tiger Lotus leaf ever spawns inside a rock or gets pierced by an
+   * overhanging driftwood branch!
+   */
+  const has3DHardscapeClearance = (
+    wx: number,
+    wy: number,
+    wz: number,
+    canopyRadius: number,
+    canopyHeight: number
+  ): boolean => {
+    // 1. Fast XZ AABB reject for solid rock bases
+    for (let idx = 0; idx < placedRocksAndWoods.length; idx++) {
+      const h = placedRocksAndWoods[idx];
+      const box = hardscapeBoxes[idx];
+      const pad = h.category === 'rock' ? canopyRadius * 0.85 : canopyRadius * 0.45;
+      if (
+        wx >= box.min.x - pad &&
+        wx <= box.max.x + pad &&
+        wz >= box.min.z - pad &&
+        wz <= box.max.z + pad &&
+        wy + canopyHeight >= box.min.y - 0.04 &&
+        wy - 0.08 <= box.max.y
+      ) {
+        if (h.category === 'rock') {
+          // Raycast vertical center + 4 cardinal offsets against this rock mesh
+          clearanceRay.set(new THREE.Vector3(wx, wy - 0.25, wz), upVec);
+          clearanceRay.near = 0.01;
+          clearanceRay.far = canopyHeight + 0.45;
+          if (clearanceRay.intersectObject(h.mesh, true).length > 0) return false;
+        }
+      }
     }
-    return false;
+
+    // 2. Vertical column raycast against ALL rocks & overhanging driftwood branches
+    clearanceRay.set(new THREE.Vector3(wx, wy - 0.2, wz), upVec);
+    clearanceRay.near = 0.01;
+    clearanceRay.far = canopyHeight + 0.35;
+    if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
+      return false;
+    }
+
+    // 3. Perimeter cylinder & horizontal canopy radial check for broad-leaved species (Lotus, Crypts, Swords)
+    if (canopyRadius >= 0.16) {
+      const samples = canopyRadius >= 0.3 ? 8 : 4;
+      const rayOrigin = new THREE.Vector3();
+      const radialDir = new THREE.Vector3();
+      for (let s = 0; s < samples; s++) {
+        const ang = (s / samples) * Math.PI * 2;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        rayOrigin.set(wx + ca * canopyRadius, wy - 0.15, wz + sa * canopyRadius);
+        clearanceRay.set(rayOrigin, upVec);
+        clearanceRay.near = 0.01;
+        clearanceRay.far = canopyHeight + 0.3;
+        if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
+          return false;
+        }
+
+        // Horizontal radial check at mid & upper leaf-pad height
+        for (const hFrac of [0.45, 0.8]) {
+          rayOrigin.set(wx, wy + canopyHeight * hFrac, wz);
+          radialDir.set(ca, 0, sa);
+          clearanceRay.set(rayOrigin, radialDir);
+          clearanceRay.near = 0.01;
+          clearanceRay.far = canopyRadius + 0.08;
+          if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
+            return false;
+          }
+        }
+      }
+    }
+
+    return true;
   };
 
   /**
@@ -411,46 +502,67 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     const spanZ = Math.max(0.18, (nzMax - nzMin) * 0.55);
     const scaleBoost = opts?.scaleBoost ?? 1.0;
 
+    const isBroadLotus = species.id.includes('lotus') || species.name.includes('睡莲');
+    const baseCanopyR =
+      (isBroadLotus
+        ? 0.46
+        : species.category === 'midground'
+          ? 0.2
+          : species.category === 'background'
+            ? 0.14
+            : 0.09) * THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
+    const baseCanopyH =
+      Math.max(0.25, species.maxHeight || 0.8) *
+      THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
+
     for (let i = 0; i < count; i++) {
-      const nx = THREE.MathUtils.lerp(nxMin, nxMax, Math.random());
-      const nz = THREE.MathUtils.lerp(nzMin, nzMax, Math.random());
-      const wx = THREE.MathUtils.clamp(nx * (W * 0.5), -halfW, halfW);
-      const wz = THREE.MathUtils.clamp(nz * (D * 0.5), -halfD, halfD);
-      if (isInsideHardscapeCore(wx, wz)) continue;
-      const wy = hardscape.getSubstrateHeightAt(wx, wz);
+      let placedOk = false;
+      const maxTries = isBroadLotus ? 28 : 8;
+      for (let attempt = 0; attempt < maxTries && !placedOk; attempt++) {
+        const nx = THREE.MathUtils.lerp(nxMin, nxMax, Math.random());
+        const nz = THREE.MathUtils.lerp(nzMin, nzMax, Math.random());
+        const wx = THREE.MathUtils.clamp(nx * (W * 0.5), -halfW, halfW);
+        const wz = THREE.MathUtils.clamp(nz * (D * 0.5), -halfD, halfD);
+        const wy = hardscape.getSubstrateHeightAt(wx, wz);
 
-      // Normalized radial distance from dome focal apex (0 at apex -> 1 at skirt edge)
-      const dxNorm = (nx - peakNx) / spanX;
-      const dzNorm = (nz - peakNz) / spanZ;
-      const radial = Math.min(1.15, Math.hypot(dxNorm, dzNorm));
-      const domeProfile = Math.cos(Math.min(1, radial) * Math.PI * 0.46); // 1.0 at peak -> ~0.12 at edge
-      const hillWave =
-        0.5 +
-        0.32 * Math.sin(nx * 6.4 + 0.8) * Math.cos(nz * 5.2 - 0.4) +
-        0.18 * Math.cos(nx * 11.0 - nz * 7.5);
-      const rearLift = THREE.MathUtils.clamp((-nz + 0.9) * 0.52, 0, 1);
+        if (!has3DHardscapeClearance(wx, wy, wz, baseCanopyR, baseCanopyH)) {
+          continue;
+        }
 
-      const tierWeight = THREE.MathUtils.clamp(
-        domeProfile * 0.58 + hillWave * 0.24 + rearLift * 0.18,
-        0.08,
-        1.0
-      );
+        // Normalized radial distance from dome focal apex (0 at apex -> 1 at skirt edge)
+        const dxNorm = (nx - peakNx) / spanX;
+        const dzNorm = (nz - peakNz) / spanZ;
+        const radial = Math.min(1.15, Math.hypot(dxNorm, dzNorm));
+        const domeProfile = Math.cos(Math.min(1, radial) * Math.PI * 0.46); // 1.0 at peak -> ~0.12 at edge
+        const hillWave =
+          0.5 +
+          0.32 * Math.sin(nx * 6.4 + 0.8) * Math.cos(nz * 5.2 - 0.4) +
+          0.18 * Math.cos(nx * 11.0 - nz * 7.5);
+        const rearLift = THREE.MathUtils.clamp((-nz + 0.9) * 0.52, 0, 1);
 
-      const clumpScale =
-        THREE.MathUtils.lerp(0.72, 1.22, tierWeight) *
-        scaleBoost *
-        THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
-      const maturity = THREE.MathUtils.lerp(matMin, matMax, tierWeight);
-      const trimHeightFactor = opts?.trimRange
-        ? THREE.MathUtils.lerp(opts.trimRange[0], opts.trimRange[1], tierWeight)
-        : undefined;
+        const tierWeight = THREE.MathUtils.clamp(
+          domeProfile * 0.58 + hillWave * 0.24 + rearLift * 0.18,
+          0.08,
+          1.0
+        );
 
-      plants.addPlant(species.id, new THREE.Vector3(wx, wy, wz), {
-        rotationY: Math.random() * Math.PI * 2,
-        scale: clumpScale,
-        maturity,
-        trimHeightFactor,
-      });
+        const clumpScale =
+          THREE.MathUtils.lerp(0.72, 1.22, tierWeight) *
+          scaleBoost *
+          THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
+        const maturity = THREE.MathUtils.lerp(matMin, matMax, tierWeight);
+        const trimHeightFactor = opts?.trimRange
+          ? THREE.MathUtils.lerp(opts.trimRange[0], opts.trimRange[1], tierWeight)
+          : undefined;
+
+        plants.addPlant(species.id, new THREE.Vector3(wx, wy, wz), {
+          rotationY: Math.random() * Math.PI * 2,
+          scale: clumpScale,
+          maturity,
+          trimHeightFactor,
+        });
+        placedOk = true;
+      }
     }
   };
 
@@ -500,9 +612,10 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     domePeakNz: -0.06,
     trimRange: [0.64, 0.96],
   });
-  scatterDomedZone(tigerLotus, -0.16, 0.06, -0.24, -0.05, 2, {
-    maturityMin: 0.84,
-    maturityMax: 0.96,
+  // Place Red Tiger Lotus in the open central sunlit alcove, clear of overhanging driftwood branches
+  scatterDomedZone(tigerLotus, -0.05, 0.15, -0.3, -0.1, 2, {
+    maturityMin: 0.82,
+    maturityMax: 0.95,
   });
 
   // Background terraced Dutch/Nature Aquarium stem hills (-Z back third)

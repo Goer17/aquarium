@@ -42,6 +42,17 @@ export interface FaunaAgent {
   animAmp: number;
   animSpecial: number;
 
+  /** Smooth 90° interior quarter-circle fillet state for zero-teleport snail corner & wall/floor transitions */
+  cornerPivot?: THREE.Vector3;
+  cornerNormalA?: THREE.Vector3;
+  cornerNormalB?: THREE.Vector3;
+  cornerLatAxis?: THREE.Vector3;
+  cornerLatVel?: number;
+  cornerAngle?: number;
+  cornerRadius?: number;
+  cornerNextState?: 'crawl_glass' | 'crawl_substrate';
+  cornerNextWall?: GlassWallId;
+
   /** True when water level is high enough for this creature to be active */
   activeInWater: boolean;
 }
@@ -56,6 +67,8 @@ const _steer = new THREE.Vector3();
 const _desiredFwd = new THREE.Vector3();
 const _desiredUp = new THREE.Vector3();
 const _rightAxis = new THREE.Vector3();
+const _prevAgentPos = new THREE.Vector3();
+const _stepDelta = new THREE.Vector3();
 
 const WALL_NORMALS: Record<GlassWallId, THREE.Vector3> = {
   front: new THREE.Vector3(0, 0, -1),
@@ -134,7 +147,8 @@ export function getHorizontalWallClearance(
   const antennaBonus = def.modelParams.antennaScale ? Math.max(0, (def.modelParams.antennaScale - 0.85) * 0.48) : 0;
   const spiderCrabBonus =
     def.modelParams.bodyProfile === 'micro_spider_crab' || def.archetype === 'dwarf_crayfish' ? 0.16 : 0;
-  return def.bodyLength * scale * (0.74 + swordBonus + veilBonus + antennaBonus + spiderCrabBonus) + 0.11;
+  const snailBonus = def.behaviorRole === 'snail' ? 0.24 : 0;
+  return def.bodyLength * scale * (0.74 + swordBonus + veilBonus + antennaBonus + spiderCrabBonus + snailBonus) + 0.11;
 }
 
 /**
@@ -348,8 +362,8 @@ export class EcologicalAISimulator {
     dt: number,
     _elapsed: number
   ): void {
+    if (!Number.isFinite(dt) || dt <= 0 || agents.length === 0) return;
     const clampedDt = Math.min(dt, 0.05);
-    if (clampedDt <= 0 || agents.length === 0) return;
 
     const tank = ctx.getTankDimensions();
     const water: WaterState = ctx.getWaterState();
@@ -369,6 +383,8 @@ export class EcologicalAISimulator {
     const speciesBuckets = new Map<string, FaunaAgent[]>();
     const fastSwimmers: FaunaAgent[] = [];
 
+    const newlyActivated = new Set<string>();
+
     for (const a of agents) {
       const subH = ctx.getSubstrateHeightAt(a.position.x, a.position.z);
       const topExt =
@@ -385,7 +401,8 @@ export class EcologicalAISimulator {
       if (!a.activeInWater) continue;
 
       if (!wasActive) {
-        // Clamp cleanly into newly filled water column without ever breaching waterY
+        newlyActivated.add(a.uid);
+        // Clamp cleanly into newly filled water column before becoming visible
         const maxInitY = Math.max(0.08, waterY - topExt);
         const minInitY = Math.min(maxInitY, subH + (a.category === 'fish' ? botExt : 0.005));
         a.position.y = THREE.MathUtils.clamp(a.position.y, minInitY, maxInitY);
@@ -408,6 +425,11 @@ export class EcologicalAISimulator {
     // Update every active agent according to its ecological behavior role
     for (const agent of agents) {
       if (!agent.activeInWater) continue;
+
+      const enforceStepCap = !newlyActivated.has(agent.uid);
+      if (enforceStepCap) {
+        _prevAgentPos.copy(agent.position);
+      }
 
       agent.stateTimer -= clampedDt;
       if (agent.cooldownTimer > 0) agent.cooldownTimer -= clampedDt;
@@ -459,6 +481,32 @@ export class EcologicalAISimulator {
         case 'frog':
           this.updateAquaticFrog(agent, ctx, tank, waterY, obstacles, clampedDt);
           break;
+      }
+
+      // Universal zero-teleport per-frame displacement velocity cap across all 69 species!
+      if (enforceStepCap) {
+        const baseCruise = agent.def.cruiseSpeed;
+        let maxAllowedSpeed = baseCruise * 1.65;
+        if (agent.state === 'startle_dart') {
+          maxAllowedSpeed = 2.05;
+        } else if (agent.state === 'chase' || agent.state === 'surface_dart') {
+          maxAllowedSpeed = baseCruise * 2.15;
+        } else if (agent.state === 'sidestep_retreat') {
+          maxAllowedSpeed = baseCruise * 1.85;
+        } else if (agent.state === 'frog_kick_ascend') {
+          maxAllowedSpeed = 0.28 + baseCruise * 1.25;
+        } else if (agent.state === 'glide_descend' || agent.state === 'settle_glide') {
+          maxAllowedSpeed = Math.max(0.45, baseCruise * 1.35);
+        } else if (agent.def.behaviorRole === 'snail') {
+          maxAllowedSpeed = baseCruise * 1.2;
+        }
+
+        const maxStep = maxAllowedSpeed * clampedDt;
+        _stepDelta.subVectors(agent.position, _prevAgentPos);
+        const stepSq = _stepDelta.lengthSq();
+        if (stepSq > maxStep * maxStep && stepSq > 1e-12) {
+          agent.position.copy(_prevAgentPos).addScaledVector(_stepDelta, maxStep / Math.sqrt(stepSq));
+        }
       }
     }
   }
@@ -661,7 +709,7 @@ export class EcologicalAISimulator {
 
     const speed = agent.velocity.length();
     const minSpeed = targetSpeed * 0.35;
-    const maxSpeed = targetSpeed * 1.38;
+    const maxSpeed = Math.min(agent.def.cruiseSpeed * 2.05, targetSpeed * 1.38);
     if (speed > maxSpeed) {
       agent.velocity.multiplyScalar(maxSpeed / speed);
     } else if (speed < minSpeed && speed > 1e-4) {
@@ -809,7 +857,9 @@ export class EcologicalAISimulator {
     agent.position.x = THREE.MathUtils.clamp(agent.position.x + agent.velocity.x * dt, -halfW, halfW);
     agent.position.z = THREE.MathUtils.clamp(agent.position.z + agent.velocity.z * dt, -halfD, halfD);
     const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
-    agent.position.y = Math.min(waterY - 0.08, subH + 0.008);
+    const desiredY = Math.min(waterY - 0.08, subH + 0.006);
+    const maxVertStep = Math.max(0.35, maxS * 1.4) * dt;
+    agent.position.y += THREE.MathUtils.clamp(desiredY - agent.position.y, -maxVertStep, maxVertStep);
 
     sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _desiredUp);
     agent.up.lerp(_desiredUp, 1 - Math.exp(-8 * dt)).normalize();
@@ -848,42 +898,93 @@ export class EcologicalAISimulator {
     if (agent.state === 'dart_transfer') {
       _tmpV1.subVectors(agent.targetPos, agent.position);
       const dist = _tmpV1.length();
-      const landDist = agent.targetNormal.y > 0.55 ? 0.08 : Math.max(0.12, L * agent.scale * 0.58);
-      if (dist < landDist || agent.stateTimer <= 0) {
+      const speed = agent.def.cruiseSpeed * 1.25;
+      const stepThisFrame = speed * dt;
+
+      if (dist <= stepThisFrame + 0.001) {
+        // Natural zero-teleport landing within 1 frame's travel distance (up already aligned during approach!)
         agent.position.copy(agent.targetPos);
         agent.velocity.set(0, 0, 0);
         agent.state = agent.targetNormal.y > 0.55 ? 'perch_hardscape' : 'perch_glass';
         agent.up.copy(agent.targetNormal);
-        // Project forward onto surface tangent plane
         agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up));
         if (agent.forward.lengthSq() < 1e-4) agent.forward.set(0, 1, 0).cross(agent.up);
         agent.forward.normalize();
         agent.stateTimer = randRange(3.2, 6.8);
+      } else if (agent.stateTimer <= 0) {
+        // Never snap to distant targetPos on timeout — settle smoothly down to substrate beneath current position!
+        const curSub = ctx.getSubstrateHeightAt(
+          THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW),
+          THREE.MathUtils.clamp(agent.position.z, -safeHalfD, safeHalfD)
+        );
+        agent.targetPos.set(
+          THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW),
+          curSub + 0.006,
+          THREE.MathUtils.clamp(agent.position.z, -safeHalfD, safeHalfD)
+        );
+        sampleSubstrateNormal(ctx, agent.targetPos.x, agent.targetPos.z, agent.targetNormal);
+        agent.stateTimer = Math.min(8.0, agent.position.distanceTo(agent.targetPos) / Math.max(0.2, speed) + 1.5);
       } else {
-        const speed = agent.def.cruiseSpeed * 1.25;
         agent.velocity.copy(_tmpV1).divideScalar(dist).multiplyScalar(speed);
         agent.position.addScaledVector(agent.velocity, dt);
-        const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+        const subH = ctx.getSubstrateHeightAt(
+          THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW),
+          THREE.MathUtils.clamp(agent.position.z, -safeHalfD, safeHalfD)
+        );
         agent.position.y = THREE.MathUtils.clamp(
           agent.position.y,
-          subH + 0.04,
+          subH + 0.006,
           Math.max(subH + 0.06, waterY - wallClear * 0.65)
         );
-        // If transferring to hardscape, stay strictly inside safeHalfW/D; if approaching glass, clamp tangent axis!
-        if (agent.targetNormal.y > 0.55) {
-          agent.position.x = THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW);
-          agent.position.z = THREE.MathUtils.clamp(agent.position.z, -safeHalfD, safeHalfD);
-        } else if (agent.glassWall === 'front' || agent.glassWall === 'back') {
-          agent.position.x = THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW);
-          agent.position.z = THREE.MathUtils.clamp(agent.position.z, -glassFlushD, glassFlushD);
-        } else {
-          agent.position.x = THREE.MathUtils.clamp(agent.position.x, -glassFlushW, glassFlushW);
-          agent.position.z = THREE.MathUtils.clamp(agent.position.z, -safeHalfD, safeHalfD);
+        agent.position.x = THREE.MathUtils.clamp(agent.position.x, -glassFlushW, glassFlushW);
+        agent.position.z = THREE.MathUtils.clamp(agent.position.z, -glassFlushD, glassFlushD);
+
+        // Smoothly bank belly 100% parallel to target surface across final approach
+        const finReach = L * agent.scale * 0.76 + 0.06;
+        const approachBlend = THREE.MathUtils.clamp(1 - (dist - 0.08) / (finReach + 0.12), 0, 1);
+        _desiredUp.set(0, 1, 0).lerp(agent.targetNormal, approachBlend).normalize();
+        agent.up.lerp(_desiredUp, approachBlend > 0.92 ? 0.65 : 1 - Math.exp(-16 * dt)).normalize();
+
+        _desiredFwd.copy(_tmpV1).normalize();
+        if (approachBlend > 0.2) {
+          _desiredFwd.addScaledVector(agent.up, -_desiredFwd.dot(agent.up) * approachBlend);
+          if (_desiredFwd.lengthSq() < 1e-4) _desiredFwd.set(0, 1, 0);
+          _desiredFwd.normalize();
         }
-        agent.forward.lerp(_tmpV1.normalize(), 1 - Math.exp(-10 * dt)).normalize();
-        agent.up.lerp(_tmpV2.set(0, 1, 0), 1 - Math.exp(-8 * dt)).normalize();
+        agent.forward.lerp(_desiredFwd, 1 - Math.exp(-12 * dt)).normalize();
+
+        // Universal 4-wall nose+tail+pectoral clearance bound (covers L144 Pleco's wide horizontal pectoral wings too!)
+        const lateralTiltPadX = (1 - Math.abs(agent.up.x)) * L * agent.scale * 0.42;
+        const lateralTiltPadZ = (1 - Math.abs(agent.up.z)) * L * agent.scale * 0.42;
+        const maxPosX = Math.max(0.04, glassFlushW - lateralTiltPadX);
+        const maxPosZ = Math.max(0.04, glassFlushD - lateralTiltPadZ);
+        agent.position.x = THREE.MathUtils.clamp(agent.position.x, -maxPosX, maxPosX);
+        agent.position.z = THREE.MathUtils.clamp(agent.position.z, -maxPosZ, maxPosZ);
+
+        const distWallX = Math.max(0, maxPosX - Math.abs(agent.position.x));
+        const distWallZ = Math.max(0, maxPosZ - Math.abs(agent.position.z));
+        if (distWallX < finReach) {
+          const maxFx = (distWallX / finReach) * 0.92;
+          if (Math.abs(agent.forward.x) > maxFx) {
+            agent.forward.x = Math.sign(agent.forward.x) * maxFx;
+            if (Math.abs(agent.forward.y) < 0.15 && Math.abs(agent.forward.z) < 0.15) {
+              agent.forward.y = 0.6;
+            }
+            agent.forward.normalize();
+          }
+        }
+        if (distWallZ < finReach) {
+          const maxFz = (distWallZ / finReach) * 0.92;
+          if (Math.abs(agent.forward.z) > maxFz) {
+            agent.forward.z = Math.sign(agent.forward.z) * maxFz;
+            if (Math.abs(agent.forward.y) < 0.15 && Math.abs(agent.forward.x) < 0.15) {
+              agent.forward.y = 0.6;
+            }
+            agent.forward.normalize();
+          }
+        }
         agent.animPhase += dt * 16.0;
-        agent.animAmp = L * 0.075;
+        agent.animAmp = L * 0.072;
       }
       return;
     }
@@ -894,19 +995,30 @@ export class EcologicalAISimulator {
     if (agent.forward.lengthSq() < 1e-4) agent.forward.set(0, 1, 0);
     agent.forward.normalize();
 
-    // Small rhythmic algae-rasping micro-scoot forward along perch plane
+    // Small rhythmic algae-rasping micro-scoot tethered near perch anchor
     const raspPulse = Math.max(0, Math.sin(agent.animPhase * 0.6));
-    agent.position.addScaledVector(agent.forward, raspPulse * 0.04 * dt);
+    if (agent.state === 'perch_hardscape') {
+      _tmpV1.subVectors(agent.targetPos, agent.position);
+      if (_tmpV1.lengthSq() > 0.07 * 0.07) {
+        _tmpV1.addScaledVector(agent.up, -_tmpV1.dot(agent.up));
+        if (_tmpV1.lengthSq() > 1e-5) {
+          agent.forward.lerp(_tmpV1.normalize(), 1 - Math.exp(-4 * dt)).normalize();
+        }
+      }
+    }
+    agent.position.addScaledVector(agent.forward, raspPulse * 0.035 * dt);
     const subH = ctx.getSubstrateHeightAt(
       THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW),
       THREE.MathUtils.clamp(agent.position.z, -safeHalfD, safeHalfD)
     );
     const maxPerchY = Math.max(subH + 0.08, waterY - wallClear * 0.85);
-    const minPerchY = Math.min(maxPerchY, subH + Math.max(0.05, L * 0.45));
+    const minPerchY =
+      agent.state === 'perch_glass'
+        ? Math.min(maxPerchY, subH + Math.max(0.05, L * 0.45))
+        : subH + 0.005;
     agent.position.y = THREE.MathUtils.clamp(agent.position.y, minPerchY, maxPerchY);
 
     if (agent.state === 'perch_glass') {
-      // Keep nose & tail strictly inside perpendicular corner glass walls!
       if (agent.glassWall === 'front') {
         agent.position.z = glassFlushD;
         agent.position.x = THREE.MathUtils.clamp(agent.position.x, -safeHalfW, safeHalfW);
@@ -926,16 +1038,16 @@ export class EcologicalAISimulator {
     }
 
     agent.animPhase += dt * 8.5;
-    agent.animAmp = L * 0.022;
+    agent.animAmp = L * 0.02;
 
     if (agent.stateTimer <= 0) {
-      // Choose next dart destination: 55% hardscape perch, 45% inner glass wall!
+      const dartSpeed = Math.max(0.25, agent.def.cruiseSpeed * 1.25);
       if (
         Math.random() < 0.55 &&
         findHardscapePerch(obstacles, tank, waterY, wallClear, agent.targetPos, agent.targetNormal)
       ) {
         agent.state = 'dart_transfer';
-        agent.stateTimer = 2.6;
+        agent.stateTimer = Math.min(12.0, agent.position.distanceTo(agent.targetPos) / dartSpeed + 1.8);
       } else {
         const wall = ALL_WALLS[Math.floor(Math.random() * ALL_WALLS.length)];
         agent.glassWall = wall;
@@ -961,7 +1073,7 @@ export class EcologicalAISimulator {
         const gy = randRange(minGy, maxGy);
         agent.targetPos.set(gx, gy, gz);
         agent.state = 'dart_transfer';
-        agent.stateTimer = 2.8;
+        agent.stateTimer = Math.min(12.0, agent.position.distanceTo(agent.targetPos) / dartSpeed + 1.8);
       }
     }
   }
@@ -994,11 +1106,14 @@ export class EcologicalAISimulator {
       }
     }
 
-    // 2) Execute rapid backward-and-upward Tail-Flick Startle Impulse!
+    // 2) Authentic Caridoid Backward Escape Dart (ventral abdominal pitch-curl, ZERO lateral fish wag, ZERO snap!)
     if (agent.state === 'startle_dart') {
-      // Water drag decelerates burst smoothly into a gentle downward settling drift
       agent.velocity.multiplyScalar(Math.exp(-3.4 * dt));
-      agent.velocity.y -= 0.72 * dt; // negative buoyancy settling glide
+      agent.velocity.y -= 0.62 * dt;
+      const vLen = agent.velocity.length();
+      if (vLen > 1.85) {
+        agent.velocity.multiplyScalar(1.85 / vLen);
+      }
       agent.position.addScaledVector(agent.velocity, dt);
 
       agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
@@ -1010,106 +1125,172 @@ export class EcologicalAISimulator {
         agent.velocity.y = -0.15;
       }
 
-      // Abdominal tail-curl snaps tightly at start of flick, then uncurls during drift
-      agent.animSpecial = Math.max(0, agent.animSpecial - dt * 1.9);
-      agent.animPhase += dt * 18.0;
+      // Ventral abdominal pitch-curl snaps tightly at start of flick, then uncurls into pleopod-fanned drift
+      agent.animSpecial = Math.max(0, agent.animSpecial - dt * 1.85);
+      agent.animPhase += dt * 74.0; // rapid ~11.8 Hz pleopod stabilization wave
       agent.animAmp = 0.85;
       agent.up.lerp(_tmpV2.set(0, 1, 0), 1 - Math.exp(-8 * dt)).normalize();
+      agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
 
-      if (agent.position.y <= subH + 0.008 || agent.stateTimer <= 0) {
-        agent.position.y = subH + 0.004;
+      if (agent.position.y <= subH + 0.005) {
+        agent.position.y = subH + 0.003;
         agent.velocity.set(0, 0, 0);
         agent.animSpecial = 0;
         agent.state = 'graze_substrate';
-        agent.stateTimer = randRange(3.0, 6.5);
+        agent.stateTimer = randRange(3.5, 7.0);
+      } else if (agent.stateTimer <= 0) {
+        // Never snap down to substrate from mid-water — glide down smoothly on beating pleopods!
+        agent.state = 'settle_glide';
+        agent.stateTimer = 8.0;
       }
       return;
     }
 
-    // 3) Gentle Swim-Hop between substrate and rock/driftwood perches
+    // 2b) Smooth Pleopod-Powered Downward Settling Glide (zero vertical snap!)
+    if (agent.state === 'settle_glide') {
+      const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+      const glideSpeed = Math.max(0.22, agent.def.cruiseSpeed * 0.85);
+      const sinkRate = Math.min(glideSpeed * 0.72, 0.28);
+      agent.velocity.set(agent.forward.x * glideSpeed * 0.55, -sinkRate, agent.forward.z * glideSpeed * 0.55);
+      agent.position.addScaledVector(agent.velocity, dt);
+      agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
+      agent.position.z = THREE.MathUtils.clamp(agent.position.z, -halfD, halfD);
+      agent.position.y = Math.min(waterY - 0.09, agent.position.y);
+
+      agent.animSpecial = Math.max(0, agent.animSpecial - dt * 2.2);
+      agent.animPhase += dt * 66.0; // ~10.5 Hz metachronal pleopod paddling
+      agent.animAmp = 0.92;
+      agent.up.lerp(_tmpV2.set(0, 1, 0), 1 - Math.exp(-8 * dt)).normalize();
+      agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
+
+      const postSub = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+      if (agent.position.y <= postSub + 0.004) {
+        agent.position.y = postSub + 0.003;
+        agent.velocity.set(0, 0, 0);
+        agent.animSpecial = 0;
+        agent.state = 'graze_substrate';
+        agent.stateTimer = randRange(4.0, 8.0);
+      }
+      return;
+    }
+
+    // 3) Straight-Body Metachronal Pleopod (腹足) Swimming Glide to Rock/Driftwood Perch or Substrate!
     if (agent.state === 'swim_hop') {
       _tmpV1.subVectors(agent.targetPos, agent.position);
       const dist = _tmpV1.length();
-      if (dist < 0.05 || agent.stateTimer <= 0) {
+      const hopSpeed = agent.def.cruiseSpeed * 1.12;
+      const stepThisFrame = hopSpeed * dt;
+
+      if (dist <= stepThisFrame + 0.001) {
+        // Natural zero-teleport touch-down right onto perch or substrate!
         agent.position.copy(agent.targetPos);
         agent.velocity.set(0, 0, 0);
-        agent.state = agent.targetPos.y > ctx.getSubstrateHeightAt(agent.position.x, agent.position.z) + 0.04
-          ? 'perch_hardscape'
-          : 'graze_substrate';
-        agent.stateTimer = randRange(4.0, 8.0);
+        agent.animSpecial = 0;
+        const localSub = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+        agent.state = agent.targetPos.y > localSub + 0.035 ? 'perch_hardscape' : 'graze_substrate';
+        agent.stateTimer = randRange(4.5, 8.5);
+      } else if (agent.stateTimer <= 0) {
+        // Never snap onto a distant rock/wood perch — transition into smooth downward settle_glide!
+        agent.state = 'settle_glide';
+        agent.stateTimer = 8.0;
       } else {
-        const hopSpeed = agent.def.cruiseSpeed * 1.15;
         _tmpV1.divideScalar(dist);
+        // Gentle hydrofoil lift arc only when well away from target so arrival is smooth and direct
+        const arcLift = Math.min(1, dist / 0.45) * 0.08;
         agent.velocity.copy(_tmpV1).multiplyScalar(hopSpeed);
-        agent.velocity.y += Math.sin((agent.stateTimer / 2.2) * Math.PI) * 0.14;
+        agent.velocity.y += arcLift;
+        const curV = agent.velocity.length();
+        if (curV > hopSpeed * 1.15) {
+          agent.velocity.multiplyScalar((hopSpeed * 1.15) / curV);
+        }
+
         agent.position.addScaledVector(agent.velocity, dt);
         agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
         agent.position.z = THREE.MathUtils.clamp(agent.position.z, -halfD, halfD);
-        agent.position.y = Math.min(waterY - 0.1, agent.position.y);
+        const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+        agent.position.y = THREE.MathUtils.clamp(agent.position.y, subH + 0.003, Math.max(subH + 0.04, waterY - 0.1));
 
-        _tmpV2.set(_tmpV1.x, 0, _tmpV1.z);
-        if (_tmpV2.lengthSq() > 1e-4) {
-          agent.forward.lerp(_tmpV2.normalize(), 1 - Math.exp(-8 * dt)).normalize();
+        // Smooth straight forward pitch & heading along glide path (ZERO lateral tail wag!)
+        _desiredFwd.copy(agent.velocity);
+        _desiredFwd.y = THREE.MathUtils.clamp(_desiredFwd.y, -0.35 * hopSpeed, 0.35 * hopSpeed);
+        if (_desiredFwd.lengthSq() > 1e-5) {
+          agent.forward.lerp(_desiredFwd.normalize(), 1 - Math.exp(-8 * dt)).normalize();
         }
-        agent.up.lerp(_tmpV3.set(0, 1, 0), 1 - Math.exp(-8 * dt)).normalize();
-        agent.animPhase += dt * 12.0;
-        agent.animAmp = 0.65;
-        agent.animSpecial = 0.15;
+        const approachBlend = dist < 0.22 ? 1 - dist / 0.22 : 0;
+        _desiredUp.set(0, 1, 0).lerp(agent.targetNormal, approachBlend).normalize();
+        _rightAxis.crossVectors(_desiredUp, agent.forward);
+        if (_rightAxis.lengthSq() < 1e-5) _rightAxis.set(1, 0, 0);
+        else _rightAxis.normalize();
+        agent.up.crossVectors(agent.forward, _rightAxis).normalize();
+
+        // Rapid ~11.8 Hz (74 rad/s) front-to-back metachronal ventral pleopod paddling wave!
+        agent.animPhase += dt * 74.0;
+        agent.animAmp = 1.0;
+        agent.animSpecial = 0;
       }
       return;
     }
 
-    // 4) Substrate Grazing or Hardscape Perching
+    // 4) Substrate Grazing or Hardscape Perching (gentle ~2.5 Hz pleopod oxygenation fanning!)
     if (agent.state === 'perch_hardscape') {
       agent.up.lerp(agent.targetNormal, 1 - Math.exp(-8 * dt)).normalize();
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up));
       if (agent.forward.lengthSq() < 1e-4) agent.forward.set(0, 0, 1);
       agent.forward.normalize();
 
-      // Tiny grazing micro-steps & rapid rhythmic feeding pereiopods
-      agent.position.addScaledVector(agent.forward, 0.018 * dt);
+      // Tether grazing micro-steps near perch point so shrimp never walks off into mid-air
+      _tmpV1.subVectors(agent.targetPos, agent.position);
+      if (_tmpV1.lengthSq() > 0.065 * 0.065) {
+        _tmpV1.addScaledVector(agent.up, -_tmpV1.dot(agent.up));
+        if (_tmpV1.lengthSq() > 1e-5) {
+          agent.forward.lerp(_tmpV1.normalize(), 1 - Math.exp(-4.5 * dt)).normalize();
+        }
+      }
+      agent.position.addScaledVector(agent.forward, 0.014 * dt);
       agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
       agent.position.z = THREE.MathUtils.clamp(agent.position.z, -halfD, halfD);
-      agent.animPhase += dt * 9.5;
-      agent.animAmp = 0.52;
+      agent.animPhase += dt * 15.7; // gentle ~2.5 Hz pleopod oxygenation fanning
+      agent.animAmp = 0.34;
       agent.animSpecial = 0;
     } else {
       // 'graze_substrate'
+      const walkSpeed = agent.def.cruiseSpeed * 0.22;
+      agent.position.x = THREE.MathUtils.clamp(agent.position.x + agent.forward.x * walkSpeed * dt, -halfW, halfW);
+      agent.position.z = THREE.MathUtils.clamp(agent.position.z + agent.forward.z * walkSpeed * dt, -halfD, halfD);
       const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
-      agent.position.y = subH + 0.003;
+      const maxVertStep = Math.max(0.25, agent.def.cruiseSpeed) * dt;
+      agent.position.y += THREE.MathUtils.clamp(subH + 0.003 - agent.position.y, -maxVertStep, maxVertStep);
+
       sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _desiredUp);
       agent.up.lerp(_desiredUp, 1 - Math.exp(-8 * dt)).normalize();
 
-      // Slow benthic walk along substrate
-      const walkSpeed = agent.def.cruiseSpeed * 0.24;
-      agent.position.x = THREE.MathUtils.clamp(agent.position.x + agent.forward.x * walkSpeed * dt, -halfW, halfW);
-      agent.position.z = THREE.MathUtils.clamp(agent.position.z + agent.forward.z * walkSpeed * dt, -halfD, halfD);
-      agent.position.y = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z) + 0.003;
-
-      // Keep forward tangent to slope and gently wander heading
-      const yawDrift = Math.sin(agent.animPhase * 0.22 + agent.seed) * 0.45 * dt;
+      const yawDrift = Math.sin(agent.animPhase * 0.08 + agent.seed) * 0.42 * dt;
       agent.forward.applyAxisAngle(agent.up, yawDrift);
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
 
-      agent.animPhase += dt * 8.5;
-      agent.animAmp = 0.58;
+      agent.animPhase += dt * 15.7; // gentle ~2.5 Hz pleopod oxygenation fanning + grazing legs
+      agent.animAmp = 0.38;
       agent.animSpecial = 0;
     }
 
     if (agent.stateTimer <= 0) {
+      const hopSpeed = Math.max(0.2, agent.def.cruiseSpeed * 1.12);
       if (
         Math.random() < 0.58 &&
         findHardscapePerch(obstacles, tank, waterY, wallClear, agent.targetPos, agent.targetNormal)
       ) {
         agent.state = 'swim_hop';
-        agent.stateTimer = 2.4;
+        agent.stateTimer = Math.min(14.0, agent.position.distanceTo(agent.targetPos) / hopSpeed + 2.0);
       } else {
-        const tx = randRange(-halfW, halfW);
-        const tz = randRange(-halfD, halfD);
+        // Pick a nearby reachable swimming-glide destination (within 0.6..2.2 units)
+        const hopAngle = randRange(0, Math.PI * 2);
+        const hopDist = randRange(0.55, 2.1);
+        const tx = THREE.MathUtils.clamp(agent.position.x + Math.cos(hopAngle) * hopDist, -halfW, halfW);
+        const tz = THREE.MathUtils.clamp(agent.position.z + Math.sin(hopAngle) * hopDist, -halfD, halfD);
         agent.targetPos.set(tx, ctx.getSubstrateHeightAt(tx, tz) + 0.003, tz);
-        agent.targetNormal.set(0, 1, 0);
+        sampleSubstrateNormal(ctx, tx, tz, agent.targetNormal);
         agent.state = 'swim_hop';
-        agent.stateTimer = 2.2;
+        agent.stateTimer = Math.min(14.0, agent.position.distanceTo(agent.targetPos) / hopSpeed + 2.0);
       }
     }
   }
@@ -1199,9 +1380,10 @@ export class EcologicalAISimulator {
       agent.forward.lerp(_desiredFwd, 1 - Math.exp(-7 * dt)).normalize();
     }
 
-    // Align cleanly to 3D substrate slope normal!
+    // Align cleanly to 3D substrate slope normal without sudden vertical jump!
     const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
-    agent.position.y = subH + 0.002;
+    const maxVertStep = Math.max(0.25, agent.def.cruiseSpeed * 1.6) * dt;
+    agent.position.y += THREE.MathUtils.clamp(subH + 0.002 - agent.position.y, -maxVertStep, maxVertStep);
     sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _desiredUp);
     agent.up.lerp(_desiredUp, 1 - Math.exp(-9 * dt)).normalize();
     agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
@@ -1220,185 +1402,268 @@ export class EcologicalAISimulator {
   }
 
   /* ==========================================================================
-   * ORNAMENTAL SNAILS: Inner Glass Walls (Perpendicular to Glass Normal!) & Rocks
+   * ORNAMENTAL SNAILS: Serene 0.010–0.022 u/s Gliding + Continuous Quarter-Circle
+   * Interior Fillet Corner & Wall/Substrate Transitions (ZERO Teleportation!)
    * ======================================================================== */
+  private beginSnailCornerFillet(
+    agent: FaunaAgent,
+    normalA: THREE.Vector3,
+    normalB: THREE.Vector3,
+    radius: number,
+    nextState: 'crawl_glass' | 'crawl_substrate',
+    nextWall: GlassWallId
+  ): void {
+    if (!agent.cornerPivot) agent.cornerPivot = new THREE.Vector3();
+    if (!agent.cornerNormalA) agent.cornerNormalA = new THREE.Vector3();
+    if (!agent.cornerNormalB) agent.cornerNormalB = new THREE.Vector3();
+    if (!agent.cornerLatAxis) agent.cornerLatAxis = new THREE.Vector3();
+
+    agent.cornerNormalA.copy(normalA).normalize();
+    agent.cornerNormalB
+      .copy(normalB)
+      .addScaledVector(agent.cornerNormalA, -normalB.dot(agent.cornerNormalA))
+      .normalize();
+    // At alpha = 0, P(0) = C - R * N_A === agent.position (exact C^1 zero-jump continuity!)
+    agent.cornerPivot.copy(agent.position).addScaledVector(agent.cornerNormalA, radius);
+    agent.cornerLatAxis.crossVectors(agent.cornerNormalA, agent.cornerNormalB).normalize();
+    agent.cornerLatVel = THREE.MathUtils.clamp(agent.forward.dot(agent.cornerLatAxis), -0.45, 0.45);
+    agent.cornerAngle = 0;
+    agent.cornerRadius = radius;
+    agent.cornerNextState = nextState;
+    agent.cornerNextWall = nextWall;
+    agent.state = 'turn_corner';
+  }
+
   private updateSnail(
     agent: FaunaAgent,
     ctx: AquariumContext,
     tank: TankSpec,
     waterY: number,
-    obstacles: HardscapeObstacle[],
+    _obstacles: HardscapeObstacle[],
     dt: number
   ): void {
     const L = agent.def.bodyLength;
     const halfW = tank.width * 0.5;
     const halfD = tank.depth * 0.5;
-    const wallEps = Math.max(0.024, L * 0.12); // Foot sole flush inside inner glass plane with zero whorl clip!
-    const crawlSpeed = agent.def.cruiseSpeed;
+    const wallEps = Math.max(0.024, L * 0.12);
+    const innerW = Math.max(0.05, halfW - wallEps);
+    const innerD = Math.max(0.05, halfD - wallEps);
 
-    // Rabbit snail (橙兔螺) is heavy-shelled benthic substrate crawler; other 6 snails love glass walls & rocks!
-    if (agent.def.id === 'orange_rabbit_snail' && agent.state === 'crawl_glass') {
+    // Serene gastropod pace (~0.011–0.020 u/s) with peaceful intermittent grazing pauses!
+    const isRabbit = agent.def.id === 'orange_rabbit_snail';
+    const pauseWave = isRabbit
+      ? 0.22 + 0.78 * Math.pow(Math.max(0, Math.sin(agent.animPhase * 0.55 + agent.seed)), 1.4)
+      : 0.58 + 0.42 * Math.sin(agent.animPhase * 0.28 + agent.seed);
+    const crawlSpeed = agent.def.cruiseSpeed * pauseWave;
+
+    // Interior corner fillet radius keeps shell, spire & long Mystery Snail tentacles strictly inside glass throughout 90° turns
+    const filletR = Math.min(Math.min(innerW, innerD) * 0.45, L * agent.scale * 0.82 + 0.095);
+    const cornerLimX = Math.max(0.04, innerW - filletR);
+    const cornerLimZ = Math.max(0.04, innerD - filletR);
+
+    if (isRabbit && agent.state === 'crawl_glass') {
       agent.state = 'crawl_substrate';
+    }
+
+    // 1) Continuous Quarter-Circle Interior Fillet Turn (Wall<->Wall or Wall<->Substrate, zero jump & zero normal pop!)
+    if (
+      agent.state === 'turn_corner' &&
+      agent.cornerPivot &&
+      agent.cornerNormalA &&
+      agent.cornerNormalB &&
+      agent.cornerLatAxis
+    ) {
+      const R = Math.max(0.04, agent.cornerRadius ?? filletR);
+      const latRatio = agent.cornerLatVel ?? 0;
+      const arcSpeed = crawlSpeed * Math.sqrt(Math.max(0.25, 1 - latRatio * latRatio));
+      const nextAlpha = (agent.cornerAngle ?? 0) + (arcSpeed / R) * dt;
+      const clampedAlpha = Math.min(Math.PI * 0.5, nextAlpha);
+      agent.cornerAngle = clampedAlpha;
+
+      // Subtle lateral drift along corner hinge axis, safely bounded inside perpendicular borders
+      agent.cornerPivot.addScaledVector(agent.cornerLatAxis, crawlSpeed * latRatio * dt);
+      const subAtPivot = ctx.getSubstrateHeightAt(
+        THREE.MathUtils.clamp(agent.cornerPivot.x, -cornerLimX, cornerLimX),
+        THREE.MathUtils.clamp(agent.cornerPivot.z, -cornerLimZ, cornerLimZ)
+      );
+      const maxWallY = Math.max(subAtPivot + R + 0.04, waterY - (L * agent.scale * 0.78 + 0.08));
+      if (Math.abs(agent.cornerLatAxis.y) > 0.5) {
+        agent.cornerPivot.y = THREE.MathUtils.clamp(agent.cornerPivot.y, subAtPivot + R + 0.002, maxWallY);
+      } else if (Math.abs(agent.cornerLatAxis.x) > 0.5) {
+        agent.cornerPivot.x = THREE.MathUtils.clamp(agent.cornerPivot.x, -cornerLimX, cornerLimX);
+      } else if (Math.abs(agent.cornerLatAxis.z) > 0.5) {
+        agent.cornerPivot.z = THREE.MathUtils.clamp(agent.cornerPivot.z, -cornerLimZ, cornerLimZ);
+      }
+
+      const cosA = Math.cos(clampedAlpha);
+      const sinA = Math.sin(clampedAlpha);
+
+      // P(alpha) = C - R * cos(alpha) * N_A - R * sin(alpha) * N_B
+      agent.position
+        .copy(agent.cornerPivot)
+        .addScaledVector(agent.cornerNormalA, -R * cosA)
+        .addScaledVector(agent.cornerNormalB, -R * sinA);
+
+      // U(alpha) = cos(alpha) * N_A + sin(alpha) * N_B (continuous slerp across 90°!)
+      agent.up
+        .copy(agent.cornerNormalA)
+        .multiplyScalar(cosA)
+        .addScaledVector(agent.cornerNormalB, sinA)
+        .normalize();
+
+      // T(alpha) = sin(alpha) * N_A - cos(alpha) * N_B + latRatio * E_lat
+      agent.forward
+        .copy(agent.cornerNormalA)
+        .multiplyScalar(sinA)
+        .addScaledVector(agent.cornerNormalB, -cosA)
+        .addScaledVector(agent.cornerLatAxis, latRatio);
+      agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
+
+      if (clampedAlpha >= Math.PI * 0.5 - 1e-5) {
+        agent.glassWall = agent.cornerNextWall ?? agent.glassWall;
+        agent.state = agent.cornerNextState ?? 'crawl_glass';
+        agent.stateTimer = randRange(18.0, 36.0);
+      }
+
+      agent.velocity.copy(agent.forward).multiplyScalar(crawlSpeed);
+      agent.animPhase += dt * (0.8 + pauseWave * 1.1);
+      agent.animAmp = L * 0.035;
+      agent.animSpecial = 0;
+      return;
     }
 
     if (agent.state === 'crawl_glass') {
       const wall = agent.glassWall;
       const normal = WALL_NORMALS[wall];
-      agent.up.copy(normal);
+      agent.up.lerp(normal, 1 - Math.exp(-10 * dt)).normalize();
 
-      // Project heading strictly onto the 2D glass wall plane!
       agent.forward.addScaledVector(normal, -agent.forward.dot(normal));
       if (agent.forward.lengthSq() < 1e-5) {
         agent.forward.set(0, 1, 0);
       }
       agent.forward.normalize();
 
-      // Gentle gastropod grazing curve along the glass wall
-      const curveRate = Math.sin(agent.animPhase * 0.18 + agent.seed) * 0.28 * dt;
+      // Very slow, serene gastropod grazing arc along the glass pane
+      const curveRate = Math.sin(agent.animPhase * 0.14 + agent.seed) * 0.085 * dt;
       agent.forward.applyAxisAngle(normal, curveRate).normalize();
-
       agent.position.addScaledVector(agent.forward, crawlSpeed * dt);
 
-      // Pin strictly onto inner glass plane
-      if (wall === 'front') agent.position.z = halfD - wallEps;
-      else if (wall === 'back') agent.position.z = -halfD + wallEps;
-      else if (wall === 'left') agent.position.x = -halfW + wallEps;
-      else if (wall === 'right') agent.position.x = halfW - wallEps;
+      if (wall === 'front') agent.position.z = innerD;
+      else if (wall === 'back') agent.position.z = -innerD;
+      else if (wall === 'left') agent.position.x = -innerW;
+      else if (wall === 'right') agent.position.x = innerW;
 
       const subH = ctx.getSubstrateHeightAt(
-        THREE.MathUtils.clamp(agent.position.x, -halfW + 0.05, halfW - 0.05),
-        THREE.MathUtils.clamp(agent.position.z, -halfD + 0.05, halfD - 0.05)
+        THREE.MathUtils.clamp(agent.position.x, -cornerLimX, cornerLimX),
+        THREE.MathUtils.clamp(agent.position.z, -cornerLimZ, cornerLimZ)
       );
-      const minWallY = subH + L * 0.45;
+      const minWallY = subH + 0.002 + filletR;
       const maxWallY = Math.max(minWallY + 0.04, waterY - (L * agent.scale * 0.78 + 0.08));
 
-      // Turn smoothly below waterline or transition onto substrate / adjacent glass corner!
+      // Smoothly steer away from waterline before reaching maxWallY
+      if (agent.position.y > maxWallY - 0.08 && agent.forward.y > -0.25) {
+        _desiredFwd.copy(agent.forward);
+        _desiredFwd.y = -0.65;
+        _desiredFwd.addScaledVector(normal, -_desiredFwd.dot(normal)).normalize();
+        agent.forward.lerp(_desiredFwd, 1 - Math.exp(-3.5 * dt)).normalize();
+      }
       if (agent.position.y > maxWallY) {
         agent.position.y = maxWallY;
-        // Turn downward/horizontally along glass so snail stays submerged
-        agent.forward.y = -Math.abs(agent.forward.y) - 0.35;
-        agent.forward.addScaledVector(normal, -agent.forward.dot(normal)).normalize();
-      } else if (agent.position.y < minWallY) {
-        agent.position.y = subH + 0.002;
-        if (Math.random() < 0.45) {
-          // Step inward by body radius when rotating from vertical glass onto horizontal substrate!
-          agent.state = 'crawl_substrate';
-          agent.position.addScaledVector(normal, L * agent.scale * 0.68 + 0.11);
-          agent.up.set(0, 1, 0);
-          agent.forward.copy(normal).normalize();
-          agent.stateTimer = randRange(8.0, 16.0);
-        } else {
-          agent.forward.y = Math.abs(agent.forward.y) + 0.35;
-          agent.forward.addScaledVector(normal, -agent.forward.dot(normal)).normalize();
-        }
       }
 
-      // Corner wrap between adjacent glass walls before shell/tentacles reach perpendicular glass!
-      const tangentClear = L * agent.scale * 0.65 + 0.08;
-      const cornerLimX = Math.max(0.04, halfW - tangentClear);
-      const cornerLimZ = Math.max(0.04, halfD - tangentClear);
+      // Smoothly transition onto horizontal substrate via quarter-circle fillet (using exact current height above soil -> zero jump!)
+      if (agent.position.y <= minWallY && agent.forward.y < 0) {
+        const actualR = Math.max(0.035, agent.position.y - (subH + 0.002));
+        if (Math.random() < 0.5) {
+          this.beginSnailCornerFillet(
+            agent,
+            normal,
+            _tmpV1.set(0, 1, 0),
+            actualR,
+            'crawl_substrate',
+            wall
+          );
+          return;
+        }
+        agent.forward.y = Math.abs(agent.forward.y) + 0.35;
+        agent.forward.addScaledVector(normal, -agent.forward.dot(normal)).normalize();
+      }
+
+      // Smoothly wrap around vertical glass corners via quarter-circle fillet (using exact current distance to wall -> zero jump!)
       if ((wall === 'front' || wall === 'back') && Math.abs(agent.position.x) >= cornerLimX) {
         const toRight = agent.position.x > 0;
-        agent.glassWall = toRight ? 'right' : 'left';
-        agent.up.copy(WALL_NORMALS[agent.glassWall]);
-        agent.position.x = toRight ? halfW - wallEps : -halfW + wallEps;
-        agent.position.z = wall === 'front' ? cornerLimZ : -cornerLimZ;
-        agent.forward.set(0, agent.forward.y * 0.5, wall === 'front' ? -0.85 : 0.85).normalize();
+        if ((toRight && agent.forward.x > 0) || (!toRight && agent.forward.x < 0)) {
+          const actualR = Math.max(0.035, innerW - Math.abs(agent.position.x));
+          const nextWall: GlassWallId = toRight ? 'right' : 'left';
+          this.beginSnailCornerFillet(agent, normal, WALL_NORMALS[nextWall], actualR, 'crawl_glass', nextWall);
+          return;
+        }
       } else if ((wall === 'left' || wall === 'right') && Math.abs(agent.position.z) >= cornerLimZ) {
         const toFront = agent.position.z > 0;
-        agent.glassWall = toFront ? 'front' : 'back';
-        agent.up.copy(WALL_NORMALS[agent.glassWall]);
-        agent.position.z = toFront ? halfD - wallEps : -halfD + wallEps;
-        agent.position.x = wall === 'left' ? cornerLimX : -cornerLimX;
-        agent.forward.set(wall === 'left' ? 0.85 : -0.85, agent.forward.y * 0.5, 0).normalize();
-      }
-    } else if (agent.state === 'crawl_rock') {
-      const rockClear = getHorizontalWallClearance(agent.def, agent.scale);
-      agent.up.lerp(agent.targetNormal, 1 - Math.exp(-5 * dt)).normalize();
-      agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up));
-      if (agent.forward.lengthSq() < 1e-5) agent.forward.set(1, 0, 0);
-      agent.forward.normalize();
-
-      agent.forward.applyAxisAngle(agent.up, Math.sin(agent.animPhase * 0.2 + agent.seed) * 0.3 * dt);
-      agent.position.addScaledVector(agent.forward, crawlSpeed * 0.7 * dt);
-      agent.position.x = THREE.MathUtils.clamp(agent.position.x, -(halfW - rockClear), halfW - rockClear);
-      agent.position.z = THREE.MathUtils.clamp(agent.position.z, -(halfD - rockClear), halfD - rockClear);
-      agent.position.y = Math.min(waterY - (L * 0.7 + 0.08), agent.position.y);
-
-      if (agent.stateTimer <= 0) {
-        agent.state = 'crawl_substrate';
-        agent.stateTimer = randRange(8.0, 15.0);
+        if ((toFront && agent.forward.z > 0) || (!toFront && agent.forward.z < 0)) {
+          const actualR = Math.max(0.035, innerD - Math.abs(agent.position.z));
+          const nextWall: GlassWallId = toFront ? 'front' : 'back';
+          this.beginSnailCornerFillet(agent, normal, WALL_NORMALS[nextWall], actualR, 'crawl_glass', nextWall);
+          return;
+        }
       }
     } else {
-      // 'crawl_substrate': slow gastropod glide along sculpted substrate border, climbing onto glass or rocks!
-      const subClear = L * agent.scale * 0.65 + 0.1;
+      // 'crawl_substrate': serene benthic glide along 3D aqua-soil terrain, smoothly climbing onto glass walls!
       sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _desiredUp);
       agent.up.lerp(_desiredUp, 1 - Math.exp(-6 * dt)).normalize();
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up));
       if (agent.forward.lengthSq() < 1e-5) agent.forward.set(0, 0, 1);
       agent.forward.normalize();
 
-      agent.forward.applyAxisAngle(agent.up, Math.sin(agent.animPhase * 0.15 + agent.seed) * 0.25 * dt);
+      agent.forward.applyAxisAngle(agent.up, Math.sin(agent.animPhase * 0.12 + agent.seed) * 0.08 * dt);
       agent.position.addScaledVector(agent.forward, crawlSpeed * dt);
 
-      const limX = Math.max(0.04, halfW - subClear);
-      const limZ = Math.max(0.04, halfD - subClear);
+      const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+      const maxVertStep = Math.max(0.08, crawlSpeed * 3.0) * dt;
+      agent.position.y += THREE.MathUtils.clamp(subH + 0.002 - agent.position.y, -maxVertStep, maxVertStep);
+
       let hitWall: GlassWallId | null = null;
-      if (agent.position.z >= limZ) {
-        agent.position.z = limZ;
+      let actualWallDist = filletR;
+      if (agent.position.z >= cornerLimZ && agent.forward.z > 0) {
+        actualWallDist = Math.max(0.035, innerD - agent.position.z);
         hitWall = 'front';
-      } else if (agent.position.z <= -limZ) {
-        agent.position.z = -limZ;
+      } else if (agent.position.z <= -cornerLimZ && agent.forward.z < 0) {
+        actualWallDist = Math.max(0.035, innerD + agent.position.z);
         hitWall = 'back';
-      } else if (agent.position.x <= -limX) {
-        agent.position.x = -limX;
+      } else if (agent.position.x <= -cornerLimX && agent.forward.x < 0) {
+        actualWallDist = Math.max(0.035, innerW + agent.position.x);
         hitWall = 'left';
-      } else if (agent.position.x >= limX) {
-        agent.position.x = limX;
+      } else if (agent.position.x >= cornerLimX && agent.forward.x > 0) {
+        actualWallDist = Math.max(0.035, innerW - agent.position.x);
         hitWall = 'right';
       }
 
-      agent.position.y = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z) + 0.002;
-
-      if (hitWall && agent.def.id !== 'orange_rabbit_snail') {
-        // Climb seamlessly up the inner glass wall!
-        agent.state = 'crawl_glass';
-        agent.glassWall = hitWall;
-        if (hitWall === 'front') agent.position.z = halfD - wallEps;
-        else if (hitWall === 'back') agent.position.z = -halfD + wallEps;
-        else if (hitWall === 'left') agent.position.x = -halfW + wallEps;
-        else agent.position.x = halfW - wallEps;
-        agent.up.copy(WALL_NORMALS[hitWall]);
-        agent.forward.set(randRange(-0.35, 0.35), 0.92, 0);
-        agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
-        agent.stateTimer = randRange(12.0, 25.0);
+      if (hitWall && !isRabbit) {
+        // Climb seamlessly up the inner glass wall via continuous quarter-circle fillet!
+        this.beginSnailCornerFillet(
+          agent,
+          _tmpV1.set(0, 1, 0),
+          WALL_NORMALS[hitWall],
+          actualWallDist,
+          'crawl_glass',
+          hitWall
+        );
+        return;
       } else if (hitWall) {
-        // Heavy Rabbit Snail turns smoothly inward along substrate border
-        agent.forward.copy(WALL_NORMALS[hitWall]).addScaledVector(_tmpV1.set(randRange(-0.4, 0.4), 0, randRange(-0.4, 0.4)), 1).normalize();
-      } else if (
-        agent.stateTimer <= 0 &&
-        obstacles.length > 0 &&
-        agent.def.id !== 'orange_rabbit_snail'
-      ) {
-        // Check if near any rock obstacle to transition onto rock surface
-        for (const obs of obstacles) {
-          if (obs.position.distanceToSquared(agent.position) < (obs.radius + 0.35) ** 2) {
-            if (findHardscapePerch([obs], tank, waterY, subClear, _tmpV1, agent.targetNormal)) {
-              agent.position.copy(_tmpV1);
-              agent.state = 'crawl_rock';
-              agent.stateTimer = randRange(10.0, 18.0);
-              break;
-            }
-          }
-        }
-        if (agent.state === 'crawl_substrate') {
-          agent.stateTimer = randRange(8.0, 14.0);
-        }
+        agent.position.x = THREE.MathUtils.clamp(agent.position.x, -cornerLimX, cornerLimX);
+        agent.position.z = THREE.MathUtils.clamp(agent.position.z, -cornerLimZ, cornerLimZ);
+        // Heavy Orange Rabbit Snail turns smoothly inward along substrate border
+        _desiredFwd
+          .copy(WALL_NORMALS[hitWall])
+          .addScaledVector(_tmpV1.set(Math.sin(agent.seed), 0, Math.cos(agent.seed)), 0.35)
+          .normalize();
+        agent.forward.lerp(_desiredFwd, 1 - Math.exp(-2.5 * dt)).normalize();
       }
     }
 
-    agent.animPhase += dt * 3.8;
-    agent.animAmp = L * 0.05;
+    agent.velocity.copy(agent.forward).multiplyScalar(crawlSpeed);
+    agent.animPhase += dt * (0.85 + pauseWave * 1.15);
+    agent.animAmp = L * 0.035;
     agent.animSpecial = 0;
   }
 
@@ -1460,7 +1725,8 @@ export class EcologicalAISimulator {
       }
     } else {
       // 'rest_bottom'
-      agent.position.y = subH + 0.004;
+      const maxVertStep = Math.max(0.25, agent.def.cruiseSpeed) * dt;
+      agent.position.y += THREE.MathUtils.clamp(subH + 0.004 - agent.position.y, -maxVertStep, maxVertStep);
       sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _desiredUp);
       agent.up.lerp(_desiredUp, 1 - Math.exp(-7 * dt)).normalize();
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
@@ -1493,19 +1759,18 @@ export class EcologicalAISimulator {
     _tmpV1.normalize();
 
     if (agent.def.behaviorRole === 'shrimp') {
-      // Caridean shrimp startle tail-flick: snaps abdomen curl (`animSpecial = 1.0`)
-      // and rockets BACKWARD (-forward) and UPWARD!
-      // Face threat slightly so backward tail-flick propels shrimp away from threatPoint!
+      // Authentic Caridean Escape Reaction (Caridoid Tail-Flick):
+      // Ventral abdominal pitch-curl (`animSpecial = 1.0`) propels shrimp smoothly backward & upward (zero teleport!)
       agent.forward.set(-_tmpV1.x, 0, -_tmpV1.z).normalize();
       agent.velocity.set(
-        _tmpV1.x * 1.95,
-        Math.min(1.35, Math.max(0.45, (waterY - agent.position.y) * 0.9)),
-        _tmpV1.z * 1.95
+        _tmpV1.x * 1.45,
+        Math.min(0.95, Math.max(0.32, (waterY - agent.position.y) * 0.65)),
+        _tmpV1.z * 1.45
       );
       agent.state = 'startle_dart';
       agent.stateTimer = 0.85;
       agent.cooldownTimer = 1.6;
-      agent.animSpecial = 1.0; // Full abdominal tail-curl!
+      agent.animSpecial = 1.0; // Full ventral abdominal curl!
     } else if (agent.def.behaviorRole === 'crab') {
       agent.state = 'sidestep_retreat';
       agent.stateTimer = 2.4;
@@ -1513,7 +1778,12 @@ export class EcologicalAISimulator {
       agent.animSpecial = 1.0; // Defensive raised chelae!
       agent.targetPos.copy(agent.position).addScaledVector(_tmpV1, 0.75);
     } else if (agent.category === 'fish') {
-      agent.velocity.addScaledVector(_tmpV1, agent.def.cruiseSpeed * 1.4);
+      agent.velocity.addScaledVector(_tmpV1, agent.def.cruiseSpeed * 1.15);
+      const maxBurst = agent.def.cruiseSpeed * 1.95;
+      const vLen = agent.velocity.length();
+      if (vLen > maxBurst) {
+        agent.velocity.multiplyScalar(maxBurst / vLen);
+      }
       agent.cooldownTimer = 1.0;
     }
   }
