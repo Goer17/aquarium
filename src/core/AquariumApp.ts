@@ -104,7 +104,7 @@ export class AquariumApp {
     } catch {
       // ignore storage errors
     }
-    return 'zh';
+    return 'en';
   }
 
   constructor(container: HTMLElement, uiRoot: HTMLElement) {

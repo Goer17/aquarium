@@ -369,7 +369,7 @@ export class UIManager implements IUIModule {
     }
 
     this.cb = { ...options, ...(options.callbacks ?? {}) };
-    this.lang = options.initialLanguage ?? getInitialStoredLanguage('zh');
+    this.lang = options.initialLanguage ?? getInitialStoredLanguage('en');
     this.applyDocumentLanguage();
 
     this.tankPresets = options.tankPresets?.length ? options.tankPresets : TANK_PRESET_LIST;
@@ -688,7 +688,7 @@ export class UIManager implements IUIModule {
 
     this.islandLeftEl.innerHTML = `
       <div class="aq-brand-mini" title="${escapeHtml(t.brandTitle)}">
-        <span class="aq-brand-icon">${UI_ICONS.brandLogo}</span>
+        <span class="aq-brand-icon"><img src="./logo.png" alt="Aquarium" class="aq-brand-logo-img" /></span>
         <span class="aq-brand-name">${escapeHtml(t.brandShort)}</span>
       </div>
 

@@ -40,10 +40,10 @@ function bootstrap(): void {
     })
   );
 
-  // 3. Studio UI with 34 Hardscape, 54 Plants, 69 Fauna, Bilingual i18n & Full Controls
+  // 3. Studio UI with 34 Hardscape, 55 Plants, 69 Fauna, Bilingual i18n & Full Controls
   const ui = new UIManager({
     container: uiRoot,
-    initialLanguage: getInitialStoredLanguage('zh'),
+    initialLanguage: getInitialStoredLanguage('en'),
     hardscapeCatalog,
     plantCatalog,
     faunaCatalog,

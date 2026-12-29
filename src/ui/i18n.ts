@@ -12,7 +12,7 @@ export type LanguageId = 'zh' | 'en';
 
 export const LANGUAGE_STORAGE_KEY = 'aquarium_lang';
 
-export function getInitialStoredLanguage(fallback: LanguageId = 'zh'): LanguageId {
+export function getInitialStoredLanguage(fallback: LanguageId = 'en'): LanguageId {
   try {
     const raw = window.localStorage.getItem(LANGUAGE_STORAGE_KEY);
     if (raw === 'en' || raw === 'zh') return raw;
@@ -478,8 +478,8 @@ export function localizeSpotlightName(rawName: string | undefined, idx: number, 
 
 export const UI_STRINGS = {
   zh: {
-    docTitle: '3D 生态鱼缸造景沙盒',
-    brandTitle: '3D 生态鱼缸造景沙盒',
+    docTitle: 'Aquarium — 3D 生态鱼缸造景沙盒',
+    brandTitle: 'Aquarium — 3D 生态鱼缸造景沙盒',
     brandShort: '生态鱼缸',
     brandSub: 'NATURE AQUARIUM STUDIO',
     modeAria: '模式切换',
@@ -754,8 +754,8 @@ export const UI_STRINGS = {
   },
 
   en: {
-    docTitle: '3D Ecological Aquarium Sandbox',
-    brandTitle: '3D Ecological Aquarium Sandbox',
+    docTitle: 'Aquarium — 3D Nature Aquascape Studio',
+    brandTitle: 'Aquarium — 3D Nature Aquascape Studio',
     brandShort: 'Aquarium',
     brandSub: 'NATURE AQUARIUM STUDIO',
     modeAria: 'Mode Switch',

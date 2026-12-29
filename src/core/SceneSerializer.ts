@@ -244,7 +244,7 @@ function isVec3Tuple(v: unknown): v is SerializedVec3 {
 
 export function parseAndValidateAquascapeJson(
   jsonText: string,
-  lang: LanguageId = 'zh'
+  lang: LanguageId = 'en'
 ): AquascapeSaveData {
   const en = lang === 'en';
   let raw: unknown;
@@ -399,7 +399,7 @@ export function parseAndValidateAquascapeJson(
 
 export function formatExportFilename(
   presetId: TankPresetId,
-  lang: LanguageId = 'zh'
+  lang: LanguageId = 'en'
 ): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -415,7 +415,7 @@ export function formatExportFilename(
 export function triggerAquascapeDownload(
   data: AquascapeSaveData,
   customName?: string,
-  lang: LanguageId = 'zh'
+  lang: LanguageId = 'en'
 ): string {
   const filename = customName || formatExportFilename(data.tank.presetId, lang);
   const json = JSON.stringify(data, null, 2);
