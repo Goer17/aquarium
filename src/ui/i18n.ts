@@ -478,9 +478,9 @@ export function localizeSpotlightName(rawName: string | undefined, idx: number, 
 
 export const UI_STRINGS = {
   zh: {
-    docTitle: 'Aquarium — 3D 生态鱼缸造景沙盒',
-    brandTitle: 'Aquarium — 3D 生态鱼缸造景沙盒',
-    brandShort: '生态鱼缸',
+    docTitle: 'Aquarium',
+    brandTitle: 'Aquarium',
+    brandShort: 'Aquarium',
     brandSub: 'NATURE AQUARIUM STUDIO',
     modeAria: '模式切换',
     scapeMode: '造景',
@@ -737,6 +737,7 @@ export const UI_STRINGS = {
     toastCustomBackdrop: (name: string) => `已载入自定义背板图：${name}`,
     toastImportGltf: (name: string) => `正在导入 3D 硬景模型：${name}`,
     toastCancelPlace: '已取消物品放置',
+    toastCancelAction: '已取消操作',
     toastSpeedOn: (spd: number) => `已开启 ${spd}x 水草生长（再次点击即可关闭）`,
     toastSpeedOff: '已关闭水草生长',
     toastShowcase: '已载入自然水草示范造景缸',
@@ -754,8 +755,8 @@ export const UI_STRINGS = {
   },
 
   en: {
-    docTitle: 'Aquarium — 3D Nature Aquascape Studio',
-    brandTitle: 'Aquarium — 3D Nature Aquascape Studio',
+    docTitle: 'Aquarium',
+    brandTitle: 'Aquarium',
     brandShort: 'Aquarium',
     brandSub: 'NATURE AQUARIUM STUDIO',
     modeAria: 'Mode Switch',
@@ -1013,6 +1014,7 @@ export const UI_STRINGS = {
     toastCustomBackdrop: (name: string) => `Custom backdrop loaded: ${name}`,
     toastImportGltf: (name: string) => `Importing 3D hardscape model: ${name}`,
     toastCancelPlace: 'Placement cancelled',
+    toastCancelAction: 'Action cancelled',
     toastSpeedOn: (spd: number) => `${spd}x growth active (click again to stop)`,
     toastSpeedOff: 'Plant growth stopped',
     toastShowcase: 'Nature Aquarium showcase loaded',

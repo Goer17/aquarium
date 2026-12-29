@@ -567,6 +567,7 @@
    2. MINIMAL BOTTOM EDITING DOCK (Left-Shifted with 3D Tank, Hidden in View)
    ========================================================================== */
 
+/* Bottom cluster stays visible in both 'view' and 'scape' modes (only hidden in Immersive) */
 .aq-bottom-cluster {
   position: fixed;
   bottom: 14px;
@@ -579,12 +580,6 @@
   z-index: 28;
   transition: left var(--aq-transition), opacity var(--aq-transition), transform var(--aq-transition);
   max-width: calc(100vw - 28px);
-}
-
-.aq-mode-view .aq-bottom-cluster {
-  opacity: 0;
-  pointer-events: none !important;
-  transform: translate(-50%, 18px);
 }
 
 /* Contextual Sub-bars (Shovel / Glue / Active Placement) */
@@ -1176,12 +1171,21 @@
 }
 
 .aq-substrate-swatch {
-  width: 32px;
-  height: 32px;
-  border-radius: 7px;
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.15);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #0c181d;
   flex-shrink: 0;
+  position: relative;
+}
+
+.aq-sub-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .aq-substrate-swatch svg {
@@ -1253,14 +1257,34 @@
 
 .aq-asset-thumb {
   width: 100%;
-  height: 64px;
-  border-radius: 7px;
-  background: radial-gradient(circle at 50% 40%, rgba(26, 46, 61, 0.65), rgba(7, 13, 20, 0.84));
+  aspect-ratio: 4 / 3;
+  border-radius: 8px;
+  background: #0c181d;
   display: flex;
   align-items: center;
   justify-content: center;
   position: relative;
   overflow: hidden;
+}
+
+.aq-item-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.22s ease;
+}
+
+.aq-asset-card:hover .aq-item-thumb-img {
+  transform: scale(1.04);
+}
+
+.aq-thumb-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .aq-asset-thumb svg {
@@ -1384,11 +1408,11 @@
 .aq-fauna-row {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 8px;
+  gap: 9px;
+  padding: 6px 8px;
   background: var(--aq-bg-card);
   border: 1px solid var(--aq-border-subtle);
-  border-radius: 9px;
+  border-radius: 10px;
   transition: background 0.14s ease, border-color 0.14s ease;
 }
 
@@ -1398,14 +1422,29 @@
 }
 
 .aq-fauna-thumb {
-  width: 44px;
-  height: 32px;
-  border-radius: 6px;
-  background: radial-gradient(circle at 50% 45%, rgba(20, 46, 62, 0.72), rgba(7, 14, 21, 0.86));
+  width: 68px;
+  height: 50px;
+  border-radius: 8px;
+  background: #0c181d;
+  border: 1px solid rgba(160, 220, 208, 0.1);
   display: flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.aq-fauna-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.2s ease;
+}
+
+.aq-fauna-row:hover .aq-fauna-thumb-img {
+  transform: scale(1.05);
 }
 
 .aq-fauna-thumb svg {

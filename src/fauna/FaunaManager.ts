@@ -495,6 +495,8 @@ export class FaunaManager implements IFaunaModule {
     mesh.customDepthMaterial = asset.depthMaterial;
     mesh.castShadow = def?.category === 'fish' || bodyLen >= 0.28;
     mesh.receiveShadow = bodyLen >= 0.7;
+    // Render RGBA-translucent fins & shrimp after terrain/plants/caustics (0..4) and before water/glass (8..48)
+    mesh.renderOrder = asset.material.transparent ? 6 : 0;
     // Prevent premature culling when origin leaves frustum on large 100/160cm tanks!
     mesh.frustumCulled = false;
     mesh.count = 0;

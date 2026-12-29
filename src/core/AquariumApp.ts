@@ -391,6 +391,10 @@ export class AquariumApp {
 
   public setAppMode(mode: AppMode, autoFillOnView = true): void {
     this.viewport.setAppMode(mode);
+    if (mode === 'view') {
+      this.uiModule?.setToolMode?.('none');
+      this.uiModule?.setActiveCatalogItem?.(null);
+    }
     if (
       autoFillOnView &&
       mode === 'view' &&
@@ -402,6 +406,10 @@ export class AquariumApp {
     }
     this.uiModule?.setAppMode?.(mode);
     this.pushRuntimeStats();
+  }
+
+  public cancelAllOperations(showToast = true): boolean {
+    return this.viewport.cancelAllOperations(showToast);
   }
 
   public setToolMode(tool: ToolMode): void {
@@ -491,11 +499,19 @@ export class AquariumApp {
         if (re) trackedUid = re.uid;
       },
     });
-    this.viewport.selectEntity(
-      'hardscape',
-      placed.uid,
-      this.resolveCatalogLabel('hardscape', placed.assetId, placed.name)
-    );
+    const curTool = this.viewport.getToolMode();
+    if (
+      curTool === 'select' ||
+      curTool === 'move' ||
+      curTool === 'rotate' ||
+      curTool === 'scale'
+    ) {
+      this.viewport.selectEntity(
+        'hardscape',
+        placed.uid,
+        this.resolveCatalogLabel('hardscape', placed.assetId, placed.name)
+      );
+    }
     this.pushRuntimeStats();
     return placed;
   }

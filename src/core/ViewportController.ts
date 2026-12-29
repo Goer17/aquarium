@@ -70,8 +70,8 @@ export class ViewportController {
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNDC = new THREE.Vector2();
 
-  private appMode: AppMode = 'scape';
-  private toolMode: ToolMode = 'select';
+  private appMode: AppMode = 'view';
+  private toolMode: ToolMode = 'none';
   private activeCatalogItem: CatalogItem | null = null;
   private plantBrushMulti = false;
   private plantBrushCount = 4;
@@ -108,6 +108,8 @@ export class ViewportController {
   // Pointer & drag state
   private isPointerDown = false;
   private pointerDownPos = new THREE.Vector2();
+  private isRightDown = false;
+  private rightDownPos = new THREE.Vector2();
   private isShovelStroking = false;
   private shovelBeforeSnapshot: Float32Array | null = null;
   private lastShovelPoint: THREE.Vector3 | null = null;
@@ -420,7 +422,10 @@ export class ViewportController {
   public setAppMode(mode: AppMode): void {
     this.appMode = mode;
     if (mode === 'view') {
+      this.toolMode = 'none';
       this.activeCatalogItem = null;
+      this.selection = null;
+      this.selectionHalo.visible = false;
       this.shovelRing.visible = false;
       this.shovelDisc.visible = false;
       this.scissorsRing.visible = false;
@@ -444,6 +449,26 @@ export class ViewportController {
       }
     }
     this.toolMode = tool;
+    if (tool === 'none') {
+      this.activeCatalogItem = null;
+      this.selection = null;
+      this.selectionHalo.visible = false;
+      this.placementCursor.visible = false;
+      this.shovelRing.visible = false;
+      this.shovelDisc.visible = false;
+      this.scissorsRing.visible = false;
+      this.scissorsDisc.visible = false;
+      this.deps.getHardscape()?.setGluePreview?.(null);
+      this.deps.getUI()?.setActiveCatalogItem?.(null);
+      this.refreshTransformGizmo();
+      this.deps.onStateChanged();
+      return;
+    }
+
+    if (this.appMode === 'view') {
+      this.appMode = 'scape';
+      this.deps.getUI()?.setAppMode?.('scape');
+    }
     if (tool === 'shovel' || tool === 'scissors') {
       this.activeCatalogItem = null;
       this.deps.getUI()?.setActiveCatalogItem?.(null);
@@ -461,6 +486,71 @@ export class ViewportController {
     }
     this.refreshTransformGizmo();
     this.deps.onStateChanged();
+  }
+
+  /**
+   * Universal right-click / Escape cancel: aborts any active placement, selection,
+   * transform gizmo, shovel/scissors/glue tool, and returns cleanly to default
+   * 'view' + 'none' state without hiding the bottom dock or right drawer.
+   */
+  public cancelAllOperations(showToastIfActive = true): boolean {
+    const hadActive =
+      this.activeCatalogItem !== null ||
+      this.selection !== null ||
+      this.toolMode !== 'none' ||
+      this.appMode !== 'view' ||
+      this.isShovelStroking ||
+      this.isScissorsStroking ||
+      this.isPlantPainting ||
+      this.isDirectDragging;
+
+    if (this.isShovelStroking) {
+      this.isShovelStroking = false;
+      this.lastShovelPoint = null;
+      this.shovelBeforeSnapshot = null;
+    }
+    if (this.isScissorsStroking) {
+      this.isScissorsStroking = false;
+      this.scissorsStrokeRecords.clear();
+      this.scissorsTouchedForegroundOnly = false;
+    }
+    if (this.isPlantPainting) {
+      this.isPlantPainting = false;
+      this.commitPlantStrokeUndo();
+    }
+    if (this.isDirectDragging && this.selection?.kind === 'hardscape') {
+      this.isDirectDragging = false;
+      this.deps.getHardscape()?.setDragging?.(this.selection.uid, false);
+    }
+    this.isPointerDown = false;
+    this.deps.cameraController.setOrbitEnabled(true);
+
+    this.activeCatalogItem = null;
+    this.selection = null;
+    this.toolMode = 'none';
+    this.appMode = 'view';
+
+    this.selectionHalo.visible = false;
+    this.shovelRing.visible = false;
+    this.shovelDisc.visible = false;
+    this.scissorsRing.visible = false;
+    this.scissorsDisc.visible = false;
+    this.placementCursor.visible = false;
+    this.deps.getHardscape()?.setGluePreview?.(null);
+    this.refreshTransformGizmo();
+
+    const ui = this.deps.getUI();
+    ui?.setActiveCatalogItem?.(null);
+    ui?.setToolMode?.('none');
+    ui?.setAppMode?.('view');
+
+    if (hadActive && showToastIfActive) {
+      const en = this.deps.getLanguage() === 'en';
+      ui?.showToast?.(en ? 'Action cancelled' : '已取消操作', 'info');
+    }
+
+    this.deps.onStateChanged();
+    return hadActive;
   }
 
   public getToolMode(): ToolMode {
@@ -980,12 +1070,34 @@ export class ViewportController {
   private bindDOMEvents(): void {
     const el = this.deps.domElement;
     el.addEventListener('pointerdown', this.handlePointerDown);
+    el.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
     window.addEventListener('keydown', this.handleKeyDown);
   }
 
+  private handleContextMenu = (event: MouseEvent): void => {
+    event.preventDefault();
+  };
+
   private handlePointerDown = (event: PointerEvent): void => {
+    if (event.button === 2) {
+      this.isRightDown = true;
+      this.rightDownPos.set(event.clientX, event.clientY);
+      // If user right-clicks while actively dragging a left-button tool/gizmo, cancel immediately
+      if (
+        this.isShovelStroking ||
+        this.isScissorsStroking ||
+        this.isPlantPainting ||
+        this.isDirectDragging ||
+        this.transformControls.dragging
+      ) {
+        this.isRightDown = false;
+        this.cancelAllOperations(true);
+      }
+      return;
+    }
+
     if (event.button !== 0) return;
     // Ignore if TransformControls gizmo axis is currently active
     if (this.transformControls.axis !== null) return;
@@ -994,8 +1106,11 @@ export class ViewportController {
     this.isPointerDown = true;
     this.pointerDownPos.set(event.clientX, event.clientY);
 
-    // 1. View / Appreciation Mode: ripple water & trigger shrimp startle reflex!
-    if (this.appMode === 'view' && (!this.activeCatalogItem || this.activeCatalogItem.type !== 'fauna')) {
+    // 1. Default Viewing / No-Tool Mode: ripple water & trigger shrimp startle reflex without attaching gizmos!
+    if (
+      (this.appMode === 'view' || this.toolMode === 'none') &&
+      !this.activeCatalogItem
+    ) {
       const hit = this.raycastTankInterior({ includeHardscape: true });
       if (hit) {
         this.deps.getEnvironment()?.triggerSurfaceRipple?.(hit.point.x, hit.point.z, 0.75);
@@ -1254,6 +1369,22 @@ export class ViewportController {
   };
 
   private handlePointerUp = (event: PointerEvent): void => {
+    if (event.button === 2) {
+      if (this.isRightDown) {
+        this.isRightDown = false;
+        const rightDragDist = Math.hypot(
+          event.clientX - this.rightDownPos.x,
+          event.clientY - this.rightDownPos.y
+        );
+        // Short right-click (< 6px) universally cancels any active tool/placement/selection;
+        // right-drag (>= 6px) preserves OrbitControls camera panning!
+        if (rightDragDist < 6) {
+          this.cancelAllOperations(true);
+        }
+      }
+      return;
+    }
+
     const clickDist = Math.hypot(
       event.clientX - this.pointerDownPos.x,
       event.clientY - this.pointerDownPos.y
@@ -1366,12 +1497,7 @@ export class ViewportController {
     }
 
     if (event.key === 'Escape') {
-      if (this.activeCatalogItem) {
-        this.setActiveCatalogItem(null);
-        this.deps.getUI()?.setActiveCatalogItem?.(null);
-      } else {
-        this.clearSelection();
-      }
+      this.cancelAllOperations(true);
       return;
     }
 
@@ -1383,7 +1509,7 @@ export class ViewportController {
       return;
     }
 
-    if (!mod && this.appMode === 'scape') {
+    if (!mod) {
       const k = event.key.toLowerCase();
       if (k === 'v' || k === '1') {
         this.setToolMode('select');
@@ -1467,7 +1593,7 @@ export class ViewportController {
 
   private updateHoverIndicators(): void {
     const hardscape = this.deps.getHardscape();
-    if (this.appMode === 'view') {
+    if (this.appMode === 'view' && !this.activeCatalogItem) {
       this.shovelRing.visible = false;
       this.shovelDisc.visible = false;
       this.scissorsRing.visible = false;
@@ -1622,7 +1748,15 @@ export class ViewportController {
 
     const en = this.deps.getLanguage() === 'en';
     const placedLabel = this.deps.resolveCatalogLabel('hardscape', placed.assetId, placed.name);
-    this.selectEntity('hardscape', placed.uid, placedLabel);
+    // Only auto-select with gizmo if an active transform tool (select/move/rotate/scale) is open
+    if (
+      this.toolMode === 'select' ||
+      this.toolMode === 'move' ||
+      this.toolMode === 'rotate' ||
+      this.toolMode === 'scale'
+    ) {
+      this.selectEntity('hardscape', placed.uid, placedLabel);
+    }
 
     if (glueAnchor) {
       this.deps
@@ -2235,6 +2369,7 @@ export class ViewportController {
   public dispose(): void {
     const el = this.deps.domElement;
     el.removeEventListener('pointerdown', this.handlePointerDown);
+    el.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
     window.removeEventListener('keydown', this.handleKeyDown);

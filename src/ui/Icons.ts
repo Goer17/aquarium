@@ -192,37 +192,38 @@ export const UI_ICONS = {
     <path d="M12 5v14M5 12h14"/>
   </svg>`,
 
-  /* 6 Right Drawer Category Tab Icons */
-  tabTank: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M3 7.5L12 4l9 3.5v9L12 20l-9-3.5v-9z"/>
-    <path d="M3 7.5L12 11l9-3.5M12 11v9"/>
+  /* 6 Right Drawer Category Tab Icons — Cohesive Minimal 1.6px Stroke Set */
+  tabTank: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="3" y="5.5" width="18" height="13" rx="2"/>
+    <path d="M3 10.5c3 .9 6-.9 9 0s6-.9 9 0"/>
   </svg>`,
 
-  tabSubstrate: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M3 17c3.5-3.8 6.5-4.5 10-2.5 3 1.7 5.8.8 8-1.5V19H3v-2z" fill="currentColor" fill-opacity="0.22"/>
-    <circle cx="7.5" cy="10" r="1.2"/>
-    <circle cx="12.5" cy="8.5" r="1.4"/>
-    <circle cx="16.5" cy="11" r="1"/>
+  tabSubstrate: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3 15.5c4-2.2 7.5-1.8 11-.2 2.4 1.1 4.8.9 7-.5"/>
+    <path d="M3 19h18"/>
+    <circle cx="7.5" cy="10.5" r="1"/>
+    <circle cx="12.5" cy="9" r="1.1"/>
+    <circle cx="16.8" cy="11" r="0.9"/>
   </svg>`,
 
-  tabHardscape: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M3 19l5.2-11.5L12.5 13l3.3-5.5L21 19H3z" fill="currentColor" fill-opacity="0.2"/>
-    <path d="M10.5 10.5L8.2 19"/>
+  tabHardscape: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M3.5 18.5L9 7l4.2 6.2 2.8-4.2 4.5 9.5H3.5z"/>
+    <path d="M11 10.1L8.8 18.5"/>
   </svg>`,
 
-  tabPlants: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M12 21V9"/>
-    <path d="M12 14c-4.2 0-6.8-2.6-7-6.5 3.9.2 6.5 2.8 7 6.5z" fill="currentColor" fill-opacity="0.22"/>
-    <path d="M12 11c3.8 0 6.2-2.3 6.5-6-3.7.3-6 2.5-6.5 6z" fill="currentColor" fill-opacity="0.22"/>
+  tabPlants: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M12 20V9"/>
+    <path d="M12 14.5c-4 0-6.5-2.4-6.8-6.2 3.8.3 6.3 2.5 6.8 6.2z"/>
+    <path d="M12 11.5c3.8 0 6.2-2.2 6.5-5.8-3.6.3-6 2.3-6.5 5.8z"/>
   </svg>`,
 
-  tabFauna: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M2 12c3.5-4.5 8.5-5.5 13.5-2.5L21 6.5l-1.5 5.5L21 17.5l-5.5-3C10.5 17.5 5.5 16.5 2 12z" fill="currentColor" fill-opacity="0.2"/>
-    <circle cx="7.5" cy="11.2" r="0.9" fill="currentColor"/>
+  tabFauna: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M2.5 12c3.2-4.2 8.2-5 13-2.2L20.5 7l-1.4 5 1.4 5-5-2.8C10.7 17 5.7 16.2 2.5 12z"/>
+    <circle cx="7.8" cy="11.3" r="0.85" fill="currentColor" stroke="none"/>
   </svg>`,
 
-  tabLight: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M5 5h14l2 4H3l2-4z" fill="currentColor" fill-opacity="0.22"/>
-    <path d="M7 13l-2 6M12 13v7M17 13l2 6"/>
+  tabLight: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="4" y="4.5" width="16" height="3.5" rx="1.2"/>
+    <path d="M7.5 11.5L5.5 19M12 11.5V19.5M16.5 11.5l2 7.5"/>
   </svg>`,
 } as const;

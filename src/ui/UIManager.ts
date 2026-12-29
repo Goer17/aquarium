@@ -258,9 +258,9 @@ export class UIManager implements IUIModule {
   private plantCatalog: PlantSpeciesDef[];
   private faunaCatalog: FaunaSpeciesDef[];
 
-  // Active Studio State
-  private appMode: AppMode = 'scape';
-  private toolMode: ToolMode = 'move';
+  // Active Studio State (default to pure Viewing mode with no editing tool armed)
+  private appMode: AppMode = 'view';
+  private toolMode: ToolMode = 'none';
   private cameraPreset: CameraPreset = 'iso45';
   private activeTab: RightDrawerTabId = 'hardscape';
   private drawerCollapsed = false;
@@ -356,6 +356,7 @@ export class UIManager implements IUIModule {
 
   private boundKeyHandler: (e: KeyboardEvent) => void;
   private boundOutsidePointerHandler: (e: PointerEvent) => void;
+  private boundContextMenuHandler: (e: MouseEvent) => void;
   private boundResizeHandler: () => void;
 
   constructor(options: UIManagerOptions = {}) {
@@ -419,12 +420,20 @@ export class UIManager implements IUIModule {
         this.renderRightIsland();
       }
     };
+    this.boundContextMenuHandler = (e: MouseEvent) => {
+      if (this.openPopover) {
+        e.preventDefault();
+        this.openPopover = null;
+        this.renderRightIsland();
+      }
+    };
     this.boundResizeHandler = () => {
       this.syncStageLayoutOffset(true);
     };
 
     window.addEventListener('keydown', this.boundKeyHandler);
     window.addEventListener('pointerdown', this.boundOutsidePointerHandler, true);
+    window.addEventListener('contextmenu', this.boundContextMenuHandler, true);
     window.addEventListener('resize', this.boundResizeHandler);
   }
 
@@ -461,11 +470,54 @@ export class UIManager implements IUIModule {
       'touchstart',
       'touchmove',
       'dblclick',
-      'contextmenu',
     ];
     for (const evt of events) {
       el.addEventListener(evt, stop);
     }
+    el.addEventListener('contextmenu', (e: MouseEvent) => {
+      e.stopPropagation();
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') return;
+      e.preventDefault();
+      let cancelled = false;
+      if (this.openPopover) {
+        this.openPopover = null;
+        this.renderRightIsland();
+        cancelled = true;
+      }
+      if (this.activeCatalogItem) {
+        this.setActiveCatalogItem(null);
+        this.cb.onSelectCatalogItem?.(null);
+        cancelled = true;
+      }
+      if (this.toolMode !== 'none') {
+        this.setToolMode('none');
+        this.cb.onToolModeChange?.('none');
+        cancelled = true;
+      }
+      if (cancelled && this.appMode !== 'view') {
+        this.setAppMode('view');
+        this.cb.onAppModeChange?.('view');
+      }
+      if (cancelled) {
+        this.showToast(this.t.toastCancelAction, 'info');
+      }
+    });
+  }
+
+  /** Attach graceful SVG fallback if a .webp thumbnail fails to load */
+  private bindThumbFallbacks(container: HTMLElement): void {
+    container.querySelectorAll<HTMLImageElement>('img[data-has-fallback]').forEach((img) => {
+      img.addEventListener(
+        'error',
+        () => {
+          img.classList.add('aq-hidden');
+          const fb = img.nextElementSibling as HTMLElement | null;
+          fb?.classList.remove('aq-hidden');
+        },
+        { once: true }
+      );
+    });
   }
 
   /** Stop keyboard shortcuts while user is typing in search/number inputs */
@@ -714,7 +766,19 @@ export class UIManager implements IUIModule {
     this.islandLeftEl.querySelectorAll<HTMLButtonElement>('[data-app-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.appMode as AppMode;
-        if (mode && mode !== this.appMode) {
+        if (!mode) return;
+        if (mode === 'view') {
+          if (this.activeCatalogItem) {
+            this.activeCatalogItem = null;
+            this.cb.onSelectCatalogItem?.(null);
+            this.refreshArmedCardsInDOM();
+          }
+          if (this.toolMode !== 'none') {
+            this.setToolMode('none');
+            this.cb.onToolModeChange?.('none');
+          }
+        }
+        if (mode !== this.appMode) {
           this.setAppMode(mode);
           this.cb.onAppModeChange?.(mode);
         }
@@ -1045,14 +1109,12 @@ export class UIManager implements IUIModule {
    * ======================================================================== */
 
   private renderBottomCluster(): void {
-    this.rootEl.classList.toggle('aq-mode-view', this.appMode === 'view');
     this.renderSubbar();
     this.renderBottomDock();
   }
 
   private renderSubbar(): void {
     this.subbarSlotEl.innerHTML = '';
-    if (this.appMode === 'view') return;
     const t = this.t;
 
     // 1) Shovel Contextual Floating Sub-Bar
@@ -1327,9 +1389,34 @@ export class UIManager implements IUIModule {
     this.bottomDockEl.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const nextTool = btn.dataset.tool as ToolMode;
+        const alreadyActive =
+          nextTool === 'move'
+            ? this.toolMode === 'move' || this.toolMode === 'select'
+            : this.toolMode === nextTool;
+
+        if (alreadyActive) {
+          if (this.activeCatalogItem) {
+            this.activeCatalogItem = null;
+            this.cb.onSelectCatalogItem?.(null);
+            this.refreshArmedCardsInDOM();
+          }
+          this.setToolMode('none');
+          this.cb.onToolModeChange?.('none');
+          if (this.appMode !== 'view') {
+            this.setAppMode('view');
+            this.cb.onAppModeChange?.('view');
+          }
+          return;
+        }
+
+        if (this.appMode === 'view') {
+          this.setAppMode('scape');
+          this.cb.onAppModeChange?.('scape');
+        }
         if ((nextTool === 'shovel' || nextTool === 'scissors') && this.activeCatalogItem) {
           this.activeCatalogItem = null;
           this.cb.onSelectCatalogItem?.(null);
+          this.refreshArmedCardsInDOM();
         }
         if (nextTool === 'glue' && (!this.activeCatalogItem || !this.activeCatalogItem.canGlue)) {
           const firstGlue = this.getQuickGlueCandidates()[0] ?? null;
@@ -1346,10 +1433,20 @@ export class UIManager implements IUIModule {
     this.bottomDockEl.querySelector('#aq-tool-delete')?.addEventListener('click', () => {
       if (this.stats.selectedUid) {
         this.cb.onDeleteSelected?.();
+      } else if (this.toolMode === 'delete') {
+        this.setToolMode('none');
+        this.cb.onToolModeChange?.('none');
+        if (this.appMode !== 'view') {
+          this.setAppMode('view');
+          this.cb.onAppModeChange?.('view');
+        }
       } else {
-        const nextTool: ToolMode = this.toolMode === 'delete' ? 'move' : 'delete';
-        this.setToolMode(nextTool);
-        this.cb.onToolModeChange?.(nextTool);
+        if (this.appMode === 'view') {
+          this.setAppMode('scape');
+          this.cb.onAppModeChange?.('scape');
+        }
+        this.setToolMode('delete');
+        this.cb.onToolModeChange?.('delete');
       }
     });
 
@@ -1567,7 +1664,10 @@ export class UIManager implements IUIModule {
               const disp = getSubstrateDisplay(sub, this.lang);
               return `
                 <button type="button" class="aq-substrate-row ${active ? 'active' : ''}" data-sub-id="${sub.id}" title="${escapeHtml(disp.description)}">
-                  <span class="aq-substrate-swatch">${renderSubstrateSwatchSvg(sub)}</span>
+                  <span class="aq-substrate-swatch">
+                    <img src="./textures/sub_${escapeHtml(sub.id)}_albedo.webp" class="aq-sub-thumb-img" alt="${escapeHtml(disp.name)}" loading="lazy" decoding="async" data-has-fallback="1" />
+                    <span class="aq-thumb-fallback aq-hidden">${renderSubstrateSwatchSvg(sub)}</span>
+                  </span>
                   <span class="aq-tank-row-name">${escapeHtml(disp.name)}</span>
                   ${active ? `<span class="aq-fauna-count-badge">${escapeHtml(t.subActiveBadge)}</span>` : ''}
                 </button>
@@ -1626,6 +1726,8 @@ export class UIManager implements IUIModule {
       </div>
     `;
 
+    this.bindThumbFallbacks(this.drawerBodyEl);
+
     this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-sub-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const subId = btn.dataset.subId as SubstrateTypeId;
@@ -1644,6 +1746,16 @@ export class UIManager implements IUIModule {
     });
 
     this.drawerBodyEl.querySelector('#aq-activate-shovel-btn')?.addEventListener('click', () => {
+      if (this.toolMode === 'shovel') {
+        this.setToolMode('none');
+        this.cb.onToolModeChange?.('none');
+        if (this.appMode !== 'view') {
+          this.setAppMode('view');
+          this.cb.onAppModeChange?.('view');
+        }
+        this.renderSubstrateTab();
+        return;
+      }
       if (this.appMode === 'view') {
         this.setAppMode('scape');
         this.cb.onAppModeChange?.('scape');
@@ -1807,7 +1919,8 @@ export class UIManager implements IUIModule {
               <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-hard-card="${escapeHtml(item.id)}" draggable="true" title="${escapeHtml(disp.description)}">
                 <div class="aq-asset-thumb">
                   ${item.canGlue ? `<span class="aq-glue-tag">${escapeHtml(t.hardGlueBadge)}</span>` : ''}
-                  ${renderHardscapePreviewSvg(item)}
+                  <img src="./thumbnails/hardscape/${escapeHtml(item.id)}.webp" loading="lazy" decoding="async" class="aq-item-thumb-img" alt="${escapeHtml(disp.name)}" data-has-fallback="1" />
+                  <span class="aq-thumb-fallback aq-hidden">${renderHardscapePreviewSvg(item)}</span>
                   <button type="button" class="aq-quick-action-mini" data-hard-drop="${escapeHtml(item.id)}" title="${escapeHtml(t.hardQuickDropTip)}">${escapeHtml(t.hardQuickDrop)}</button>
                 </div>
                 <div class="aq-asset-title">
@@ -1819,6 +1932,8 @@ export class UIManager implements IUIModule {
           .join('')}
       </div>
     `;
+
+    this.bindThumbFallbacks(slot);
 
     slot.querySelectorAll<HTMLElement>('[data-hard-card]').forEach((card) => {
       const assetId = card.dataset.hardCard!;
@@ -1835,17 +1950,20 @@ export class UIManager implements IUIModule {
 
       card.addEventListener('click', (e: MouseEvent) => {
         if ((e.target as HTMLElement).closest('[data-hard-drop]')) return;
-        if (this.appMode === 'view') {
-          this.setAppMode('scape');
-          this.cb.onAppModeChange?.('scape');
-        }
-
         const isSame =
           this.activeCatalogItem?.type === 'hardscape' && this.activeCatalogItem.id === item.id;
         if (isSame) {
           this.setActiveCatalogItem(null);
           this.cb.onSelectCatalogItem?.(null);
+          if (this.toolMode === 'none' && this.appMode !== 'view') {
+            this.setAppMode('view');
+            this.cb.onAppModeChange?.('view');
+          }
         } else {
+          if (this.appMode === 'view') {
+            this.setAppMode('scape');
+            this.cb.onAppModeChange?.('scape');
+          }
           const catItem: CatalogItem = {
             type: 'hardscape',
             id: item.id,
@@ -1858,8 +1976,8 @@ export class UIManager implements IUIModule {
             this.toolMode === 'scissors' ||
             (this.toolMode === 'glue' && !item.canGlue)
           ) {
-            this.setToolMode('move');
-            this.cb.onToolModeChange?.('move');
+            this.setToolMode('none');
+            this.cb.onToolModeChange?.('none');
           }
           this.setActiveCatalogItem(catItem);
           this.cb.onSelectCatalogItem?.(catItem, {
@@ -1989,12 +2107,24 @@ export class UIManager implements IUIModule {
     });
 
     this.drawerBodyEl.querySelector('#aq-plant-glue-toggle')?.addEventListener('click', () => {
-      const next: ToolMode = this.toolMode === 'glue' ? 'move' : 'glue';
-      this.setToolMode(next);
-      this.cb.onToolModeChange?.(next);
+      if (this.toolMode === 'glue') {
+        this.setToolMode('none');
+        this.cb.onToolModeChange?.('none');
+        if (!this.activeCatalogItem && this.appMode !== 'view') {
+          this.setAppMode('view');
+          this.cb.onAppModeChange?.('view');
+        }
+      } else {
+        if (this.appMode === 'view') {
+          this.setAppMode('scape');
+          this.cb.onAppModeChange?.('scape');
+        }
+        this.setToolMode('glue');
+        this.cb.onToolModeChange?.('glue');
+      }
       this.drawerBodyEl
         .querySelector('#aq-plant-glue-toggle')
-        ?.classList.toggle('active', next === 'glue');
+        ?.classList.toggle('active', this.toolMode === 'glue');
     });
 
     this.renderPlantGridOnly();
@@ -2036,7 +2166,8 @@ export class UIManager implements IUIModule {
               <div class="aq-asset-card ${isArmed ? 'armed' : ''}" data-plant-card="${escapeHtml(plant.id)}" draggable="true" title="${escapeHtml(tip)}">
                 <div class="aq-asset-thumb">
                   ${isEpiphyte ? `<span class="aq-glue-tag">${escapeHtml(t.epiphyteBadge)}</span>` : ''}
-                  ${renderPlantPreviewSvg(plant)}
+                  <img src="./thumbnails/plants/${escapeHtml(plant.id)}.webp" loading="lazy" decoding="async" class="aq-item-thumb-img" alt="${escapeHtml(disp.name)}" data-has-fallback="1" />
+                  <span class="aq-thumb-fallback aq-hidden">${renderPlantPreviewSvg(plant)}</span>
                   ${
                     isEpiphyte
                       ? `<button type="button" class="aq-quick-action-mini" data-plant-glue="${escapeHtml(plant.id)}" title="${escapeHtml(t.plantQuickGlueTip)}">${escapeHtml(t.plantQuickGlue)}</button>`
@@ -2054,6 +2185,8 @@ export class UIManager implements IUIModule {
       </div>
     `;
 
+    this.bindThumbFallbacks(slot);
+
     slot.querySelectorAll<HTMLElement>('[data-plant-card]').forEach((card) => {
       const plantId = card.dataset.plantCard!;
       const plant = this.plantCatalog.find((p) => p.id === plantId);
@@ -2070,17 +2203,21 @@ export class UIManager implements IUIModule {
 
       card.addEventListener('click', (e: MouseEvent) => {
         if ((e.target as HTMLElement).closest('[data-plant-glue]')) return;
-        if (this.appMode === 'view') {
-          this.setAppMode('scape');
-          this.cb.onAppModeChange?.('scape');
-        }
 
         const isSame =
           this.activeCatalogItem?.type === 'plant' && this.activeCatalogItem.id === plant.id;
         if (isSame) {
           this.setActiveCatalogItem(null);
           this.cb.onSelectCatalogItem?.(null);
+          if (this.toolMode === 'none' && this.appMode !== 'view') {
+            this.setAppMode('view');
+            this.cb.onAppModeChange?.('view');
+          }
         } else {
+          if (this.appMode === 'view') {
+            this.setAppMode('scape');
+            this.cb.onAppModeChange?.('scape');
+          }
           const catItem: CatalogItem = {
             type: 'plant',
             id: plant.id,
@@ -2093,8 +2230,8 @@ export class UIManager implements IUIModule {
             this.toolMode === 'scissors' ||
             (this.toolMode === 'glue' && !isEpiphyte)
           ) {
-            this.setToolMode('move');
-            this.cb.onToolModeChange?.('move');
+            this.setToolMode('none');
+            this.cb.onToolModeChange?.('none');
           }
           this.setActiveCatalogItem(catItem);
           this.cb.onSelectCatalogItem?.(catItem, {
@@ -2335,7 +2472,10 @@ export class UIManager implements IUIModule {
 
             return `
               <div class="aq-fauna-row" title="${escapeHtml(`${disp.tooltip}${disp.habitTags.length ? ` · ${disp.habitTags.join(' / ')}` : ''}`)}">
-                <div class="aq-fauna-thumb">${renderFaunaPreviewSvg(sp)}</div>
+                <div class="aq-fauna-thumb">
+                  <img src="./thumbnails/fauna/${escapeHtml(sp.id)}.webp" loading="lazy" decoding="async" class="aq-fauna-thumb-img" alt="${escapeHtml(disp.name)}" data-has-fallback="1" />
+                  <span class="aq-thumb-fallback aq-hidden">${renderFaunaPreviewSvg(sp)}</span>
+                </div>
                 <div class="aq-fauna-meta">
                   <div class="aq-fauna-name-line">
                     <span class="aq-fauna-name">${escapeHtml(disp.name)}</span>
@@ -2353,6 +2493,8 @@ export class UIManager implements IUIModule {
           .join('')}
       </div>
     `;
+
+    this.bindThumbFallbacks(slot);
 
     slot.querySelectorAll<HTMLButtonElement>('[data-spawn-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -3091,6 +3233,7 @@ export class UIManager implements IUIModule {
   public dispose(): void {
     window.removeEventListener('keydown', this.boundKeyHandler);
     window.removeEventListener('pointerdown', this.boundOutsidePointerHandler, true);
+    window.removeEventListener('contextmenu', this.boundContextMenuHandler, true);
     window.removeEventListener('resize', this.boundResizeHandler);
     if (this.customBackdropThumbUrl) {
       URL.revokeObjectURL(this.customBackdropThumbUrl);

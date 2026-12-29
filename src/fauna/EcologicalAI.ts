@@ -83,6 +83,7 @@ export function getFishVerticalHalfExtent(
   const mp = def.modelParams;
   const depthRatio = mp.depthRatio ?? 0.3;
   const finScale = mp.finScale ?? 1.0;
+  const pitchMargin = Math.abs(Math.sin(THREE.MathUtils.degToRad(mp.pitchOffsetDeg ?? 0))) * 0.45;
   if (
     depthRatio > 0.36 ||
     finScale > 1.15 ||
@@ -91,12 +92,12 @@ export function getFishVerticalHalfExtent(
   ) {
     const tallFactor =
       def.id === 'koi_angelfish'
-        ? Math.max(1.28, depthRatio * 0.96 * Math.sqrt(finScale) + 0.26)
-        : Math.max(0.58 + (def.archetype === 'veil_fantail_fish' ? finScale * 0.12 : 0), depthRatio * 0.95 * Math.sqrt(finScale) + 0.26);
-    return L * tallFactor + 0.15;
+        ? Math.max(1.48, depthRatio * 1.15 * Math.sqrt(finScale) + 0.28)
+        : Math.max(0.58 + (def.archetype === 'veil_fantail_fish' ? finScale * 0.14 : 0), depthRatio * 0.95 * Math.sqrt(finScale) + 0.26);
+    return L * (tallFactor + pitchMargin) + 0.15;
   }
-  const swordPitchMargin = (mp.swordTail ?? 0) * 0.46;
-  const ratio = Math.max(0.45, depthRatio * 0.85 * Math.sqrt(finScale) + 0.18 + swordPitchMargin);
+  const swordPitchMargin = (mp.swordTail ?? 0) * 0.48;
+  const ratio = Math.max(0.45, depthRatio * 0.85 * Math.sqrt(finScale) + 0.18 + swordPitchMargin + pitchMargin);
   return Math.max(0.14, L * ratio + 0.09);
 }
 
@@ -112,24 +113,28 @@ export function getFishBottomClearance(
   const mp = def.modelParams;
   const depthRatio = mp.depthRatio ?? 0.3;
   const finScale = mp.finScale ?? 1.0;
+  const pitchMargin = Math.abs(Math.sin(THREE.MathUtils.degToRad(mp.pitchOffsetDeg ?? 0))) * 0.38;
   const factor =
     def.id === 'koi_angelfish'
-      ? 0.92
-      : Math.max(0.32, depthRatio * 0.56 * Math.sqrt(Math.min(1.4, finScale)) + 0.08);
+      ? 1.06
+      : Math.max(0.32, depthRatio * 0.56 * Math.sqrt(Math.min(1.4, finScale)) + 0.08 + pitchMargin);
   return Math.max(0.09, L * factor + 0.04);
 }
 
 /**
  * Computes horizontal inner-glass XZ wall clearance (`>= bodyLength * 0.65 + 0.10`)
- * so no nose, barbel, claw, or caudal/sword fin ever penetrates `±W/2` or `±D/2`.
+ * so no nose, barbel, antenna, spider leg, claw, or caudal/sword fin ever penetrates `±W/2` or `±D/2`.
  */
 export function getHorizontalWallClearance(
   def: ExtendedFaunaSpeciesDef,
   scale = 1.1
 ): number {
-  const swordBonus = (def.modelParams.swordTail ?? 0) * 0.95;
-  const veilBonus = def.archetype === 'veil_fantail_fish' ? 0.16 : 0;
-  return def.bodyLength * scale * (0.72 + swordBonus + veilBonus) + 0.11;
+  const swordBonus = (def.modelParams.swordTail ?? 0) * 0.96;
+  const veilBonus = def.archetype === 'veil_fantail_fish' ? 0.18 : 0;
+  const antennaBonus = def.modelParams.antennaScale ? Math.max(0, (def.modelParams.antennaScale - 0.85) * 0.48) : 0;
+  const spiderCrabBonus =
+    def.modelParams.bodyProfile === 'micro_spider_crab' || def.archetype === 'dwarf_crayfish' ? 0.16 : 0;
+  return def.bodyLength * scale * (0.74 + swordBonus + veilBonus + antennaBonus + spiderCrabBonus) + 0.11;
 }
 
 /**
@@ -699,11 +704,12 @@ export class EcologicalAISimulator {
     // 7) Smooth Heading Interpolation, Banking Roll into Turns & GPU S-Wave Phase!
     const curSpeed = agent.velocity.length();
     _desiredFwd.copy(agent.velocity).divideScalar(Math.max(1e-4, curSpeed));
-    // Clamp visual pitch angle to natural fish posture (keep tall cichlids regal and level!)
+    // Clamp visual pitch angle to natural fish posture (keep tall cichlids regal and level, allow Penguin Tetra oblique tilt!)
     const pitchBias = THREE.MathUtils.degToRad(agent.def.modelParams.pitchOffsetDeg ?? 0);
-    const maxPitchUp = agent.def.archetype === 'tall_cichlid_fish' ? 0.16 : 0.34;
+    const biasSin = Math.sin(pitchBias);
+    const maxPitchUp = agent.def.archetype === 'tall_cichlid_fish' ? 0.16 : Math.max(0.34, biasSin + 0.12);
     const maxPitchDown = agent.def.archetype === 'tall_cichlid_fish' ? -0.16 : -0.32;
-    _desiredFwd.y = THREE.MathUtils.clamp(_desiredFwd.y + Math.sin(pitchBias) * 0.65, maxPitchDown, maxPitchUp);
+    _desiredFwd.y = THREE.MathUtils.clamp(_desiredFwd.y + biasSin * 0.92, maxPitchDown, maxPitchUp);
     _desiredFwd.normalize();
 
     // Measure horizontal turn rate before updating forward

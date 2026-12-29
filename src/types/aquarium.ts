@@ -108,6 +108,7 @@ export type LanguageId = 'zh' | 'en';
 export type AppMode = 'scape' | 'view';
 
 export type ToolMode =
+  | 'none'
   | 'select'
   | 'move'
   | 'rotate'
