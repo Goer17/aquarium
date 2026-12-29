@@ -27,6 +27,8 @@ export {
 export {
   SHARED_WET_UNIFORMS,
   applyWetSubmergedShader,
+  getEnvCausticsTexture,
+  getHardscapeFamilyStyle,
   getHardscapeTextureBundle,
   getSubstrateTextureBundle,
   updateWetSubmergedUniforms,

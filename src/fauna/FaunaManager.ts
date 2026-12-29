@@ -59,6 +59,7 @@ export class FaunaManager implements IFaunaModule {
   private readonly agents: FaunaAgent[] = [];
   private readonly agentByUid = new Map<string, FaunaAgent>();
   private readonly batches = new Map<string, SpeciesInstancedBatch>();
+  private hadActiveInstances = false;
 
   constructor(ctx: AquariumContext) {
     this.ctx = ctx;
@@ -369,6 +370,7 @@ export class FaunaManager implements IFaunaModule {
   public clearAllFauna(): void {
     this.agents.length = 0;
     this.agentByUid.clear();
+    this.hadActiveInstances = false;
     for (const batch of this.batches.values()) {
       batch.mesh.count = 0;
       batch.mesh.visible = false;
@@ -485,12 +487,14 @@ export class FaunaManager implements IFaunaModule {
     animAttr.setUsage(THREE.DynamicDrawUsage);
     instGeom.setAttribute('aInstanceAnim', animAttr);
 
+    const def = getFaunaSpeciesDef(speciesId);
+    const bodyLen = def?.bodyLength ?? 0.35;
     const mesh = new THREE.InstancedMesh(instGeom, asset.material, newCapacity);
     mesh.name = `FaunaBatch_${speciesId}`;
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.customDepthMaterial = asset.depthMaterial;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    mesh.castShadow = def?.category === 'fish' || bodyLen >= 0.28;
+    mesh.receiveShadow = bodyLen >= 0.7;
     // Prevent premature culling when origin leaves frustum on large 100/160cm tanks!
     mesh.frustumCulled = false;
     mesh.count = 0;
@@ -511,6 +515,27 @@ export class FaunaManager implements IFaunaModule {
   }
 
   private syncInstancedBatches(): void {
+    let anyActive = false;
+    for (let i = 0; i < this.agents.length; i++) {
+      if (this.agents[i].activeInWater) {
+        anyActive = true;
+        break;
+      }
+    }
+
+    // Fast idle skip when tank is dry / all creatures are dormant: zero matrix math & zero GPU buffer uploads!
+    if (!anyActive) {
+      if (this.hadActiveInstances) {
+        for (const batch of this.batches.values()) {
+          batch.mesh.count = 0;
+          batch.mesh.visible = false;
+        }
+        this.hadActiveInstances = false;
+      }
+      return;
+    }
+    this.hadActiveInstances = true;
+
     // Reset counts
     for (const batch of this.batches.values()) {
       batch.mesh.count = 0;
@@ -553,7 +578,7 @@ export class FaunaManager implements IFaunaModule {
       batch.animArray[base4] = a.animPhase;
       batch.animArray[base4 + 1] = a.animAmp;
       batch.animArray[base4 + 2] = a.animSpecial;
-      batch.animArray[base4 + 3] = a.seed;
+      batch.animArray[base4 + 3] = a.def.bodyLength;
 
       batch.mesh.count = idx + 1;
     }

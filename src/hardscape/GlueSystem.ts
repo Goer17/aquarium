@@ -307,7 +307,18 @@ export class GlueSystem {
       bond.gelMesh.quaternion.setFromUnitVectors(_up, resolved.normal);
 
       // Seat child hardscape flush onto parent surface with slight natural embed
-      child.position.copy(resolved.position).addScaledVector(resolved.normal, -0.015);
+      const nextX = resolved.position.x - resolved.normal.x * 0.015;
+      const nextY = resolved.position.y - resolved.normal.y * 0.015;
+      const nextZ = resolved.position.z - resolved.normal.z * 0.015;
+      const dx = child.position.x - nextX;
+      const dy = child.position.y - nextY;
+      const dz = child.position.z - nextZ;
+      const qDot = Math.abs(child.mesh.quaternion.dot(resolved.quaternion));
+      if (dx * dx + dy * dy + dz * dz < 1e-10 && qDot > 0.999999) {
+        continue;
+      }
+
+      child.position.set(nextX, nextY, nextZ);
       child.mesh.position.copy(child.position);
       child.mesh.quaternion.copy(resolved.quaternion);
       child.rotation.copy(child.mesh.rotation);

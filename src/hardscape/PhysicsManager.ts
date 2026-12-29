@@ -589,6 +589,21 @@ export class PhysicsManager {
    * and clamps any stray body safely inside tank bounds.
    */
   public step(dt: number, getSubstrateHeightAt?: (x: number, z: number) => number): void {
+    // Fast 0.00ms early-exit when zero dynamic rigid bodies are awake!
+    let hasActiveDynamic = false;
+    for (const rec of this.records.values()) {
+      if (
+        rec.body.type === CANNON.Body.DYNAMIC &&
+        rec.body.sleepState !== CANNON.Body.SLEEPING
+      ) {
+        hasActiveDynamic = true;
+        break;
+      }
+    }
+    if (!hasActiveDynamic) {
+      return;
+    }
+
     const clampedDt = Math.min(Math.max(dt, 0.001), 0.05);
     this.world.step(1 / 60, clampedDt, 4);
 

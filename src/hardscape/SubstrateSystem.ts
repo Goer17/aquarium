@@ -111,18 +111,19 @@ export class SubstrateSystem {
   }
 
   private getTileDensity(type: SubstrateTypeId): number {
-    // World units (1 unit = 10cm) -> texture repeats per unit
+    // Calibrated to 768x768 Nano Banana 3 macro .webp tiles so ADA soil pellets,
+    // river pebbles, and volcanic grains read crisply at normal 45-deg viewing distance
     switch (type) {
       case 'aqua_soil':
-        return 1.35;
+        return 0.36;
       case 'stream_sand':
-        return 1.15;
+        return 0.44;
       case 'pebbles':
-        return 0.95;
+        return 0.34;
       case 'cosmetic_sand':
-        return 1.45;
+        return 0.48;
       case 'lava_grit':
-        return 1.25;
+        return 0.38;
     }
   }
 
@@ -135,8 +136,10 @@ export class SubstrateSystem {
       type === 'pebbles'
         ? 1.45
         : type === 'aqua_soil' || type === 'lava_grit'
-        ? 1.25
-        : 0.85;
+        ? 1.35
+        : type === 'stream_sand'
+        ? 1.0
+        : 0.9;
 
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,

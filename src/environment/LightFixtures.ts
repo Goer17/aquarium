@@ -105,13 +105,13 @@ export class MainWRGBFixture {
       new THREE.MeshBasicMaterial({ color: 0x5cc8ff }),
     ];
 
-    // Primary overhead shadow-casting light
+    // Primary overhead shadow-casting light (sole shadow caster at crisp 1536x1536)
     this.directionalLight = new THREE.DirectionalLight(0xffffff, 2.2);
     this.directionalLight.castShadow = true;
-    this.directionalLight.shadow.mapSize.set(2048, 2048);
-    this.directionalLight.shadow.bias = -0.0004;
-    this.directionalLight.shadow.normalBias = 0.018;
-    this.directionalLight.shadow.radius = 3.0;
+    this.directionalLight.shadow.mapSize.set(1536, 1536);
+    this.directionalLight.shadow.bias = -0.00035;
+    this.directionalLight.shadow.normalBias = 0.016;
+    this.directionalLight.shadow.radius = 1.5;
     this.group.add(this.directionalLight);
     this.group.add(this.directionalLight.target);
 
@@ -233,18 +233,52 @@ export class MainWRGBFixture {
       }
     }
 
-    // 3. Configure DirectionalLight shadow frustum tightly around current tank
-    this.directionalLight.position.set(W * 0.06, barY + H * 0.65, D * 0.14);
-    this.directionalLight.target.position.set(0, H * 0.25, 0);
+    // 3. Configure DirectionalLight shadow frustum tightly around exact tank cavity
+    const lightPos = new THREE.Vector3(W * 0.06, barY + H * 0.65, D * 0.14);
+    const targetPos = new THREE.Vector3(0, H * 0.25, 0);
+    this.directionalLight.position.copy(lightPos);
+    this.directionalLight.target.position.copy(targetPos);
+
+    const viewMat = new THREE.Matrix4().lookAt(lightPos, targetPos, new THREE.Vector3(0, 1, 0));
+    const invLightMat = new THREE.Matrix4()
+      .compose(lightPos, new THREE.Quaternion().setFromRotationMatrix(viewMat), new THREE.Vector3(1, 1, 1))
+      .invert();
+
+    const hx = W * 0.53 + 0.12;
+    const hz = D * 0.53 + 0.12;
+    const minY = -0.08;
+    const maxY = H * 1.06;
+    let minLX = Infinity;
+    let maxLX = -Infinity;
+    let minLY = Infinity;
+    let maxLY = -Infinity;
+    let minLZ = Infinity;
+    let maxLZ = -Infinity;
+    const corner = new THREE.Vector3();
+
+    for (const cx of [-hx, hx]) {
+      for (const cy of [minY, maxY]) {
+        for (const cz of [-hz, hz]) {
+          corner.set(cx, cy, cz).applyMatrix4(invLightMat);
+          if (corner.x < minLX) minLX = corner.x;
+          if (corner.x > maxLX) maxLX = corner.x;
+          if (corner.y < minLY) minLY = corner.y;
+          if (corner.y > maxLY) maxLY = corner.y;
+          // In camera space -Z is forward distance from light
+          const distForward = -corner.z;
+          if (distForward < minLZ) minLZ = distForward;
+          if (distForward > maxLZ) maxLZ = distForward;
+        }
+      }
+    }
 
     const cam = this.directionalLight.shadow.camera;
-    const pad = Math.max(W, D) * 0.62 + 0.5;
-    cam.left = -pad;
-    cam.right = pad;
-    cam.top = pad;
-    cam.bottom = -pad;
-    cam.near = 0.2;
-    cam.far = barY + H * 2.5 + 4.0;
+    cam.left = minLX - 0.1;
+    cam.right = maxLX + 0.1;
+    cam.bottom = minLY - 0.1;
+    cam.top = maxLY + 0.1;
+    cam.near = Math.max(0.15, minLZ - 0.4);
+    cam.far = Math.max(cam.near + 1.0, maxLZ + 0.6);
     cam.updateProjectionMatrix();
 
     // 4. Build Underwater Volumetric Tyndall Light Shafts/Curtains beneath the WRGB bar
@@ -258,7 +292,7 @@ export class MainWRGBFixture {
 
     for (const cc of curtainConfigs) {
       // Open-ended soft frustum cone stretched along X to match linear WRGB LED bar!
-      const coneGeom = new THREE.CylinderGeometry(0.5, 0.78, H, 28, 1, true);
+      const coneGeom = new THREE.CylinderGeometry(0.5, 0.78, H, 20, 1, true);
       const { material, uniforms } = createTyndallBeamMaterial(new THREE.Color(0xeafaff), cc.freq);
       uniforms.uHalfW.value = W * 0.5;
       uniforms.uHalfD.value = D * 0.5;
@@ -292,7 +326,7 @@ export class MainWRGBFixture {
     this.directionalLight.color.copy(effectiveColor);
     // Physical directional light intensity calibrated for ACESFilmicToneMapping
     this.directionalLight.intensity = brightness * 2.15;
-    this.directionalLight.position.y = spec.height + Math.max(0.25, config.fixtureHeight) + spec.height * 0.55;
+    this.directionalLight.position.y = spec.height + Math.max(0.25, config.fixtureHeight) + spec.height * 0.65;
 
     this.fillLight.color.copy(effectiveColor).lerp(new THREE.Color(0xdff4ff), 0.35);
     this.fillLight.intensity = active ? 0.32 + brightness * 0.28 : 0.14;
@@ -428,7 +462,7 @@ export class SpotlightInstance3D {
     // 4. Matching Volumetric Tyndall Light Cone
     // Unit height cylinder shifted so top apex (vUv.y = 1) sits at local origin (0,0,0)
     // and cone extends along +Z so coneMesh.lookAt(targetWorldPos) aims it directly!
-    this.coneGeom = new THREE.CylinderGeometry(0.055, 1.0, 1.0, 28, 1, true);
+    this.coneGeom = new THREE.CylinderGeometry(0.055, 1.0, 1.0, 20, 1, true);
     this.coneGeom.translate(0, -0.5, 0);
     this.coneGeom.rotateX(-Math.PI * 0.5);
 

@@ -85,6 +85,10 @@ export class AquariumApp {
   private fpsAccumTime = 0;
   private currentFps = 60;
   private statsSyncAccum = 0;
+  private maxDeviceDpr = 1.5;
+  private currentDpr = 1.5;
+  private dprSampleFrames = 0;
+  private dprSampleTime = 0;
 
   private customBackdropDataUrl: string | null = null;
   private readonly customModelCache = new Map<string, SerializedCustomModelAsset>();
@@ -114,20 +118,22 @@ export class AquariumApp {
 
     this.camera = new THREE.PerspectiveCamera(38, width / height, 0.04, 180);
 
-    // 2. High-DPI Physically-Based WebGLRenderer
+    // 2. High-DPI Physically-Based WebGLRenderer (with Adaptive 60 FPS DPR)
     this.renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
       alpha: false,
       stencil: false,
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+    this.maxDeviceDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.currentDpr = this.maxDeviceDpr;
+    this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.setSize(width, height);
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.container.appendChild(this.renderer.domElement);
 
     // 3. Offline Procedural Studio PMREM Environment + Gallery Fill
@@ -1082,6 +1088,9 @@ export class AquariumApp {
   private handleWindowResize = (): void => {
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    this.maxDeviceDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.currentDpr = Math.min(this.currentDpr, this.maxDeviceDpr);
+    this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.setSize(w, h);
     if (this.uiModule?.getOccupiedRightPx) {
       this.cameraController.setRightInsetPx(this.uiModule.getOccupiedRightPx(), true);
@@ -1121,7 +1130,7 @@ export class AquariumApp {
       const dt = Math.min(rawDt, 0.05);
       this.elapsedSeconds += dt;
 
-      // FPS meter smoothing
+      // FPS meter smoothing & 2s rolling Adaptive DPR controller
       this.fpsFrameCount++;
       this.fpsAccumTime += rawDt;
       if (this.fpsAccumTime >= 0.5) {
@@ -1131,6 +1140,30 @@ export class AquariumApp {
         );
         this.fpsFrameCount = 0;
         this.fpsAccumTime = 0;
+      }
+
+      if (rawDt < 0.25) {
+        this.dprSampleFrames++;
+        this.dprSampleTime += rawDt;
+        if (this.dprSampleTime >= 2.0) {
+          const avgFps = this.dprSampleFrames / this.dprSampleTime;
+          this.dprSampleFrames = 0;
+          this.dprSampleTime = 0;
+
+          let nextDpr = this.currentDpr;
+          if (avgFps < 38 && this.currentDpr > 1.0) {
+            nextDpr = this.currentDpr > 1.2 ? Math.min(this.maxDeviceDpr, 1.15) : 1.0;
+          } else if (avgFps >= 54 && this.currentDpr < this.maxDeviceDpr) {
+            nextDpr =
+              this.currentDpr < 1.14
+                ? Math.min(this.maxDeviceDpr, 1.15)
+                : this.maxDeviceDpr;
+          }
+          if (Math.abs(nextDpr - this.currentDpr) > 0.02) {
+            this.currentDpr = nextDpr;
+            this.renderer.setPixelRatio(this.currentDpr);
+          }
+        }
       }
 
       const activeSpeed = this.plantModule ? this.plantModule.getTimeAcceleration() : 0;
@@ -1148,7 +1181,7 @@ export class AquariumApp {
       this.viewport.update(dt, this.elapsedSeconds);
 
       this.statsSyncAccum += rawDt;
-      if (this.statsSyncAccum >= 0.25) {
+      if (this.statsSyncAccum >= 0.5) {
         this.statsSyncAccum = 0;
         this.pushRuntimeStats();
       }

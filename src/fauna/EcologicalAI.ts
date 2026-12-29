@@ -842,7 +842,8 @@ export class EcologicalAISimulator {
     if (agent.state === 'dart_transfer') {
       _tmpV1.subVectors(agent.targetPos, agent.position);
       const dist = _tmpV1.length();
-      if (dist < 0.08 || agent.stateTimer <= 0) {
+      const landDist = agent.targetNormal.y > 0.55 ? 0.08 : Math.max(0.12, L * agent.scale * 0.58);
+      if (dist < landDist || agent.stateTimer <= 0) {
         agent.position.copy(agent.targetPos);
         agent.velocity.set(0, 0, 0);
         agent.state = agent.targetNormal.y > 0.55 ? 'perch_hardscape' : 'perch_glass';

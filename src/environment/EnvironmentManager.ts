@@ -21,8 +21,8 @@ import {
 } from './WaterShaders';
 
 const WATER_FILL_HEIGHT_RATIO = 0.88;
-const BUBBLE_COUNT = 220;
-const MAX_SHADOWED_USER_SPOTLIGHTS = 2;
+const BUBBLE_COUNT = 150;
+const MAX_SHADOWED_USER_SPOTLIGHTS = 0;
 
 interface BubbleParticle {
   x: number;
@@ -80,9 +80,8 @@ export class EnvironmentManager implements IEnvironmentModule {
   };
   private bubbles: BubbleParticle[] = [];
 
-  // Underwater caustics (DataTexture + 3D SpotLight.map projector + terrain shimmer mesh)
+  // Underwater caustics (GPU Nano Banana env_caustics.webp + terrain shimmer mesh)
   private causticsGen: CausticsGenerator;
-  private causticsSpotLight: THREE.SpotLight;
 
   // Lighting System (WRGB Main Fixture + Dynamic Multi-Spotlights)
   private mainLightConfig: MainLightConfig;
@@ -201,21 +200,9 @@ export class EnvironmentManager implements IEnvironmentModule {
     this.group.add(this.bubblePoints);
     this.initBubbles();
 
-    // 7. Underwater Caustics Generator + 3D Caustics Projector SpotLight
+    // 7. Underwater Caustics Generator (Pure GPU ./textures/env_caustics.webp)
     this.causticsGen = new CausticsGenerator(this.spec.width, this.spec.depth);
     this.group.add(this.causticsGen.overlayMesh);
-
-    this.causticsSpotLight = new THREE.SpotLight(0xdff9ff, 0, 0, Math.PI / 4, 0.25, 0);
-    this.causticsSpotLight.name = 'CausticsProjectorLight';
-    this.causticsSpotLight.map = this.causticsGen.texture;
-    this.causticsSpotLight.castShadow = true;
-    this.causticsSpotLight.shadow.mapSize.set(1024, 1024);
-    this.causticsSpotLight.shadow.bias = -0.0005;
-    this.causticsSpotLight.shadow.normalBias = 0.015;
-    this.causticsSpotLight.visible = false;
-    this.group.add(this.causticsSpotLight);
-    this.group.add(this.causticsSpotLight.target);
-    this.syncCausticsProjectorFrustum();
 
     this.syncAllVisuals(0, 0);
   }
@@ -609,7 +596,6 @@ export class EnvironmentManager implements IEnvironmentModule {
     // Rebuild depth haze slices & caustics
     this.rebuildDepthHazeSlices();
     this.causticsGen.resizeForTank(this.spec.width, this.spec.depth);
-    this.syncCausticsProjectorFrustum();
 
     // Redistribute micro-bubbles inside new tank footprint
     this.redistributeBubblesInWaterColumn();
@@ -761,7 +747,7 @@ export class EnvironmentManager implements IEnvironmentModule {
       );
     }
 
-    // 5. Update Underwater Caustics (DataTexture + 3D Caustics SpotLight + Terrain Overlay)
+    // 5. Update Underwater Caustics (Pure GPU env_caustics.webp Terrain Overlay)
     this.causticsGen.update(dt, elapsed, {
       waterSurfaceY,
       waterLevelRatio: this.levelRatio,
@@ -771,20 +757,6 @@ export class EnvironmentManager implements IEnvironmentModule {
       lightColor: this.effectiveMainColor,
       getSubstrateHeightAt: this.ctx ? this.ctx.getSubstrateHeightAt : undefined,
     });
-
-    const causticsActive =
-      hasWater && this.causticsIntensity > 0.01 && combinedLightFactor > 0.02;
-    this.causticsSpotLight.visible = causticsActive;
-    if (causticsActive) {
-      this.causticsSpotLight.color
-        .copy(this.effectiveMainColor)
-        .lerp(new THREE.Color(0xcff7ff), 0.25);
-      this.causticsSpotLight.intensity =
-        1.65 *
-        this.causticsIntensity *
-        combinedLightFactor *
-        THREE.MathUtils.smoothstep(this.levelRatio, 0.03, 0.28);
-    }
 
     // 6. Update Rising Micro-Bubbles / Plant Pearling Particles
     this.updateBubbles(dt, elapsed, waterSurfaceY, combinedLightFactor);
@@ -808,8 +780,8 @@ export class EnvironmentManager implements IEnvironmentModule {
   }
 
   private buildWaterSurfaceGeometry(spec: TankSpec): THREE.PlaneGeometry {
-    const segX = THREE.MathUtils.clamp(Math.round(spec.width * 10), 28, 96);
-    const segZ = THREE.MathUtils.clamp(Math.round(spec.depth * 10), 24, 64);
+    const segX = THREE.MathUtils.clamp(Math.round(spec.width * 6), 24, 48);
+    const segZ = THREE.MathUtils.clamp(Math.round(spec.depth * 7), 18, 28);
     const geom = new THREE.PlaneGeometry(
       Math.max(0.1, spec.width - 0.006),
       Math.max(0.1, spec.depth - 0.006),
@@ -919,23 +891,6 @@ export class EnvironmentManager implements IEnvironmentModule {
         this.ownsFog = false;
       }
     }
-  }
-
-  private syncCausticsProjectorFrustum(): void {
-    const W = this.spec.width;
-    const H = this.spec.height;
-    const D = this.spec.depth;
-    const span = Math.max(W, D);
-    const lightY = H + span * 1.65;
-
-    this.causticsSpotLight.position.set(0, lightY, 0);
-    this.causticsSpotLight.target.position.set(0, 0, 0);
-    const halfDiag = Math.hypot(W * 0.5, D * 0.5) * 1.08;
-    this.causticsSpotLight.angle = Math.min(Math.PI * 0.42, Math.atan2(halfDiag, lightY));
-    this.causticsSpotLight.distance = lightY + H * 2.0;
-    this.causticsSpotLight.shadow.camera.near = Math.max(0.3, lightY - H * 1.4);
-    this.causticsSpotLight.shadow.camera.far = lightY + 1.5;
-    this.causticsSpotLight.shadow.camera.updateProjectionMatrix();
   }
 
   // ============================================================================

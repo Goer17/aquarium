@@ -12,6 +12,8 @@ export interface PearlingHostPlant {
   trimHeightFactor: number;
   phase: number;
   glueAnchor?: unknown;
+  cachedLight?: number;
+  nextLightQueryTime?: number;
 }
 
 interface OxygenPearlSlot {
@@ -35,7 +37,8 @@ interface OxygenPearlSlot {
   swayWeight: number;
 }
 
-const MAX_PEARLING_BUBBLES = 360;
+const MAX_PEARLING_BUBBLES = 180;
+const LIGHT_QUERY_INTERVAL_SEC = 0.5;
 const WORLD_UP = new THREE.Vector3(0, 1, 0);
 
 const HIGH_PEARLING_IDS = new Set<string>([
@@ -99,6 +102,10 @@ export class PlantPearlingSystem {
   private readonly slots: OxygenPearlSlot[] = [];
 
   private readonly uLightDir = { value: new THREE.Vector3(0.16, 0.96, 0.22).normalize() };
+  private readonly fallbackLightCache = new WeakMap<
+    PearlingHostPlant,
+    { light: number; nextTime: number }
+  >();
   private spawnAccumulator = 0;
   private plantCursor = 0;
 
@@ -109,7 +116,7 @@ export class PlantPearlingSystem {
   private readonly _tmpUp = new THREE.Vector3();
 
   constructor(capacity = MAX_PEARLING_BUBBLES) {
-    this.geometry = new THREE.IcosahedronGeometry(1.0, 2);
+    this.geometry = new THREE.IcosahedronGeometry(1.0, 1);
 
     const alphaArray = new Float32Array(capacity);
     this.alphaAttr = new THREE.InstancedBufferAttribute(alphaArray, 1);
@@ -242,11 +249,11 @@ export class PlantPearlingSystem {
     const popCeilingY = waterY - 0.03;
     const flow = waterState.flowStrength ?? 1.0;
 
-    // 1. Nucleate new oxygen pearls on illuminated plants (light > 0.38)
-    const growthBoost = timeAcceleration > 0 ? 1.45 : 1.0;
-    const targetSpawnAttempts = clamp(plants.length * 0.42 * growthBoost, 10, 88) * dt;
+    // 1. Nucleate new oxygen pearls on illuminated plants (light > 0.38, light queries throttled to 0.5s/plant)
+    const growthBoost = timeAcceleration > 0 ? 1.35 : 1.0;
+    const targetSpawnAttempts = clamp(plants.length * 0.28 * growthBoost, 8, 52) * dt;
     this.spawnAccumulator += targetSpawnAttempts;
-    const attempts = Math.min(18, Math.floor(this.spawnAccumulator));
+    const attempts = Math.min(10, Math.floor(this.spawnAccumulator));
     this.spawnAccumulator -= attempts;
 
     if (attempts > 0) {
@@ -263,8 +270,7 @@ export class PlantPearlingSystem {
         const host = plants[this.plantCursor];
         const affinity = getSpeciesPearlingAffinity(host.spec);
 
-        const rawLight = getLightAt(host.position);
-        const light = Number.isFinite(rawLight) ? rawLight : 0.85;
+        const light = this.sampleThrottledPlantLight(host, elapsed, getLightAt);
         if (light <= 0.38) continue;
 
         const lightDrive = clamp((light - 0.38) / 0.62, 0, 1.35);
@@ -401,6 +407,35 @@ export class PlantPearlingSystem {
       this.mesh.instanceMatrix.needsUpdate = true;
       this.alphaAttr.needsUpdate = true;
     }
+  }
+
+  private sampleThrottledPlantLight(
+    host: PearlingHostPlant,
+    elapsed: number,
+    getLightAt: (pos: THREE.Vector3) => number
+  ): number {
+    if (host.cachedLight !== undefined && host.nextLightQueryTime !== undefined) {
+      if (elapsed >= host.nextLightQueryTime) {
+        const raw = getLightAt(host.position);
+        host.cachedLight = Number.isFinite(raw) ? raw : 0.85;
+        host.nextLightQueryTime = elapsed + LIGHT_QUERY_INTERVAL_SEC;
+      }
+      return host.cachedLight;
+    }
+
+    let entry = this.fallbackLightCache.get(host);
+    if (!entry || elapsed >= entry.nextTime) {
+      const raw = getLightAt(host.position);
+      const val = Number.isFinite(raw) ? raw : 0.85;
+      if (entry) {
+        entry.light = val;
+        entry.nextTime = elapsed + LIGHT_QUERY_INTERVAL_SEC;
+      } else {
+        entry = { light: val, nextTime: elapsed + LIGHT_QUERY_INTERVAL_SEC };
+        this.fallbackLightCache.set(host, entry);
+      }
+    }
+    return entry.light;
   }
 
   public dispose(): void {

@@ -291,6 +291,9 @@ function createCabinetWoodSlateTexture(): THREE.CanvasTexture {
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = 4;
   return tex;
 }
 
@@ -319,7 +322,7 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
   const evaMat = new THREE.Mesh(matGeom, matMaterial);
   evaMat.position.set(0, -t - matH * 0.5, 0);
   evaMat.receiveShadow = true;
-  evaMat.castShadow = true;
+  evaMat.castShadow = false;
   evaMat.raycast = () => {};
   group.add(evaMat);
 
@@ -354,7 +357,7 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
   );
   topSlab.position.set(0, cursorY - topSlabH * 0.5, 0);
   topSlab.receiveShadow = true;
-  topSlab.castShadow = true;
+  topSlab.castShadow = false;
   topSlab.raycast = () => {};
   group.add(topSlab);
   cursorY -= topSlabH;
@@ -377,7 +380,7 @@ export function createTankPedestalGroup(dims: TankGeometryDimensions): THREE.Gro
   );
   bodyMesh.position.set(0, cursorY - standBodyH * 0.5, 0);
   bodyMesh.receiveShadow = true;
-  bodyMesh.castShadow = true;
+  bodyMesh.castShadow = false;
   bodyMesh.raycast = () => {};
   group.add(bodyMesh);
 

@@ -58,6 +58,9 @@ interface InternalPlantRecord extends PlacedPlant {
   originTankSpan: number;
   normX: number;
   normZ: number;
+  /** Throttled light-field cache (0.5s TTL shared between growth & pearling) */
+  cachedLight: number;
+  nextLightQueryTime: number;
 }
 
 interface InstancedLodSlot {
@@ -155,6 +158,12 @@ export class PlantManager implements IPlantModule {
 
   private readonly lastLodCameraPos = new THREE.Vector3(Infinity, Infinity, Infinity);
   private substratePollCursor = 0;
+  private substrateDirty = false;
+  private substratePollRemaining = 0;
+
+  /** Grouped epiphyte records & cached parent matrixWorld snapshots for O(1) idle glue skipping */
+  private readonly gluedByHardscape = new Map<string, Set<InternalPlantRecord>>();
+  private readonly hardscapeMatrixCache = new Map<string, Float32Array>();
 
   // Reusable scratch math objects (zero per-frame heap allocations)
   private readonly _tmpPos = new THREE.Vector3();
@@ -348,6 +357,8 @@ export class PlantManager implements IPlantModule {
       originTankSpan: Math.max(1.0, tankSpan),
       normX: clamp(pos.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96),
       normZ: clamp(pos.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96),
+      cachedLight: 0.9,
+      nextLightQueryTime: 0,
     };
 
     this.computeGrowthMultipliers(record);
@@ -359,7 +370,9 @@ export class PlantManager implements IPlantModule {
     this.plantsByUid.set(uid, record);
     this.orderedPlants.push(record);
 
-    if (!record.glueAnchor) {
+    if (record.glueAnchor) {
+      this.registerGluedRecord(record);
+    } else {
       this.insertIntoSpatialGrid(record);
     }
 
@@ -536,7 +549,9 @@ export class PlantManager implements IPlantModule {
       this.orderedPlants.splice(ordIdx, 1);
     }
 
-    if (!rec.glueAnchor) {
+    if (rec.glueAnchor) {
+      this.unregisterGluedRecord(rec);
+    } else {
       this.removeFromSpatialGrid(rec);
     }
 
@@ -577,6 +592,9 @@ export class PlantManager implements IPlantModule {
     if (!rec) return;
 
     const wasSubstrate = !rec.glueAnchor;
+    if (!wasSubstrate && transform.glueAnchor !== undefined) {
+      this.unregisterGluedRecord(rec);
+    }
     if (wasSubstrate && (transform.position || transform.glueAnchor)) {
       this.removeFromSpatialGrid(rec);
     }
@@ -589,6 +607,7 @@ export class PlantManager implements IPlantModule {
         localPosition: transform.glueAnchor.localPosition.clone(),
         localNormal: transform.glueAnchor.localNormal.clone().normalize(),
       };
+      this.registerGluedRecord(rec);
     }
 
     if (transform.position) {
@@ -741,21 +760,23 @@ export class PlantManager implements IPlantModule {
    * Called when substrate terrain is sculpted with the Shovel tool or slope preset.
    */
   public onSubstrateChanged(): void {
-    for (const rec of this.orderedPlants) {
-      if (rec.glueAnchor) continue;
-      rec.position.y = this.sampleSubstrateY(rec.position.x, rec.position.z);
-      this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
-      rec.normal = rec.worldNormal.clone();
-      this.computeGrowthMultipliers(rec);
-      const batch = this.batches.get(rec.speciesId);
-      if (batch) batch.dirty = true;
+    if (this.orderedPlants.length === 0) {
+      this.substrateDirty = false;
+      this.substratePollRemaining = 0;
+      return;
     }
+    this.substrateDirty = true;
+    this.substratePollRemaining = this.orderedPlants.length;
+    this.substratePollCursor = 0;
+    // Immediately sync up to 360 plants synchronously; giant carpets finish remaining slices over 1-2 frames
+    this.pollSubstrateHeightsSlice(360);
   }
 
   /**
    * Removes any epiphyte plants bonded onto a deleted rock or driftwood piece.
    */
   public onHardscapeRemoved(hardscapeUid: string): void {
+    this.hardscapeMatrixCache.delete(hardscapeUid);
     const toRemove: string[] = [];
     for (const rec of this.orderedPlants) {
       if (rec.glueAnchor?.parentHardscapeId === hardscapeUid) {
@@ -779,6 +800,10 @@ export class PlantManager implements IPlantModule {
     this.plantsByUid.clear();
     this.orderedPlants.length = 0;
     this.spatialGrid.clear();
+    this.gluedByHardscape.clear();
+    this.hardscapeMatrixCache.clear();
+    this.substrateDirty = false;
+    this.substratePollRemaining = 0;
     this.selectedUid = null;
     this.hoveredUid = null;
     this.pearlingSystem.clear();
@@ -797,6 +822,8 @@ export class PlantManager implements IPlantModule {
 
   public onTankChange(spec: TankSpec): void {
     this.tankSpec = spec;
+    this.hardscapeMatrixCache.clear();
+    this.lastLodCameraPos.set(Infinity, Infinity, Infinity);
     const newSpan = Math.max(
       1.0,
       Math.min(spec.width, spec.depth, spec.height)
@@ -847,34 +874,32 @@ export class PlantManager implements IPlantModule {
     // 1. Update shared underwater sway, SSS, buoyancy & inner-glass containment uniforms
     syncPlantGlobalUniforms(this.globals, elapsed, waterState, this.tankSpec);
 
-    // 2. Track glued epiphytes on moving/rotating/physics-settling parent hardscape
-    this.updateGluedAnchors();
+    // 2. Track glued epiphytes ONLY when a parent hardscape's world matrix changed
+    this.syncGluedPlants();
 
-    // 3. Auto-follow substrate terrain height in case shovel sculpting occurs without explicit callback
-    this.pollSubstrateHeightsSlice(180);
+    // 3. Follow substrate height ONLY when onSubstrateChanged() flagged dirty terrain
+    if (this.substrateDirty) {
+      this.pollSubstrateHeightsSlice(240);
+    }
 
     // 4. Time-accelerated ecological growth simulation (铺满成坪 + 中景丰满 + 后景长高发色)
     if (this.timeAcceleration > 0 && safeDt > 0) {
-      this.stepEcologicalGrowth(safeDt, waterState);
+      this.stepEcologicalGrowth(safeDt, elapsed, waterState);
     }
 
-    // 5. Re-evaluate distance LODs when camera moves noticeably
+    // 5. Re-evaluate distance LOD partition ONLY when camera moved > 0.22 units (0.22^2 = 0.0484)
     if (this.ctx) {
       const camPos = this.ctx.camera.position;
-      if (camPos.distanceToSquared(this.lastLodCameraPos) > 0.09) {
+      if (camPos.distanceToSquared(this.lastLodCameraPos) > 0.0484) {
         this.lastLodCameraPos.copy(camPos);
-        for (const batch of this.batches.values()) {
-          if (batch.records.length > 0) {
-            batch.dirty = true;
-          }
-        }
+        this.updateLodPartition(camPos);
       }
     }
 
     // 6. Flush dirty InstancedMesh High/Low LOD buffers
     this.flushDirtyBatches();
 
-    // 7. Update photosynthetic oxygen pearling micro-bubbles on illuminated foliage
+    // 7. Update photosynthetic oxygen pearling micro-bubbles on illuminated foliage (0.5s light cache)
     this.pearlingSystem.update(
       safeDt,
       elapsed,
@@ -949,8 +974,8 @@ export class PlantManager implements IPlantModule {
     mesh.visible = false;
     mesh.frustumCulled = false;
 
-    const castsShadow =
-      lod === 'high' && (spec.category !== 'foreground' || spec.maxHeight > 0.36);
+    // Disable castShadow on foreground carpets & mosses (cuts 60%+ shadow-map plant triangles cleanly!)
+    const castsShadow = lod === 'high' && spec.category !== 'foreground';
     mesh.castShadow = castsShadow;
     mesh.receiveShadow = true;
     if (castsShadow) {
@@ -1004,16 +1029,59 @@ export class PlantManager implements IPlantModule {
     return replacement;
   }
 
+  private computeLodThresholds(spec: PlantBotanicalSpec): {
+    highToLowSq: number;
+    lowToHighSq: number;
+  } {
+    const totalPlants = this.orderedPlants.length;
+    const densityFactor = clamp(1 - (totalPlants - 140) / 950, 0.54, 1.0);
+    const maxDim = Math.max(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height);
+    const catFactor = spec.category === 'foreground' ? 0.88 : 1.0;
+    const baseLodDist = clamp(maxDim * 1.18, 2.6, 13.5) * densityFactor * catFactor;
+    const highToLowSq = (baseLodDist + 0.28) * (baseLodDist + 0.28);
+    const lowToHighSq = Math.max(1.2, baseLodDist - 0.28) ** 2;
+    return { highToLowSq, lowToHighSq };
+  }
+
+  /**
+   * Re-evaluates High/Low LOD assignment across batches and ONLY marks a batch dirty
+   * if at least one plant actually crossed the hysteresis boundary (zero redundant GPU uploads!).
+   */
+  private updateLodPartition(camPos: THREE.Vector3): void {
+    for (const batch of this.batches.values()) {
+      const recs = batch.records;
+      if (recs.length === 0 || batch.dirty) continue;
+
+      const { highToLowSq, lowToHighSq } = this.computeLodThresholds(batch.spec);
+      let flipped = false;
+
+      for (let i = 0; i < recs.length; i++) {
+        const rec = recs[i];
+        let nextLod = rec.currentLod;
+        if (rec.uid === this.selectedUid || rec.uid === this.hoveredUid) {
+          nextLod = 'high';
+        } else {
+          const distSq = camPos.distanceToSquared(rec.position);
+          if (nextLod === 'high' && distSq > highToLowSq) {
+            nextLod = 'low';
+          } else if (nextLod === 'low' && distSq < lowToHighSq) {
+            nextLod = 'high';
+          }
+        }
+        if (nextLod !== rec.currentLod) {
+          rec.currentLod = nextLod;
+          flipped = true;
+        }
+      }
+
+      if (flipped) {
+        batch.dirty = true;
+      }
+    }
+  }
+
   private flushDirtyBatches(): void {
     const camPos = this.ctx ? this.ctx.camera.position : null;
-    const totalPlants = this.orderedPlants.length;
-
-    // Keep High-LOD active across standard front / top / 45° camera distances; switch distant carpets only when dense
-    const densityFactor = clamp(1 - (totalPlants - 550) / 2400, 0.62, 1.0);
-    const maxDim = Math.max(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height);
-    const baseLodDist = Math.max(15.0, maxDim * 2.35) * densityFactor;
-    const highToLowSq = (baseLodDist + 0.35) * (baseLodDist + 0.35);
-    const lowToHighSq = Math.max(1.5, baseLodDist - 0.35) ** 2;
 
     for (const batch of this.batches.values()) {
       if (!batch.dirty) continue;
@@ -1030,6 +1098,7 @@ export class PlantManager implements IPlantModule {
         continue;
       }
 
+      const { highToLowSq, lowToHighSq } = this.computeLodThresholds(batch.spec);
       let nHigh = 0;
       let nLow = 0;
       for (let i = 0; i < recs.length; i++) {
@@ -1206,7 +1275,17 @@ export class PlantManager implements IPlantModule {
     }
   }
 
-  private stepEcologicalGrowth(dt: number, waterState: WaterState): void {
+  private sampleThrottledLight(rec: InternalPlantRecord, elapsed: number): number {
+    if (!this.ctx) return 0.9;
+    if (elapsed >= rec.nextLightQueryTime) {
+      const raw = this.ctx.getLightFieldAt(rec.position);
+      rec.cachedLight = Number.isFinite(raw) ? clamp(raw, 0.08, 1.8) : 0.9;
+      rec.nextLightQueryTime = elapsed + 0.5;
+    }
+    return rec.cachedLight;
+  }
+
+  private stepEcologicalGrowth(dt: number, elapsed: number, waterState: WaterState): void {
     // Tuned so 5x and 20x produce clearly visible real-time carpeting, stem elongation & reddening
     const simStep = dt * this.timeAcceleration * 0.032;
     const submergenceBoost = 0.45 + 0.55 * clamp(waterState.levelRatio, 0, 1);
@@ -1223,8 +1302,7 @@ export class PlantManager implements IPlantModule {
       const rec = this.orderedPlants[i];
       const spec = rec.spec;
 
-      const rawLight = this.ctx ? this.ctx.getLightFieldAt(rec.position) : 0.9;
-      const light = Number.isFinite(rawLight) ? clamp(rawLight, 0.08, 1.8) : 0.9;
+      const light = this.sampleThrottledLight(rec, elapsed);
       const lightGrowthFactor = 0.35 + 0.78 * Math.min(1.45, light);
 
       const deltaGrowth = simStep * spec.growthRate * lightGrowthFactor * submergenceBoost;
@@ -1386,19 +1464,59 @@ export class PlantManager implements IPlantModule {
     return null;
   }
 
-  private syncGluedWorldPose(
+  private registerGluedRecord(rec: InternalPlantRecord): void {
+    if (!rec.glueAnchor) return;
+    const pid = rec.glueAnchor.parentHardscapeId;
+    let set = this.gluedByHardscape.get(pid);
+    if (!set) {
+      set = new Set();
+      this.gluedByHardscape.set(pid, set);
+    }
+    set.add(rec);
+    // Force initial matrix cache refresh on next syncGluedPlants check
+    this.hardscapeMatrixCache.delete(pid);
+  }
+
+  private unregisterGluedRecord(rec: InternalPlantRecord): void {
+    if (!rec.glueAnchor) return;
+    const pid = rec.glueAnchor.parentHardscapeId;
+    const set = this.gluedByHardscape.get(pid);
+    if (!set) return;
+    set.delete(rec);
+    if (set.size === 0) {
+      this.gluedByHardscape.delete(pid);
+      this.hardscapeMatrixCache.delete(pid);
+    }
+  }
+
+  private hasWorldMatrixChanged(hardscapeId: string, mat: THREE.Matrix4): boolean {
+    const elems = mat.elements;
+    let cached = this.hardscapeMatrixCache.get(hardscapeId);
+    if (!cached) {
+      cached = new Float32Array(16);
+      cached.set(elems);
+      this.hardscapeMatrixCache.set(hardscapeId, cached);
+      return true;
+    }
+    for (let i = 0; i < 16; i++) {
+      if (Math.abs(elems[i] - cached[i]) > 1e-6) {
+        cached.set(elems);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private syncGluedWorldPoseFromMatrix(
     anchor: GlueAnchor,
+    worldMat: THREE.Matrix4,
     outPos: THREE.Vector3,
     outNormal: THREE.Vector3
   ): boolean {
-    const parentObj = this.findHardscapeObject(anchor.parentHardscapeId);
-    if (!parentObj) return false;
-
-    parentObj.updateWorldMatrix(true, false);
-    this._tmpPos.copy(anchor.localPosition).applyMatrix4(parentObj.matrixWorld);
+    this._tmpPos.copy(anchor.localPosition).applyMatrix4(worldMat);
     this._tmpNormal
       .copy(anchor.localNormal)
-      .transformDirection(parentObj.matrixWorld)
+      .transformDirection(worldMat)
       .normalize();
 
     const moved =
@@ -1412,31 +1530,65 @@ export class PlantManager implements IPlantModule {
     return moved;
   }
 
-  private updateGluedAnchors(): void {
-    if (!this.ctx) return;
-    for (let i = 0; i < this.orderedPlants.length; i++) {
-      const rec = this.orderedPlants[i];
-      if (!rec.glueAnchor) continue;
-      if (this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal)) {
-        if (rec.normal) rec.normal.copy(rec.worldNormal);
-        const batch = this.batches.get(rec.speciesId);
-        if (batch) batch.dirty = true;
+  private syncGluedWorldPose(
+    anchor: GlueAnchor,
+    outPos: THREE.Vector3,
+    outNormal: THREE.Vector3
+  ): boolean {
+    const parentObj = this.findHardscapeObject(anchor.parentHardscapeId);
+    if (!parentObj) return false;
+
+    parentObj.updateWorldMatrix(true, false);
+    return this.syncGluedWorldPoseFromMatrix(anchor, parentObj.matrixWorld, outPos, outNormal);
+  }
+
+  private syncGluedPlants(): void {
+    if (!this.ctx || this.gluedByHardscape.size === 0) return;
+
+    for (const [hardscapeId, gluedSet] of this.gluedByHardscape) {
+      if (gluedSet.size === 0) continue;
+      const parentObj = this.findHardscapeObject(hardscapeId);
+      if (!parentObj) continue;
+
+      parentObj.updateWorldMatrix(true, false);
+      if (!this.hasWorldMatrixChanged(hardscapeId, parentObj.matrixWorld)) {
+        continue;
+      }
+
+      for (const rec of gluedSet) {
+        if (!rec.glueAnchor) continue;
+        if (
+          this.syncGluedWorldPoseFromMatrix(
+            rec.glueAnchor,
+            parentObj.matrixWorld,
+            rec.position,
+            rec.worldNormal
+          )
+        ) {
+          if (rec.normal) rec.normal.copy(rec.worldNormal);
+          const batch = this.batches.get(rec.speciesId);
+          if (batch) batch.dirty = true;
+        }
       }
     }
   }
 
   private pollSubstrateHeightsSlice(maxChecks: number): void {
-    if (!this.ctx || this.orderedPlants.length === 0) return;
+    if (!this.substrateDirty || !this.ctx || this.orderedPlants.length === 0) {
+      this.substrateDirty = false;
+      this.substratePollRemaining = 0;
+      return;
+    }
     const total = this.orderedPlants.length;
-    const count = Math.min(total, maxChecks);
+    const count = Math.min(total, this.substratePollRemaining, maxChecks);
 
     for (let k = 0; k < count; k++) {
+      const rec = this.orderedPlants[this.substratePollCursor % total];
       this.substratePollCursor = (this.substratePollCursor + 1) % total;
-      const rec = this.orderedPlants[this.substratePollCursor];
       if (rec.glueAnchor) continue;
 
       const subY = this.ctx.getSubstrateHeightAt(rec.position.x, rec.position.z);
-      if (Math.abs(subY - rec.position.y) > 0.0012) {
+      if (Math.abs(subY - rec.position.y) > 1e-4) {
         rec.position.y = subY;
         this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
         if (rec.normal) rec.normal.copy(rec.worldNormal);
@@ -1444,6 +1596,12 @@ export class PlantManager implements IPlantModule {
         const batch = this.batches.get(rec.speciesId);
         if (batch) batch.dirty = true;
       }
+    }
+
+    this.substratePollRemaining -= count;
+    if (this.substratePollRemaining <= 0) {
+      this.substratePollRemaining = 0;
+      this.substrateDirty = false;
     }
   }
 

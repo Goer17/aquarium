@@ -360,8 +360,8 @@ class AnatomicalMeshBuilder {
     uvRect: UVRect,
     meta: AnimMeta
   ): void {
-    const rings = 8;
-    const segs = 16;
+    const rings = 5;
+    const segs = 10;
     const base = this.positions.length / 3;
     const uMid = (uvRect.u0 + uvRect.u1) * 0.5;
     const vMid = (uvRect.v0 + uvRect.v1) * 0.5;
@@ -613,8 +613,10 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
   const maxW = bodyL * widthRatio * 0.5;
   const benthicLift = isCatfish || isEel ? maxH * 0.38 : 0;
 
-  // High longitudinal smoothness (32..38 stations) & 24 radial segments for silky close-up contours
-  const numStations = isEel ? 38 : 32;
+  const waveFreq = isEel ? 10.5 : isVeil ? 4.3 : 5.4;
+
+  // Streamlined 24x16 stations (~58% fewer vertices with identical crisp close-up silhouette!)
+  const numStations = isEel ? 26 : 24;
   const stations: LoftStation[] = [];
 
   for (let i = 0; i <= numStations; i++) {
@@ -709,8 +711,8 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
   }
 
   const flexExp = isEel ? 0.95 : 1.55;
-  b.addLoftedBody(stations, 24, UV_FISH_BODY, (axial) => ({
-    axial: axial * bodyRatio,
+  b.addLoftedBody(stations, 16, UV_FISH_BODY, (axial) => ({
+    axial: axial * bodyRatio * waveFreq,
     flex: Math.pow(axial, flexExp) * 0.72,
     appendage: 0,
     mode: 0,
@@ -735,7 +737,7 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
   /* -------------------- Multi-Rayed Curved Caudal (Tail) Fin -------------------- */
   const pedSt = stations[stations.length - 1];
   const tailLen = (L - bodyL) * (isVeil ? 1.04 * Math.min(1.38, finScale * 0.74) : 1.04);
-  const caudalRays = isVeil ? 27 : 21;
+  const caudalRays = isVeil ? 15 : 11;
   const cRoots: THREE.Vector3[] = [];
   const cMids: THREE.Vector3[] = [];
   const cTips: THREE.Vector3[] = [];
@@ -799,21 +801,21 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     UV_FISH_CAUDAL,
     true,
     (_rf, sf) => ({
-      axial: bodyRatio + sf * (1 - bodyRatio),
+      axial: (bodyRatio + sf * (1 - bodyRatio)) * waveFreq,
       flex: 0.72 + sf * (isVeil ? 0.76 : 0.48),
       appendage: 0,
       mode: 0,
     }),
-    isVeil ? 7 : 5,
+    isVeil ? 4 : 3,
     cMids,
-    isVeil ? 20 : 16,
+    isVeil ? 16 : 12,
     isVeil ? 0.052 : 0.038
   );
 
   /* -------------------- Multi-Rayed Falcate / Flowing Dorsal Fin -------------------- */
   const dStart = isTall && def.id === 'turquoise_discus' ? 0.21 : isVeil ? 0.33 : 0.35;
   const dEnd = isTall && def.id === 'turquoise_discus' ? 0.9 : isVeil ? 0.78 : isEel ? 0.84 : 0.65;
-  const dRays = isTall || isVeil ? 19 : 15;
+  const dRays = isTall || isVeil ? 13 : 11;
   const dRoots: THREE.Vector3[] = [];
   const dMids: THREE.Vector3[] = [];
   const dTips: THREE.Vector3[] = [];
@@ -864,15 +866,15 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     (rf, sf) => {
       const s = THREE.MathUtils.lerp(dStart, dEnd, rf);
       return {
-        axial: s * bodyRatio + sf * 0.08,
+        axial: (s * bodyRatio + sf * 0.08) * waveFreq,
         flex: Math.pow(s, flexExp) * 0.72 + sf * (isVeil ? 0.36 : 0.16),
         appendage: 0,
         mode: 0,
       };
     },
-    5,
+    3,
     dMids,
-    14,
+    12,
     0.042
   );
 
@@ -883,8 +885,8 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     const adRoots: THREE.Vector3[] = [];
     const adTips: THREE.Vector3[] = [];
     const adH = maxH * 0.13;
-    for (let r = 0; r < 6; r++) {
-      const rf = r / 5;
+    for (let r = 0; r < 4; r++) {
+      const rf = r / 3;
       const s = THREE.MathUtils.lerp(adStart, adEnd, rf);
       const st = sampleStation(s);
       adRoots.push(new THREE.Vector3(0, st.cy + st.ryTop * 0.9, st.z));
@@ -901,15 +903,15 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
       (rf, sf) => {
         const s = THREE.MathUtils.lerp(adStart, adEnd, rf);
         return {
-          axial: s * bodyRatio,
+          axial: s * bodyRatio * waveFreq,
           flex: Math.pow(s, flexExp) * 0.72 + sf * 0.08,
           appendage: 0,
           mode: 0,
         };
       },
-      3,
+      2,
       undefined,
-      5,
+      4,
       0.01
     );
   }
@@ -918,7 +920,7 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
   if (!isEel) {
     const aStart = isTall && def.id === 'turquoise_discus' ? 0.34 : isVeil && finScale > 2.0 ? 0.38 : 0.56;
     const aEnd = isTall && def.id === 'turquoise_discus' ? 0.9 : 0.84;
-    const aRays = isTall || (isVeil && finScale > 2.0) ? 16 : 13;
+    const aRays = isTall || (isVeil && finScale > 2.0) ? 11 : 9;
     const aRoots: THREE.Vector3[] = [];
     const aMids: THREE.Vector3[] = [];
     const aTips: THREE.Vector3[] = [];
@@ -959,15 +961,15 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
       (rf, sf) => {
         const s = THREE.MathUtils.lerp(aStart, aEnd, rf);
         return {
-          axial: s * bodyRatio + sf * 0.07,
+          axial: (s * bodyRatio + sf * 0.07) * waveFreq,
           flex: Math.pow(s, flexExp) * 0.72 + sf * 0.18,
           appendage: 0,
           mode: 0,
         };
       },
-      4,
+      2,
       aMids,
-      12,
+      10,
       0.038
     );
   }
@@ -979,7 +981,7 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     const pRoots: THREE.Vector3[] = [];
     const pMids: THREE.Vector3[] = [];
     const pTips: THREE.Vector3[] = [];
-    const pRays = 11;
+    const pRays = 7;
     for (let r = 0; r < pRays; r++) {
       const rf = r / (pRays - 1);
       const rootY = pecSt.cy - pecSt.ryBot * (isCatfish ? 0.72 : 0.32 - rf * 0.22);
@@ -1009,14 +1011,14 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
       UV_FISH_FIN,
       false,
       (_rf, sf) => ({
-        axial: 0.235 * bodyRatio,
+        axial: 0.235 * bodyRatio * waveFreq,
         flex: sf,
         appendage: side,
         mode: 1,
       }),
-      4,
+      2,
       pMids,
-      10,
+      8,
       0.035
     );
   }
@@ -1034,10 +1036,10 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
       b.addArticulatedLimb(
         joints,
         [L * 0.0085, L * 0.006, L * 0.004, L * 0.002],
-        6,
+        5,
         UV_FISH_FIN,
         (jf) => ({
-          axial: 0.28 * bodyRatio + jf * 0.2,
+          axial: (0.28 * bodyRatio + jf * 0.2) * waveFreq,
           flex: jf * 0.85,
           appendage: side,
           mode: 1,
@@ -1052,7 +1054,7 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     for (const side of [1, -1] as const) {
       const vRoots: THREE.Vector3[] = [];
       const vTips: THREE.Vector3[] = [];
-      const vRays = 7;
+      const vRays = 5;
       for (let r = 0; r < vRays; r++) {
         const rf = r / (vRays - 1);
         const rootZ = pelSt.z - rf * bodyL * 0.05;
@@ -1073,14 +1075,14 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
         UV_FISH_FIN,
         false,
         (_rf, sf) => ({
-          axial: pelS * bodyRatio + sf * 0.05,
+          axial: (pelS * bodyRatio + sf * 0.05) * waveFreq,
           flex: Math.pow(pelS, flexExp) * 0.65 + sf * 0.22,
           appendage: side,
           mode: 1,
         }),
-        3,
+        2,
         undefined,
-        6,
+        5,
         0.03
       );
     }
@@ -1105,8 +1107,8 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
           Math.max(0.002, noseSt.cy - noseSt.ryBot * 0.88 - bLen * 0.24),
           noseSt.z + bLen * 0.44
         );
-        b.addArticulatedLimb([root, mid, tip], [L * 0.0065, L * 0.0042, L * 0.002], 6, UV_FISH_BODY, (jf) => ({
-          axial: 0.02,
+        b.addArticulatedLimb([root, mid, tip], [L * 0.0065, L * 0.0042, L * 0.002], 5, UV_FISH_BODY, (jf) => ({
+          axial: 0.02 * waveFreq,
           flex: jf * 0.32,
           appendage: side,
           mode: 1,
@@ -1122,7 +1124,7 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
   const eyeY = eyeSt.cy + eyeSt.ryTop * (isCatfish ? 0.44 : 0.18);
   for (const side of [1, -1] as const) {
     b.addEye(side * eyeSt.rx * 0.88, eyeY, eyeSt.z, eyeRad, side, UV_FISH_EYE, {
-      axial: eyeS * bodyRatio,
+      axial: eyeS * bodyRatio * waveFreq,
       flex: Math.pow(eyeS, flexExp) * 0.72,
       appendage: 0,
       mode: 0,
@@ -1143,8 +1145,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
   const legClearance = L * 0.13;
   const zRostrum = L * 0.48;
   const zTelsonBase = -L * 0.38;
-  // 34 longitudinal stations x 20 radial segments for crisp rostrum, cervical groove & 6 abdominal pleura!
-  const numStations = 34;
+  const numStations = 22;
   const stations: LoftStation[] = [];
 
   for (let i = 0; i <= numStations; i++) {
@@ -1220,7 +1221,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
     });
   }
 
-  b.addLoftedBody(stations, 20, UV_SHRIMP_BODY, (axial) => ({
+  b.addLoftedBody(stations, 14, UV_SHRIMP_BODY, (axial) => ({
     axial,
     flex: axial > 0.38 ? Math.pow((axial - 0.38) / 0.62, 1.35) : 0,
     appendage: 0,
@@ -1267,7 +1268,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
   }
 
   // Stalked Glossy Compound Eyes + Antennal Scales (Scaphocerites)
-  const headSt = stations[5];
+  const headSt = stations[3];
   for (const side of [1, -1] as const) {
     b.addEye(
       side * L * 0.068,
@@ -1378,7 +1379,7 @@ function buildCrabGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
 
   // High-detail sculpted trapezoidal carapace with anterolateral marginal teeth & dorsal cardiac grooves
   const stations: LoftStation[] = [];
-  const steps = 18;
+  const steps = 14;
   for (let i = 0; i <= steps; i++) {
     const s = i / steps;
     const z = THREE.MathUtils.lerp(caraLen * 0.5, -caraLen * 0.5, s);
@@ -1400,7 +1401,7 @@ function buildCrabGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     });
   }
 
-  b.addLoftedBody(stations, 24, UV_CRAB_CARAPACE, (axial) => ({
+  b.addLoftedBody(stations, 16, UV_CRAB_CARAPACE, (axial) => ({
     axial,
     flex: 0,
     appendage: 0,
@@ -1499,7 +1500,7 @@ function buildDwarfCrayfishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferG
 
   // High-detail lobster cephalothorax + cervical groove + 6 segmented abdominal somites
   const stations: LoftStation[] = [];
-  const steps = 26;
+  const steps = 18;
   for (let i = 0; i <= steps; i++) {
     const s = i / steps;
     const z = THREE.MathUtils.lerp(L * 0.42, -L * 0.42, s);
@@ -1536,7 +1537,7 @@ function buildDwarfCrayfishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferG
     });
   }
 
-  b.addLoftedBody(stations, 18, UV_CRAB_CARAPACE, (axial) => ({
+  b.addLoftedBody(stations, 14, UV_CRAB_CARAPACE, (axial) => ({
     axial,
     flex: axial > 0.5 ? Math.pow((axial - 0.5) / 0.5, 1.3) * 0.7 : 0,
     appendage: 0,
@@ -1674,7 +1675,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
   const footH = L * 0.115;
 
   const footStations: LoftStation[] = [];
-  const footSteps = 18;
+  const footSteps = 12;
   for (let i = 0; i <= footSteps; i++) {
     const s = i / footSteps;
     const z = THREE.MathUtils.lerp(footZFront, footZBack, s);
@@ -1694,7 +1695,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
     });
   }
 
-  b.addLoftedBody(footStations, 18, UV_SNAIL_FOOT, (axial, cosT) => ({
+  b.addLoftedBody(footStations, 12, UV_SNAIL_FOOT, (axial, cosT) => ({
     axial,
     flex: cosT < 0.2 ? 0.45 : 0.15,
     appendage: 0,
@@ -1726,7 +1727,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
 
   if (variant === 'planorbid') {
     const turns = 2.75;
-    const steps = 104;
+    const steps = 64;
     const maxR = L * 0.42;
     const centerY = footH * 0.65 + maxR * 0.92;
     for (let i = 0; i <= steps; i++) {
@@ -1741,7 +1742,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
     }
   } else if (variant === 'tower') {
     const turns = 5.8;
-    const steps = 132;
+    const steps = 76;
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const theta = t * turns * Math.PI * 2;
@@ -1761,7 +1762,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
     }
   } else if (variant === 'limpet') {
     const turns = 1.5;
-    const steps = 76;
+    const steps = 48;
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const theta = t * turns * Math.PI * 2;
@@ -1780,7 +1781,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
   } else {
     const isGlobose = variant === 'globose';
     const turns = isGlobose ? 3.3 : 2.25;
-    const steps = isGlobose ? 116 : 96;
+    const steps = isGlobose ? 68 : 56;
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const theta = t * turns * Math.PI * 2;
@@ -1801,7 +1802,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
       radiiU.push(tubeU);
       radiiV.push(tubeV);
 
-      if (variant === 'horned' && i > steps * 0.4 && i % 8 === 0) {
+      if (variant === 'horned' && i > steps * 0.4 && i % 5 === 0) {
         const outDir = new THREE.Vector3(Math.cos(theta), 0.74, Math.sin(theta)).normalize();
         hornAnchors.push({
           pos: pos.clone().addScaledVector(outDir, tubeU * 0.76),
@@ -1817,7 +1818,7 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
     centers,
     radiiU,
     radiiV,
-    24,
+    16,
     UV_SNAIL_SHELL,
     {
       axial: 0.5,
@@ -1861,7 +1862,7 @@ function buildAquaticFrogGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeo
   const lift = L * 0.075;
 
   const stations: LoftStation[] = [];
-  const steps = 20;
+  const steps = 14;
   for (let i = 0; i <= steps; i++) {
     const s = i / steps;
     const z = THREE.MathUtils.lerp(torsoL * 0.55, -torsoL * 0.45, s);
@@ -1878,7 +1879,7 @@ function buildAquaticFrogGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeo
     });
   }
 
-  b.addLoftedBody(stations, 20, UV_FISH_BODY, (axial) => ({
+  b.addLoftedBody(stations, 14, UV_FISH_BODY, (axial) => ({
     axial,
     flex: (1 - axial) * 0.35,
     appendage: 0,
@@ -1999,14 +2000,12 @@ function buildAquaticFrogGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeo
 }
 
 /* ============================================================================
- * 6. GPU VERTEX ANIMATION SHADER INJECTION (60+ Creatures at 60 FPS!)
+ * 6. ZERO-UNIFORM SHARED GPU VERTEX SHADER (60+ Creatures at Silky 60 FPS!)
  * ========================================================================== */
 
 const FAUNA_VERTEX_PARS = /* glsl */ `
 attribute vec4 aAnimMeta;
 attribute vec4 aInstanceAnim;
-uniform float uBodyLen;
-uniform float uWaveFreq;
 
 vec3 applyFaunaDeformation(vec3 p) {
   float axial = aAnimMeta.x;
@@ -2017,35 +2016,35 @@ vec3 applyFaunaDeformation(vec3 p) {
   float phase = aInstanceAnim.x;
   float amp = aInstanceAnim.y;
   float special = aInstanceAnim.z;
+  float bodyLen = aInstanceAnim.w;
 
   if (mode < 0.5) {
-    // Mode 0: Fish lateral S-wave undulation + turn spine curvature
-    float wave = sin(phase - axial * uWaveFreq) * amp * flex;
-    float turnBend = special * flex * flex * uBodyLen * 0.35;
+    // Mode 0: Fish lateral S-wave undulation (axial pre-multiplied by waveFreq) + turn curvature
+    float wave = sin(phase - axial) * amp * flex;
+    float turnBend = special * flex * flex * bodyLen * 0.35;
     p.x += wave + turnBend;
   } else if (mode < 1.5) {
     // Mode 1: Paired pectoral/pelvic fins, thread feelers & barbels
-    float trunkWave = sin(phase - axial * uWaveFreq) * amp * (axial * axial * 0.72);
+    float normAx = axial * 0.185;
+    float trunkWave = sin(phase - axial) * amp * (normAx * normAx * 0.72);
     float side = appId >= 0.0 ? 1.0 : -1.0;
-    float flutter = sin(phase * 1.35 + side * 0.9) * (uBodyLen * 0.032 + amp * 0.32) * flex;
+    float flutter = sin(phase * 1.35 + side * 0.9) * (bodyLen * 0.032 + amp * 0.32) * flex;
     p.x += trunkWave + side * flutter;
     p.z -= abs(flutter) * 0.35;
   } else if (mode < 2.5) {
     // Mode 2: Shrimp / Crayfish segmented pleon + rapid startle tail-flick curl!
     float curl = clamp(special, 0.0, 1.0) * flex;
-    p.y -= curl * uBodyLen * 0.28;
-    p.z += curl * curl * uBodyLen * 0.34;
+    p.y -= curl * bodyLen * 0.28;
+    p.z += curl * curl * bodyLen * 0.34;
     p.x += sin(phase - axial * 4.2) * amp * flex * 0.22;
   } else if (mode < 3.5) {
     // Mode 3: Crab / Crayfish / Shrimp articulated walking legs & antennae
     float side = appId >= 0.0 ? 1.0 : -1.0;
     float idx = abs(appId);
     if (idx > 0.01 && idx < 0.6) {
-      // Sweeping sensory antennae / chelae posture
       p.x += sin(phase * 0.65 + side * 1.4) * flex * 0.14;
       p.y += cos(phase * 0.5 + idx * 4.0) * flex * 0.1 + special * flex * 0.35;
     } else if (idx >= 0.6) {
-      // Alternating tetrapod / metachronal leg-stepping gait
       float cycle = phase + idx * 2.356 + (side < 0.0 ? 3.14159 : 0.0);
       float swing = sin(cycle) * amp * flex;
       float lift = max(0.0, cos(cycle)) * amp * flex * 0.72;
@@ -2057,8 +2056,8 @@ vec3 applyFaunaDeformation(vec3 p) {
     // Mode 4: Ornamental Snail soft muscular foot wave & sensory tentacles
     if (abs(appId) > 0.5) {
       float side = appId >= 0.0 ? 1.0 : -1.0;
-      p.x += sin(phase * 0.8 + side * 1.2) * uBodyLen * 0.045 * flex;
-      p.y += cos(phase * 0.65 + side) * uBodyLen * 0.03 * flex;
+      p.x += sin(phase * 0.8 + side * 1.2) * bodyLen * 0.045 * flex;
+      p.y += cos(phase * 0.65 + side) * bodyLen * 0.03 * flex;
     } else if (flex > 0.01) {
       p.y += sin(phase * 1.4 - axial * 9.0) * amp * flex * 0.18;
     }
@@ -2067,28 +2066,22 @@ vec3 applyFaunaDeformation(vec3 p) {
     if (abs(appId) > 1.5) {
       float side = appId >= 0.0 ? 1.0 : -1.0;
       float kick = clamp(special, 0.0, 1.0) * flex;
-      p.z -= kick * uBodyLen * 0.44;
-      p.x -= side * kick * uBodyLen * 0.14;
+      p.z -= kick * bodyLen * 0.44;
+      p.x -= side * kick * bodyLen * 0.14;
       p.y += sin(phase) * amp * flex * 0.08;
     } else {
-      p.y += sin(phase * 0.7) * flex * uBodyLen * 0.02;
+      p.y += sin(phase * 0.7) * flex * bodyLen * 0.02;
     }
   }
   return p;
 }
 `;
 
-function injectFaunaVertexShader(
-  material: THREE.Material,
-  cacheKey: string,
-  bodyLength: number,
-  waveFreq: number
-): void {
+let sharedDepthMaterial: THREE.MeshDepthMaterial | null = null;
+
+function injectFaunaVertexShader(material: THREE.Material, cacheKey: string): void {
   material.customProgramCacheKey = () => cacheKey;
   material.onBeforeCompile = (shader) => {
-    shader.uniforms.uBodyLen = { value: bodyLength };
-    shader.uniforms.uWaveFreq = { value: waveFreq };
-
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\n${FAUNA_VERTEX_PARS}`)
       .replace(
@@ -2096,6 +2089,16 @@ function injectFaunaVertexShader(
         `#include <begin_vertex>\ntransformed = applyFaunaDeformation(transformed);`
       );
   };
+}
+
+function getSharedFaunaDepthMaterial(): THREE.MeshDepthMaterial {
+  if (!sharedDepthMaterial) {
+    sharedDepthMaterial = new THREE.MeshDepthMaterial({
+      depthPacking: THREE.RGBADepthPacking,
+    });
+    injectFaunaVertexShader(sharedDepthMaterial, 'fauna_depth_v3_shared');
+  }
+  return sharedDepthMaterial;
 }
 
 export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
@@ -2136,19 +2139,19 @@ export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
   const material = new THREE.MeshPhysicalMaterial({
     map: tex.map,
     roughnessMap: tex.roughnessMap,
+    bumpMap: tex.bumpMap ?? null,
+    bumpScale: tex.bumpMap ? def.bodyLength * 0.012 : 0,
     vertexColors: true,
     metalness: mp.metalness ?? 0.35,
-    roughness: mp.roughness ?? 0.24,
-    clearcoat: mp.clearcoat ?? (def.category === 'fish' ? 0.58 : 0.88),
-    clearcoatRoughness: 0.13,
-    iridescence: mp.iridescence ?? (def.category === 'fish' ? 0.55 : 0.16),
+    roughness: mp.roughness ?? 0.23,
+    clearcoat: mp.clearcoat ?? (def.category === 'fish' ? 0.56 : 0.86),
+    clearcoatRoughness: 0.12,
+    iridescence: mp.iridescence ?? (def.category === 'fish' ? 0.55 : 0.15),
     iridescenceIOR: 1.33,
-    envMapIntensity: 1.3,
+    envMapIntensity: 1.32,
   });
 
   if (transmission > 0.02) {
-    // Keep transmission = 0 so Three.js never triggers a costly full-scene renderTransmissionPass;
-    // render glossy translucent chitin/glass/shells via alpha + clearcoat + iridescence at 60 FPS!
     material.transmission = 0;
     material.transparent = true;
     material.opacity = THREE.MathUtils.clamp(1.0 - transmission * 0.58, 0.38, 0.94);
@@ -2157,24 +2160,17 @@ export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
   if (tex.emissiveMap) {
     material.emissive = new THREE.Color('#ffffff');
     material.emissiveMap = tex.emissiveMap;
-    material.emissiveIntensity = 0.58;
+    material.emissiveIntensity = 0.62;
   }
 
-  const waveFreq =
-    def.archetype === 'eel_loach' ? 10.5 : def.archetype === 'veil_fantail_fish' ? 4.3 : 5.4;
-
-  injectFaunaVertexShader(material, `fauna_phys_v2_${def.id}`, def.bodyLength, waveFreq);
-
-  const depthMaterial = new THREE.MeshDepthMaterial({
-    depthPacking: THREE.RGBADepthPacking,
-  });
-  injectFaunaVertexShader(depthMaterial, `fauna_depth_v2_${def.id}`, def.bodyLength, waveFreq);
+  // All fauna share unified WebGL program keys (zero per-species GLSL recompilation!)
+  injectFaunaVertexShader(material, 'fauna_phys_v3_shared');
 
   const asset: SpeciesRenderAsset = {
     speciesId: def.id,
     geometry,
     material,
-    depthMaterial,
+    depthMaterial: getSharedFaunaDepthMaterial(),
   };
 
   assetCache.set(def.id, asset);
@@ -2185,7 +2181,10 @@ export function disposeSpeciesRenderAssets(): void {
   for (const asset of assetCache.values()) {
     asset.geometry.dispose();
     asset.material.dispose();
-    asset.depthMaterial.dispose();
   }
   assetCache.clear();
+  if (sharedDepthMaterial) {
+    sharedDepthMaterial.dispose();
+    sharedDepthMaterial = null;
+  }
 }

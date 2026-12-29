@@ -21,6 +21,7 @@ export {
   createPlantGlobalUniforms,
   createSharedPlantDepthMaterial,
   createSpeciesPlantMaterial,
+  getSharedPlantTextures,
   syncPlantGlobalUniforms,
   type PlantGlobalUniforms,
 } from './PlantMaterial';

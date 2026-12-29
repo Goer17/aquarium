@@ -8,6 +8,7 @@ import {
 import {
   applyWetSubmergedShader,
   fbm3,
+  getHardscapeFamilyStyle,
   getHardscapeTextureBundle,
   mulberry32,
   ridged3,
@@ -57,17 +58,16 @@ export function getHardscapeMaterial(family: HardscapeMaterialFamily): THREE.Mes
   if (cached) return cached;
 
   const bundle = getHardscapeTextureBundle(family);
-  const isWood =
-    family === 'azalea_wood' || family === 'hornwood' || family === 'spiderwood';
+  const style = getHardscapeFamilyStyle(family);
 
   const mat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
+    color: style.tintHex,
     map: bundle.albedoMap,
     normalMap: bundle.normalMap,
-    normalScale: new THREE.Vector2(isWood ? 0.95 : 1.15, isWood ? 0.95 : 1.15),
+    normalScale: new THREE.Vector2(style.normalScale, style.normalScale),
     roughnessMap: bundle.roughnessMap,
-    roughness: 1.0,
-    metalness: family === 'seiryu' || family === 'cloud_mist' ? 0.06 : 0.03,
+    roughness: style.roughness,
+    metalness: style.metalness,
     vertexColors: true,
     side: family === 'hornwood' ? THREE.DoubleSide : THREE.FrontSide,
   });
@@ -505,14 +505,16 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
       vz += (vy + params.scale[1] * 0.75) * params.shearZ;
     }
 
-    positions[i * 3] = vx + params.offset[0];
-    positions[i * 3 + 1] = vy + params.offset[1];
-    positions[i * 3 + 2] = vz + params.offset[2];
+    const fx = vx + params.offset[0];
+    const fy = vy + params.offset[1];
+    const fz = vz + params.offset[2];
+    positions[i * 3] = fx;
+    positions[i * 3 + 1] = fy;
+    positions[i * 3 + 2] = fz;
 
-    // Clean triplanar-blended spherical UVs
-    const uAngle = Math.atan2(nz, nx) / (Math.PI * 2) + 0.5;
-    uvs[i * 2] = uAngle * 2.4;
-    uvs[i * 2 + 1] = (ny * 0.5 + 0.5) * 2.0;
+    // Seamless angled 3D projection UVs (eliminates atan2 wrap seam & top-pole pinching!)
+    uvs[i * 2] = (fx * 0.82 + fz * 0.57) * 0.78 + 0.5;
+    uvs[i * 2 + 1] = (fy * 0.90 + fz * 0.34 - fx * 0.24) * 0.78 + 0.5;
 
     // Subtle basal ambient darkening where rock meets soil
     const baseAO = smoothstep(-0.82 * params.scale[1], -0.25 * params.scale[1], vy) * 0.25 + 0.75;
@@ -534,8 +536,8 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
  * Builds a true open 3D volcanic arch rock geometry so fish & crabs can pass underneath.
  */
 function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
-  const spineSteps = 44;
-  const radialSegs = 28;
+  const spineSteps = 34;
+  const radialSegs = 20;
   const vertCount = (spineSteps + 1) * (radialSegs + 1);
 
   const positions = new Float32Array(vertCount * 3);
@@ -1414,10 +1416,10 @@ function buildDriftwoodGeometry(
           points: trunkPts,
           rStart: 0.195,
           rEnd: 0.072,
-          tubularSegments: 32,
-          radialSegments: 14,
-          flutes: 10,
-          fluteAmp: 0.23,
+          tubularSegments: 20,
+          radialSegments: 10,
+          flutes: 9,
+          fluteAmp: 0.22,
           twist: 4.8,
           flareBase: 0.32,
           seed,
@@ -1434,10 +1436,10 @@ function buildDriftwoodGeometry(
           ],
           rStart: 0.055,
           rEnd: 0.014,
-          tubularSegments: 9,
-          radialSegments: 7,
-          flutes: 6,
-          fluteAmp: 0.22,
+          tubularSegments: 6,
+          radialSegments: 5,
+          flutes: 5,
+          fluteAmp: 0.20,
           twist: 2.2,
           brokenTip: true,
           seed: seed + 77,
@@ -1458,10 +1460,10 @@ function buildDriftwoodGeometry(
             ],
             rStart: 0.10,
             rEnd: 0.036,
-            tubularSegments: 11,
-            radialSegments: 8,
-            flutes: 6,
-            fluteAmp: 0.20,
+            tubularSegments: 7,
+            radialSegments: 6,
+            flutes: 5,
+            fluteAmp: 0.18,
             twist: 1.8,
             seed: seed + r * 31,
           })
@@ -1540,10 +1542,10 @@ function buildDriftwoodGeometry(
             points: [pad.origin, pad.elbow, pad.center],
             rStart: pad.boughR,
             rEnd: pad.boughR * 0.46,
-            tubularSegments: 14,
-            radialSegments: 9,
-            flutes: 7,
-            fluteAmp: 0.18,
+            tubularSegments: 9,
+            radialSegments: 7,
+            flutes: 6,
+            fluteAmp: 0.17,
             twist: 2.2,
             seed: seed + 200 + idx * 41,
           })
@@ -1575,10 +1577,10 @@ function buildDriftwoodGeometry(
               points: [secStart, secMid, secTip],
               rStart: pad.boughR * 0.48,
               rEnd: 0.011,
-              tubularSegments: 9,
-              radialSegments: 6,
-              flutes: 5,
-              fluteAmp: 0.13,
+              tubularSegments: 5,
+              radialSegments: 5,
+              flutes: 4,
+              fluteAmp: 0.12,
               twist: 1.4,
               seed: seed + 400 + idx * 53 + s * 7,
             })
@@ -1598,10 +1600,10 @@ function buildDriftwoodGeometry(
                 points: [twigOrigin, twigTip],
                 rStart: pad.boughR * 0.25,
                 rEnd: 0.0075,
-                tubularSegments: 6,
-                radialSegments: 5,
+                tubularSegments: 4,
+                radialSegments: 4,
                 flutes: 4,
-                fluteAmp: 0.09,
+                fluteAmp: 0.08,
                 twist: 0.9,
                 seed: seed + 700 + idx * 71 + s * 13 + side,
               })
@@ -1773,7 +1775,9 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
   if (!spec) return null;
 
   const seed = spec.seed ?? 1001;
-  const sub = spec.detailLevel >= 4 ? 5 : 4;
+  // With 768x768 Nano Banana .webp albedo + 512x512 normal maps carrying micro-relief,
+  // sub=4 (5,120 tris) delivers razor-sharp silhouettes at 4x fewer triangles than sub=5!
+  const sub = spec.detailLevel >= 4 ? 4 : 3;
   let geometry: THREE.BufferGeometry;
 
   if (spec.category === 'rock' && spec.rockArchetype) {
@@ -1792,7 +1796,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
           shearX: -0.14,
         }),
         buildSingleRockLobe({
-          subdivisions: 4,
+          subdivisions: 3,
           seed: seed + 71,
           archetype: 'seiryu_leaning',
           scale: [0.56, 0.78, 0.54],
@@ -1800,7 +1804,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
           shearX: 0.24,
         }),
         buildSingleRockLobe({
-          subdivisions: 4,
+          subdivisions: 3,
           seed: seed + 137,
           archetype: 'seiryu_cliff',
           scale: [0.52, 0.52, 0.48],

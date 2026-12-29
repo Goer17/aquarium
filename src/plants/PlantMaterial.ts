@@ -175,23 +175,74 @@ if (dot(wallPush, wallPush) > 1e-8) {
 }
 `;
 
-const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v3';
+const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v4';
 const PLANT_DEPTH_CACHE_KEY = 'aquarium-plant-depth-sway-v3';
 
+interface SharedPlantTextures {
+  leafDetailMap: THREE.Texture;
+  leafNormalMap: THREE.Texture;
+  causticsMap: THREE.Texture;
+}
+
+let sharedPlantTextures: SharedPlantTextures | null = null;
+
+function loadPlantTexture(
+  url: string,
+  colorSpace: THREE.ColorSpace,
+  anisotropy: number
+): THREE.Texture {
+  if (typeof document === 'undefined') {
+    const fallback = new THREE.Texture();
+    fallback.colorSpace = colorSpace;
+    fallback.wrapS = THREE.RepeatWrapping;
+    fallback.wrapT = THREE.RepeatWrapping;
+    return fallback;
+  }
+
+  const loader = new THREE.TextureLoader();
+  const tex = loader.load(url);
+  tex.colorSpace = colorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.anisotropy = anisotropy;
+  return tex;
+}
+
 /**
- * Creates a species-tuned PBR MeshStandardMaterial with GPU underwater sway,
- * dry-to-submerged buoyancy transition, warm SSS leaf translucency, high-light reddening,
- * and Bucephalandra pearlescent stomatal sparkle.
+ * Loads & caches shared Nano Banana 3 photographic leaf venation detail map,
+ * Sobel midrib/pinnate normal map, and optical caustics map ONCE across all 55 plant species.
+ */
+export function getSharedPlantTextures(): SharedPlantTextures {
+  if (!sharedPlantTextures) {
+    sharedPlantTextures = {
+      leafDetailMap: loadPlantTexture('./textures/plant_leaf_detail.webp', THREE.SRGBColorSpace, 8),
+      leafNormalMap: loadPlantTexture('./textures/plant_leaf_normal.webp', THREE.NoColorSpace, 8),
+      causticsMap: loadPlantTexture('./textures/env_caustics.webp', THREE.NoColorSpace, 4),
+    };
+  }
+  return sharedPlantTextures;
+}
+
+/**
+ * Creates a species-tuned PBR MeshStandardMaterial with Nano Banana photographic leaf venation,
+ * midrib/pinnate normal relief, GPU underwater sway, dry-to-submerged buoyancy transition,
+ * warm SSS leaf translucency, high-light reddening, and Bucephalandra pearlescent stomatal sparkle.
  *
- * Uses a shared customProgramCacheKey so Three.js compiles the GLSL shader only ONCE across all 54 species!
+ * Uses a shared customProgramCacheKey so Three.js compiles the GLSL shader only ONCE across all 55 species!
  */
 export function createSpeciesPlantMaterial(
   spec: PlantBotanicalSpec,
   globals: PlantGlobalUniforms
 ): THREE.MeshStandardMaterial {
   const isPearlescent = spec.pearlSparkle > 0.25;
+  const textures = getSharedPlantTextures();
 
   const mat = new THREE.MeshStandardMaterial({
+    map: textures.leafDetailMap,
+    normalMap: textures.leafNormalMap,
+    normalScale: new THREE.Vector2(0.45, 0.45),
     vertexColors: true,
     side: THREE.DoubleSide,
     roughness: spec.roughness,
@@ -203,6 +254,7 @@ export function createSpeciesPlantMaterial(
   const uSssColor = { value: new THREE.Color(spec.sssColor) };
   const uSssStrength = { value: spec.sssStrength };
   const uPearlSparkle = { value: spec.pearlSparkle };
+  const uCausticsMap = { value: textures.causticsMap };
 
   mat.customProgramCacheKey = () => PLANT_PROGRAM_CACHE_KEY;
 
@@ -222,6 +274,7 @@ export function createSpeciesPlantMaterial(
     shader.uniforms.uSssColor = uSssColor;
     shader.uniforms.uSssStrength = uSssStrength;
     shader.uniforms.uPearlSparkle = uPearlSparkle;
+    shader.uniforms.uCausticsMap = uCausticsMap;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -259,6 +312,7 @@ uniform vec3 uFlushColor;
 uniform vec3 uSssColor;
 uniform float uSssStrength;
 uniform float uPearlSparkle;
+uniform sampler2D uCausticsMap;
 varying vec4 vBotany;
 varying vec4 vInstanceState;
 varying vec3 vPlantWorldPos;
@@ -268,9 +322,13 @@ varying vec2 vPlantUv;
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-// High-light anthocyanin apical color shift (长高发色)
+// High-light anthocyanin apical color shift (长高发色) while preserving photographic leaf venation!
 float flushAmt = clamp(vInstanceState.y * (0.20 + 0.88 * vBotany.z), 0.0, 1.0);
-diffuseColor.rgb = mix(diffuseColor.rgb, uFlushColor, flushAmt * 0.84);
+vec3 flushTarget = uFlushColor;
+#ifdef USE_MAP
+  flushTarget *= sampledDiffuseColor.rgb;
+#endif
+diffuseColor.rgb = mix(diffuseColor.rgb, flushTarget, flushAmt * 0.84);
 
 // Bucephalandra microscopic stomatal silver-pearl sparkle
 if (uPearlSparkle > 0.01) {
@@ -290,7 +348,7 @@ if (uPearlSparkle > 0.01) {
         'vec3 outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;',
         `vec3 outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;
 
-// 1. Subsurface Scattering (SSS) warm back-lit leaf translucency
+// 1. Subsurface Scattering (SSS) warm back-lit leaf translucency with cellular vein relief
 vec3 viewLightDir = normalize((viewMatrix * vec4(normalize(uMainLightDir), 0.0)).xyz);
 vec3 V = normalize(vViewPosition);
 float thinMask = vBotany.y;
@@ -304,7 +362,11 @@ vec3 sssTint = mix(
   uFlushColor * 1.25 + vec3(0.15, 0.04, 0.02),
   clamp(vInstanceState.y * vBotany.z, 0.0, 0.85)
 );
-float sssFactor = thinMask * uSssStrength * (backLit * 0.68 + wrapTrans * 0.34 + rimGlow * 0.22);
+float veinTransMask = 1.0;
+#ifdef USE_MAP
+  veinTransMask = 0.74 + 0.34 * sampledDiffuseColor.g;
+#endif
+float sssFactor = thinMask * veinTransMask * uSssStrength * (backLit * 0.68 + wrapTrans * 0.34 + rimGlow * 0.22);
 outgoingLight += diffuseColor.rgb * sssTint * sssFactor * 0.85 + sssTint * sssFactor * 0.15;
 
 // 2. Bucephalandra dark purple-blue metallic pearlescent Fresnel sheen
@@ -318,14 +380,12 @@ if (uPearlSparkle > 0.01) {
   outgoingLight += iridColor * fresnel * uPearlSparkle * 0.42;
 }
 
-// 3. Subtle underwater caustics dappling on submerged foliage
+// 3. Fast 1-tap Nano Banana optical caustics dappling on submerged foliage (zero fragment trig/pow!)
 if (uWaterActive > 0.5 && vPlantWorldPos.y < uWaterSurfaceY && uCausticsIntensity > 0.01) {
   float subMask = clamp((uWaterSurfaceY - vPlantWorldPos.y) * 4.0, 0.0, 1.0) * uSubmerged;
-  vec2 cp = vPlantWorldPos.xz * 2.3 + vec2(uTime * 0.28, -uTime * 0.21);
-  float cWave1 = sin(cp.x * 3.1 + sin(cp.y * 2.7 + uTime * 0.9));
-  float cWave2 = cos(cp.y * 3.4 + sin(cp.x * 2.5 - uTime * 0.7));
-  float caustic = pow(clamp(cWave1 * cWave2 * 0.5 + 0.5, 0.0, 1.0), 3.2);
-  outgoingLight += outgoingLight * caustic * subMask * uCausticsIntensity * 0.20;
+  vec2 causticsUv = vPlantWorldPos.xz * 0.24 + vec2(uTime * 0.032, -uTime * 0.024);
+  float caustic = texture2D(uCausticsMap, causticsUv).g;
+  outgoingLight += outgoingLight * caustic * subMask * uCausticsIntensity * 0.28;
 }
 
 // 4. Selection / hover highlight glow

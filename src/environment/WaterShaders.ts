@@ -76,8 +76,9 @@ export function createWaterSurfaceMaterial(): {
         // Interactive expanding circular ripple packets
         for (int i = 0; i < ${MAX_SURFACE_RIPPLES}; i++) {
           vec4 rip = uRipples[i];
+          if (rip.w <= 0.0001) continue;
           float age = t - rip.z;
-          if (age >= 0.0 && age < 4.5 && rip.w > 0.0001) {
+          if (age >= 0.0 && age < 4.5) {
             float dist = length(p - rip.xy);
             float front = age * 2.4;
             float env = exp(-age * 1.15) * exp(-abs(dist - front) * 2.6);
