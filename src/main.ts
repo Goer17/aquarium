@@ -52,6 +52,11 @@ function bootstrap(): void {
     initialSubstrate: hardscape.getSubstrateType(),
     initialMainLight: environment.getMainLightConfig(),
     initialSpotlights: environment.getSpotlights(),
+    initialAtmosphere: {
+      causticsIntensity: environment.getWaterState().causticsIntensity ?? 1.0,
+      tyndallIntensity: environment.getWaterState().tyndallIntensity ?? 1.0,
+      flowStrength: environment.getWaterState().flowStrength ?? 1.0,
+    },
 
     // System Language (中文 / English) & Drawer Camera Left-Shift
     onLanguageChange: (lang) => app.setLanguage(lang, false),

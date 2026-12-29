@@ -10,7 +10,12 @@ import {
   type WaterState,
 } from '../types/aquarium';
 import { CausticsGenerator } from './CausticsGenerator';
-import { kelvinToColor, MainWRGBFixture, SpotlightInstance3D } from './LightFixtures';
+import {
+  computeSpotlightHeadOffset,
+  kelvinToColor,
+  MainWRGBFixture,
+  SpotlightInstance3D,
+} from './LightFixtures';
 import {
   createBubbleParticleMaterial,
   createWaterSurfaceMaterial,
@@ -360,8 +365,8 @@ export class EnvironmentManager implements IEnvironmentModule {
       enabled: partial?.enabled ?? true,
       mountX: partial?.mountX ?? defaultNormX * W,
       mountZ: partial?.mountZ,
-      targetX: partial?.targetX ?? defaultNormX * W * 0.7,
-      targetZ: partial?.targetZ ?? (idx % 2 === 0 ? -D * 0.05 : D * 0.08),
+      targetX: partial?.targetX ?? defaultNormX * W * 0.65,
+      targetZ: partial?.targetZ ?? (idx % 2 === 0 ? D * 0.05 : D * 0.14),
       azimuthDeg: partial?.azimuthDeg ?? 0,
       tiltDeg: partial?.tiltDeg ?? 22,
       coneAngleDeg: THREE.MathUtils.clamp(partial?.coneAngleDeg ?? 32, 12, 75),
@@ -386,7 +391,12 @@ export class EnvironmentManager implements IEnvironmentModule {
     this.spotlightsGroup.add(instance.group);
 
     const waterSurfaceY = this.levelRatio * this.spec.height * WATER_FILL_HEIGHT_RATIO;
-    instance.updateFrame(waterSurfaceY, this.lastElapsed, this.tyndallIntensity);
+    instance.updateFrame(
+      waterSurfaceY,
+      this.lastElapsed,
+      this.tyndallIntensity,
+      this.flowStrength
+    );
 
     return { ...instance.config };
   }
@@ -429,7 +439,12 @@ export class EnvironmentManager implements IEnvironmentModule {
 
     inst.syncGeometryAndLight(this.spec);
     const waterSurfaceY = this.levelRatio * this.spec.height * WATER_FILL_HEIGHT_RATIO;
-    inst.updateFrame(waterSurfaceY, this.lastElapsed, this.tyndallIntensity);
+    inst.updateFrame(
+      waterSurfaceY,
+      this.lastElapsed,
+      this.tyndallIntensity,
+      this.flowStrength
+    );
   }
 
   public removeSpotlight(id: string): void {
@@ -706,12 +721,13 @@ export class EnvironmentManager implements IEnvironmentModule {
       this.effectiveMainColor,
       waterSurfaceY,
       elapsed,
-      this.tyndallIntensity
+      this.tyndallIntensity,
+      this.flowStrength
     );
 
     // 2. Update All Dynamic Spotlights + Individual Tyndall Cones
     for (const sp of this.spotlights) {
-      sp.updateFrame(waterSurfaceY, elapsed, this.tyndallIntensity);
+      sp.updateFrame(waterSurfaceY, elapsed, this.tyndallIntensity, this.flowStrength);
     }
 
     // 3. Update Water Surface Mesh
@@ -989,8 +1005,7 @@ export class EnvironmentManager implements IEnvironmentModule {
     const D = this.spec.depth;
     const t = this.spec.glassThickness;
     const mountZ = cfg.mountZ ?? -D * 0.5 - t * 0.5;
-    const liftY = THREE.MathUtils.clamp(H * 0.24, 0.38, 1.15);
-    const inwardZ = mountZ < 0 ? Math.min(D * 0.16, 0.55) : -Math.min(D * 0.16, 0.55);
+    const { liftY, inwardZ } = computeSpotlightHeadOffset(this.spec, mountZ);
     const headX = cfg.mountX;
     const headY = H + liftY;
     const headZ = mountZ + inwardZ;
@@ -1018,8 +1033,7 @@ export class EnvironmentManager implements IEnvironmentModule {
     const D = this.spec.depth;
     const t = this.spec.glassThickness;
     const mountZ = cfg.mountZ ?? -D * 0.5 - t * 0.5;
-    const liftY = THREE.MathUtils.clamp(H * 0.24, 0.38, 1.15);
-    const inwardZ = mountZ < 0 ? Math.min(D * 0.16, 0.55) : -Math.min(D * 0.16, 0.55);
+    const { liftY, inwardZ } = computeSpotlightHeadOffset(this.spec, mountZ);
 
     const dx = cfg.targetX - cfg.mountX;
     const dz = cfg.targetZ - (mountZ + inwardZ);

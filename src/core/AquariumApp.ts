@@ -714,6 +714,14 @@ export class AquariumApp {
     flowStrength?: number;
   }): void {
     this.envModule?.setAtmosphere?.(opts);
+    const uiWithAtm = this.uiModule as (IUIModule & {
+      syncAtmosphere?: (atm: {
+        causticsIntensity?: number;
+        tyndallIntensity?: number;
+        flowStrength?: number;
+      }) => void;
+    }) | null;
+    uiWithAtm?.syncAtmosphere?.(opts);
   }
 
   public undo(): void {
@@ -759,6 +767,20 @@ export class AquariumApp {
     );
     this.uiModule?.syncMainLight?.(this.envModule.getMainLightConfig());
     this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
+    const ws = this.envModule.getWaterState();
+    (
+      this.uiModule as (IUIModule & {
+        syncAtmosphere?: (atm: {
+          causticsIntensity?: number;
+          tyndallIntensity?: number;
+          flowStrength?: number;
+        }) => void;
+      }) | null
+    )?.syncAtmosphere?.({
+      causticsIntensity: ws.causticsIntensity,
+      tyndallIntensity: ws.tyndallIntensity,
+      flowStrength: ws.flowStrength,
+    });
     this.syncUIFauna();
     this.uiModule?.showToast?.(
       this.getLanguage() === 'en'

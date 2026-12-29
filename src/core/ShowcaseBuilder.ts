@@ -660,26 +660,27 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     trimRange: [0.76, 1.0],
   });
 
-  // 5. Fill Crystal-Clear Water & Configure WRGB + Accent Spotlight
+  // 5. Fill Crystal-Clear Water & Configure WRGB + Angled Focal Accent Spotlight
   environment.setWaterFilled(true, true);
   environment.updateMainLight({
     enabled: true,
-    intensity: 1.45,
+    intensity: 1.42,
     colorTempK: 6800,
     colorHex: '#f6fbff',
   });
-  if (environment.getSpotlights().length === 0) {
-    environment.addSpotlight({
-      name: '主景暖阳射灯',
-      enabled: true,
-      mountX: -W * 0.22,
-      targetX: -W * 0.18,
-      targetZ: -D * 0.04,
-      coneAngleDeg: 34,
-      intensity: 1.65,
-      colorHex: '#fff1d6',
-    });
+  for (const existing of [...environment.getSpotlights()]) {
+    environment.removeSpotlight(existing.id);
   }
+  environment.addSpotlight({
+    name: '主景暖阳射灯',
+    enabled: true,
+    mountX: -W * 0.22,
+    targetX: -W * 0.02,
+    targetZ: D * 0.08,
+    coneAngleDeg: 32,
+    intensity: 2.1,
+    colorHex: '#ffefd0',
+  });
 
   // 6. Spawn Balanced Ecological Fauna Community (scaled to tank capacity)
   const fCatalog = fauna.getCatalog();

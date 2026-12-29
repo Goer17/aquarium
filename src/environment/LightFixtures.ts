@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import type { MainLightConfig, SpotlightConfig, TankSpec } from '../types/aquarium';
-import { createTyndallBeamMaterial, type TyndallBeamUniforms } from './WaterShaders';
+import {
+  createSpotlightRayBladesMaterial,
+  createSpotlightSurfacePatchMaterial,
+  createSpotlightVolumetricConeMaterial,
+  createTyndallBeamMaterial,
+  type SpotlightSurfacePatchUniforms,
+  type SpotlightVolumetricUniforms,
+  type TyndallBeamUniforms,
+} from './WaterShaders';
 
 /**
  * Converts Kelvin color temperature (3000K warm amber .. 10000K cool crisp daylight)
@@ -30,6 +38,87 @@ export function kelvinToColor(kelvin: number): THREE.Color {
     THREE.SRGBColorSpace
   );
   return col;
+}
+
+let cachedLensHaloTex: THREE.CanvasTexture | null = null;
+
+/**
+ * Creates a shared silky radial optical bloom corona texture for spotlight TIR lenses.
+ */
+function getSharedLensHaloTexture(): THREE.CanvasTexture {
+  if (cachedLensHaloTex) return cachedLensHaloTex;
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const half = size * 0.5;
+    const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+    grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+    grad.addColorStop(0.22, 'rgba(255, 252, 245, 0.72)');
+    grad.addColorStop(0.52, 'rgba(240, 248, 255, 0.22)');
+    grad.addColorStop(1.0, 'rgba(240, 248, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  cachedLensHaloTex = tex;
+  return tex;
+}
+
+/**
+ * Builds a gently bowed vertical sunbeam curtain ribbon (`width = 1, height = 1`)
+ * so overhead WRGB sunbeam curtains remain smoothly curved & readable from both
+ * front/45° views and grazing side views without hard flat-card edges.
+ */
+function createBowedSunbeamCurtainGeometry(bowDepth = 0.12): THREE.PlaneGeometry {
+  const geom = new THREE.PlaneGeometry(1.0, 1.0, 14, 1);
+  const pos = geom.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i); // [-0.5, +0.5]
+    const u = x + 0.5;
+    pos.setZ(i, Math.sin(u * Math.PI) * bowDepth);
+  }
+  pos.needsUpdate = true;
+  geom.computeVertexNormals();
+  return geom;
+}
+
+/**
+ * Builds 3 crossed internal axial god-ray striation blades (`0°, 60°, 120°` around +Z)
+ * tapering from `topHalfW` at the lens origin `(0, 0, 0)` (`vUv.y = 1`) out to
+ * `botHalfW` at `+Z = 1.0` (`vUv.y = 0`) so they fit 100% inside the unit spotlight cone.
+ */
+function createCrossedAxialBladesGeometry(
+  topHalfW = 0.048,
+  botHalfW = 0.92
+): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const angles = [0, Math.PI / 3, (2 * Math.PI) / 3];
+
+  for (const ang of angles) {
+    const c = Math.cos(ang);
+    const s = Math.sin(ang);
+
+    // 4 corners: topLeft (z=0, u=0, v=1), topRight (z=0, u=1, v=1),
+    //            botRight (z=1, u=1, v=0), botLeft (z=1, u=0, v=0)
+    const tl: [number, number, number] = [-topHalfW * c, -topHalfW * s, 0];
+    const tr: [number, number, number] = [topHalfW * c, topHalfW * s, 0];
+    const br: [number, number, number] = [botHalfW * c, botHalfW * s, 1.0];
+    const bl: [number, number, number] = [-botHalfW * c, -botHalfW * s, 1.0];
+
+    positions.push(...tl, ...bl, ...br, ...tl, ...br, ...tr);
+    uvs.push(0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 1);
+  }
+
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geom.computeVertexNormals();
+  return geom;
 }
 
 /**
@@ -64,7 +153,6 @@ export class MainWRGBFixture {
     this.tyndallGroup.name = 'MainTyndallCurtains';
     this.group.add(this.tyndallGroup);
 
-    // Hardware PBR materials
     this.aluminumMat = new THREE.MeshStandardMaterial({
       color: 0x262a31,
       roughness: 0.34,
@@ -98,7 +186,6 @@ export class MainWRGBFixture {
       metalness: 0.0,
     });
 
-    // Subtle W-R-G-B LED emitter accent rows (polygonOffset prevents far-distance Z-fighting)
     this.diodeMats = [0xff5e7e, 0x6dff9e, 0x5cc8ff].map(
       (hex) =>
         new THREE.MeshBasicMaterial({
@@ -119,7 +206,6 @@ export class MainWRGBFixture {
     this.group.add(this.directionalLight);
     this.group.add(this.directionalLight.target);
 
-    // Soft ambient bounce fill proportional to WRGB fixture so undersides aren't pitch black
     this.fillLight = new THREE.HemisphereLight(0xdff4ff, 0x24322c, 0.55);
     this.group.add(this.fillLight);
 
@@ -134,7 +220,6 @@ export class MainWRGBFixture {
     const barY = H + suspH;
     const eps = 0.002;
 
-    // Scale LED bar proportionally to tank dimensions
     const barWidth = Math.max(1.05, W * 0.9);
     const barDepth = THREE.MathUtils.clamp(D * 0.34, 0.4, 1.55);
     const barThick = THREE.MathUtils.clamp(W * 0.014 + 0.042, 0.052, 0.14);
@@ -152,7 +237,6 @@ export class MainWRGBFixture {
     bodyMesh.raycast = () => {};
     housingGroup.add(bodyMesh);
 
-    // Longitudinal heatsink fins on top face
     const finCount = 7;
     const finH = barThick * 0.28;
     const finThick = Math.max(0.008, barDepth * 0.032);
@@ -167,7 +251,6 @@ export class MainWRGBFixture {
       housingGroup.add(fin);
     }
 
-    // Glowing underside WRGB diffuser panel (generous clearance below housing underside)
     const diffuser = new THREE.Mesh(
       new THREE.PlaneGeometry(barWidth * 0.94, barDepth * 0.82),
       this.diffuserMat
@@ -177,7 +260,6 @@ export class MainWRGBFixture {
     diffuser.raycast = () => {};
     housingGroup.add(diffuser);
 
-    // Crisp WRGB micro-LED strip lines cleanly separated below the diffuser
     for (let r = 0; r < 3; r++) {
       const rz = (r - 1) * barDepth * 0.23;
       const strip = new THREE.Mesh(
@@ -198,18 +280,15 @@ export class MainWRGBFixture {
     const jawThick = Math.max(0.014, t * 0.34);
     const topPlateH = Math.max(0.016, t * 0.32);
     const outerJawH = Math.max(0.11, Math.min(0.22, H * 0.075));
-    // Inner lip stays strictly above maxWaterY (0.88 * H + wave meniscus) on all tank presets!
     const innerLipH = Math.max(0.045, Math.min(0.11, H * 0.065));
     const clampD = barDepth * 0.76;
 
     for (const sideSign of [-1, 1]) {
-      // Side glass slab occupies X in [W/2 + eps, W/2 + t + eps] (multiplied by sideSign)
       const innerGlassX = sideSign * (W * 0.5 + eps);
       const centerGlassX = sideSign * (W * 0.5 + t * 0.5 + eps);
       const outerGlassX = sideSign * (W * 0.5 + t + eps);
       const barEndX = sideSign * (barWidth * 0.5);
 
-      // U-Saddle Top Bridge resting cleanly on top of side glass rim (y = H)
       const saddleSpanX = t + jawThick * 2 + 0.004;
       const topBridge = new THREE.Mesh(
         new THREE.BoxGeometry(saddleSpanX, topPlateH, clampD),
@@ -220,7 +299,6 @@ export class MainWRGBFixture {
       topBridge.raycast = () => {};
       this.hardwareGroup.add(topBridge);
 
-      // Outer Acrylic Jaw (outside outerGlassX)
       const outerJawX = outerGlassX + sideSign * (jawThick * 0.5 + 0.0015);
       const outerJaw = new THREE.Mesh(
         new THREE.BoxGeometry(jawThick, outerJawH, clampD),
@@ -231,7 +309,6 @@ export class MainWRGBFixture {
       outerJaw.raycast = () => {};
       this.hardwareGroup.add(outerJaw);
 
-      // Slim Inner Acrylic Lip (inside innerGlassX, well above water surface)
       const innerJawX = innerGlassX - sideSign * (jawThick * 0.45 + 0.0015);
       const innerJaw = new THREE.Mesh(
         new THREE.BoxGeometry(jawThick * 0.9, innerLipH, clampD),
@@ -242,7 +319,6 @@ export class MainWRGBFixture {
       innerJaw.raycast = () => {};
       this.hardwareGroup.add(innerJaw);
 
-      // Two brushed stainless thumbscrews on the outer jaw
       for (const zOff of standZOffsets) {
         const screwLen = jawThick * 1.35;
         const screw = new THREE.Mesh(
@@ -259,7 +335,6 @@ export class MainWRGBFixture {
         this.hardwareGroup.add(screw);
       }
 
-      // Pair of continuous bent stainless-steel L-arch suspension rods + housing end-collars
       const baseTopY = H + topPlateH + 0.001;
       const horizSpan = Math.abs(centerGlassX - barEndX);
       const bendR = Math.min(suspH * 0.32, Math.max(0.025, horizSpan * 0.55), 0.14);
@@ -289,7 +364,6 @@ export class MainWRGBFixture {
         legTube.raycast = () => {};
         this.hardwareGroup.add(legTube);
 
-        // Machined stainless mounting collar where rod enters LED housing side
         const collar = new THREE.Mesh(
           new THREE.CylinderGeometry(rodRadius * 1.45, rodRadius * 1.45, 0.018, 12),
           this.steelMat
@@ -352,32 +426,33 @@ export class MainWRGBFixture {
     cam.far = Math.max(cam.near + 1.0, maxLZ + 0.6);
     cam.updateProjectionMatrix();
 
-    // 4. Build Underwater Volumetric Tyndall Light Shafts/Curtains beneath the WRGB bar
+    // 4. Layered Underwater Volumetric Sunbeam Curtains beneath the WRGB LED bar
     this.tyndallUniformsList = [];
-    const curtainConfigs = [
-      { z: 0, tiltX: 0.04, widthScale: 0.88, botD: D * 0.8, freq: 5.2, weight: 1.0 },
-      { z: -D * 0.16, tiltX: 0.08, widthScale: 0.82, botD: D * 0.56, freq: 6.8, weight: 0.75 },
-      { z: D * 0.15, tiltX: -0.05, widthScale: 0.82, botD: D * 0.56, freq: 4.3, weight: 0.75 },
+    const curtainSpecs = [
+      { zFrac: -0.26, tiltX: 0.055, tiltZ: -0.04, widthFrac: 0.88, bow: 0.14, freq: 4.4, weight: 0.85 },
+      { zFrac: -0.10, tiltX: 0.045, tiltZ: 0.035, widthFrac: 0.92, bow: -0.12, freq: 5.3, weight: 1.0 },
+      { zFrac: 0.06, tiltX: 0.05, tiltZ: -0.045, widthFrac: 0.92, bow: 0.13, freq: 4.8, weight: 1.0 },
+      { zFrac: 0.22, tiltX: 0.04, tiltZ: 0.03, widthFrac: 0.86, bow: -0.11, freq: 6.1, weight: 0.78 },
     ];
 
-    for (const cc of curtainConfigs) {
-      const coneGeom = new THREE.CylinderGeometry(0.48, 0.76, H * 0.96, 20, 1, true);
-      const { material, uniforms } = createTyndallBeamMaterial(new THREE.Color(0xeafaff), cc.freq);
+    for (const cs of curtainSpecs) {
+      const curtainGeom = createBowedSunbeamCurtainGeometry(cs.bow * Math.min(2.5, D * 0.45));
+      const { material, uniforms } = createTyndallBeamMaterial(new THREE.Color(0xeafaff), cs.freq);
       uniforms.uHalfW.value = W * 0.5;
       uniforms.uHalfD.value = D * 0.5;
       this.tyndallUniformsList.push(uniforms);
 
-      const mesh = new THREE.Mesh(coneGeom, material);
-      mesh.position.set(0, H * 0.49, cc.z);
-      mesh.rotation.x = cc.tiltX;
-      mesh.scale.set(W * cc.widthScale, 1.0, cc.botD);
-      mesh.userData.weight = cc.weight;
+      const mesh = new THREE.Mesh(curtainGeom, material);
+      mesh.position.set(0, H * 0.48, D * cs.zFrac);
+      mesh.rotation.set(cs.tiltX, 0, cs.tiltZ);
+      mesh.scale.set(W * cs.widthFrac, H * 0.96, 1.0);
+      mesh.userData.weight = cs.weight;
       mesh.renderOrder = 25;
       mesh.raycast = () => {};
       this.tyndallGroup.add(mesh);
     }
 
-    this.applyLightState(spec, config, new THREE.Color(config.colorHex), 0, 0, 1.0);
+    this.applyLightState(spec, config, new THREE.Color(config.colorHex), 0, 0, 1.0, 1.0);
   }
 
   public applyLightState(
@@ -386,7 +461,8 @@ export class MainWRGBFixture {
     effectiveColor: THREE.Color,
     waterSurfaceY: number,
     elapsed: number,
-    tyndallIntensity: number
+    tyndallIntensity: number,
+    flowStrength = 1.0
   ): void {
     const active = config.enabled && config.intensity > 0.001;
     const brightness = active ? config.intensity : 0;
@@ -413,8 +489,8 @@ export class MainWRGBFixture {
     }
 
     const baseTyndallAlpha =
-      active && waterSurfaceY > 0.08
-        ? THREE.MathUtils.clamp(brightness * 0.075 * tyndallIntensity, 0, 0.22)
+      active && waterSurfaceY > 0.08 && tyndallIntensity > 0.005
+        ? THREE.MathUtils.clamp(brightness * 0.082 * tyndallIntensity, 0, 0.26)
         : 0;
 
     this.tyndallGroup.visible = baseTyndallAlpha > 0.001;
@@ -423,6 +499,7 @@ export class MainWRGBFixture {
       if (!u) return;
       const weight = (child.userData.weight as number) || 1.0;
       u.uTime.value = elapsed;
+      u.uFlowStrength.value = flowStrength;
       u.uColor.value.copy(effectiveColor);
       u.uWaterSurfaceY.value = waterSurfaceY;
       u.uIntensity.value = baseTyndallAlpha * weight;
@@ -461,18 +538,42 @@ const BASE_HEAD_RADIUS = 0.082;
 const BASE_YOKE_RADIUS = BASE_HEAD_RADIUS * 1.24;
 
 /**
+ * Shared gooseneck forward-reach helper so EnvironmentManager angle<->target math
+ * matches SpotlightInstance3D's 3D lamp head coordinates 1:1.
+ */
+export function computeSpotlightHeadOffset(spec: TankSpec, mountZ: number): {
+  liftY: number;
+  inwardZ: number;
+} {
+  const liftY = THREE.MathUtils.clamp(spec.height * 0.25, 0.36, 1.15);
+  // Generous Kessil-style forward arch over the open focal midground water column
+  const reach = Math.min(spec.depth * 0.24, 0.86);
+  const inwardZ = mountZ <= 0 ? reach : -reach;
+  return { liftY, inwardZ };
+}
+
+/**
  * Single Clip-on 3D Mini Gooseneck / Gimbal Aquascape Spotlight instance:
- * - U-saddle rim clip straddling glass rim + curved anodized gooseneck connecting
- *   seamlessly into the top swivel ball joint of an articulated U-yoke + glowing TIR lens
- * - Proportional hardware scaling for nano (15/30) through flagship (160) tanks
- * - THREE.SpotLight + matching water-clipped 3D Volumetric Tyndall Light Cone
+ * - U-saddle rim clip + curved gooseneck + articulated U-yoke & glowing TIR lens
+ * - Calibrated physical THREE.SpotLight producing a vivid focal illumination pool
+ * - 4-part Volumetric Tyndall God-Ray Assembly:
+ *   1) Camera-facing optical lens corona halo sprite
+ *   2) Outer penumbra volumetric cone (above-water air mist + underwater Tyndall scatter)
+ *   3) Nested inner hot-core volumetric cone
+ *   4) 3 crossed internal axial god-ray striation blades (0°, 60°, 120°) + water-surface entry shimmer patch
  */
 export class SpotlightInstance3D {
   public config: SpotlightConfig;
   public readonly group: THREE.Group;
   public readonly spotLight: THREE.SpotLight;
   public readonly headWorldPos = new THREE.Vector3();
+  public readonly lensWorldPos = new THREE.Vector3();
   public readonly targetWorldPos = new THREE.Vector3();
+  public readonly aimDir = new THREE.Vector3(0, -1, 0);
+
+  private currentSpec: TankSpec;
+  private currentSpotScale = 1.0;
+  private currentHalfAngleRad = Math.PI / 10;
 
   private clampGroup: THREE.Group;
   private gimbalHeadGroup: THREE.Group;
@@ -480,12 +581,29 @@ export class SpotlightInstance3D {
   private bodyMat: THREE.MeshStandardMaterial;
   private metalAccentMat: THREE.MeshStandardMaterial;
 
-  private coneMesh: THREE.Mesh;
-  private coneGeom: THREE.CylinderGeometry;
-  private coneUniforms: TyndallBeamUniforms;
+  // 4-part Volumetric Beam Assembly
+  private lensHaloSprite: THREE.Sprite;
+  private lensHaloMat: THREE.SpriteMaterial;
+
+  private beamRigGroup: THREE.Group;
+  private outerConeGeom: THREE.CylinderGeometry;
+  private innerConeGeom: THREE.CylinderGeometry;
+  private bladesGeom: THREE.BufferGeometry;
+
+  private outerConeMesh: THREE.Mesh;
+  private innerConeMesh: THREE.Mesh;
+  private rayBladesMesh: THREE.Mesh;
+  private outerUniforms: SpotlightVolumetricUniforms;
+  private innerUniforms: SpotlightVolumetricUniforms;
+  private bladesMat: THREE.ShaderMaterial;
+
+  private surfacePatchMesh: THREE.Mesh;
+  private surfacePatchGeom: THREE.PlaneGeometry;
+  private surfacePatchUniforms: SpotlightSurfacePatchUniforms;
 
   constructor(config: SpotlightConfig, spec: TankSpec, castShadow: boolean) {
     this.config = { ...config };
+    this.currentSpec = { ...spec };
     this.group = new THREE.Group();
     this.group.name = `Spotlight_${config.id}`;
 
@@ -504,9 +622,9 @@ export class SpotlightInstance3D {
     this.lensMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
       emissive: new THREE.Color(config.colorHex),
-      emissiveIntensity: 2.0,
-      roughness: 0.15,
-      metalness: 0.1,
+      emissiveIntensity: 2.4,
+      roughness: 0.12,
+      metalness: 0.08,
     });
 
     // 1. Rim U-Saddle Clamp + Gooseneck tube
@@ -518,14 +636,14 @@ export class SpotlightInstance3D {
     this.buildGimbalHeadGeometry();
     this.group.add(this.gimbalHeadGroup);
 
-    // 3. Three.js SpotLight
+    // 3. Calibrated THREE.SpotLight (vivid focal pool across full tank throw)
     this.spotLight = new THREE.SpotLight(
       new THREE.Color(config.colorHex),
-      config.intensity * 3.2,
+      config.intensity * 14.0,
       0,
-      THREE.MathUtils.degToRad(THREE.MathUtils.clamp(config.coneAngleDeg * 0.5, 6, 50)),
-      0.58,
-      1.15
+      THREE.MathUtils.degToRad(THREE.MathUtils.clamp(config.coneAngleDeg * 0.5, 6, 52)),
+      0.52,
+      0.85
     );
     this.spotLight.castShadow = castShadow;
     if (castShadow) {
@@ -536,21 +654,68 @@ export class SpotlightInstance3D {
     this.group.add(this.spotLight);
     this.group.add(this.spotLight.target);
 
-    // 4. Matching Volumetric Tyndall Light Cone
-    this.coneGeom = new THREE.CylinderGeometry(0.055, 1.0, 1.0, 20, 1, true);
-    this.coneGeom.translate(0, -0.5, 0);
-    this.coneGeom.rotateX(-Math.PI * 0.5);
+    // 4A. Optical TIR Lens Bloom Corona Sprite
+    this.lensHaloMat = new THREE.SpriteMaterial({
+      map: getSharedLensHaloTexture(),
+      color: new THREE.Color(config.colorHex),
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.lensHaloSprite = new THREE.Sprite(this.lensHaloMat);
+    this.lensHaloSprite.name = `SpotlightLensHalo_${config.id}`;
+    this.lensHaloSprite.renderOrder = 29;
+    this.lensHaloSprite.raycast = () => {};
+    this.group.add(this.lensHaloSprite);
 
-    const { material, uniforms } = createTyndallBeamMaterial(
-      new THREE.Color(config.colorHex),
-      6.4
-    );
-    this.coneUniforms = uniforms;
-    this.coneMesh = new THREE.Mesh(this.coneGeom, material);
-    this.coneMesh.name = `SpotlightTyndallCone_${config.id}`;
-    this.coneMesh.renderOrder = 26;
-    this.coneMesh.raycast = () => {};
-    this.group.add(this.coneMesh);
+    // 4B. Oriented Volumetric Beam Rig (Outer Penumbra Cone + Inner Hot Core + 3 Crossed Ray Blades)
+    this.beamRigGroup = new THREE.Group();
+    this.beamRigGroup.name = `SpotlightVolumetricRig_${config.id}`;
+    this.group.add(this.beamRigGroup);
+
+    this.outerConeGeom = new THREE.CylinderGeometry(0.055, 1.0, 1.0, 24, 1, true);
+    this.outerConeGeom.translate(0, -0.5, 0);
+    this.outerConeGeom.rotateX(-Math.PI * 0.5);
+
+    this.innerConeGeom = new THREE.CylinderGeometry(0.032, 0.54, 1.0, 20, 1, true);
+    this.innerConeGeom.translate(0, -0.5, 0);
+    this.innerConeGeom.rotateX(-Math.PI * 0.5);
+
+    this.bladesGeom = createCrossedAxialBladesGeometry(0.045, 0.92);
+
+    const initCol = new THREE.Color(config.colorHex);
+    const outer = createSpotlightVolumetricConeMaterial(initCol, 0.68);
+    this.outerUniforms = outer.uniforms;
+    this.outerConeMesh = new THREE.Mesh(this.outerConeGeom, outer.material);
+    this.outerConeMesh.renderOrder = 26;
+    this.outerConeMesh.raycast = () => {};
+    this.beamRigGroup.add(this.outerConeMesh);
+
+    const inner = createSpotlightVolumetricConeMaterial(initCol, 1.05);
+    this.innerUniforms = inner.uniforms;
+    this.innerConeMesh = new THREE.Mesh(this.innerConeGeom, inner.material);
+    this.innerConeMesh.renderOrder = 27;
+    this.innerConeMesh.raycast = () => {};
+    this.beamRigGroup.add(this.innerConeMesh);
+
+    this.bladesMat = createSpotlightRayBladesMaterial(this.innerUniforms);
+    this.rayBladesMesh = new THREE.Mesh(this.bladesGeom, this.bladesMat);
+    this.rayBladesMesh.renderOrder = 28;
+    this.rayBladesMesh.raycast = () => {};
+    this.beamRigGroup.add(this.rayBladesMesh);
+
+    // 4C. Water-Surface Caustic Entry Hotspot Patch
+    this.surfacePatchGeom = new THREE.PlaneGeometry(2.0, 2.0);
+    this.surfacePatchGeom.rotateX(-Math.PI * 0.5);
+    const patch = createSpotlightSurfacePatchMaterial(initCol);
+    this.surfacePatchUniforms = patch.uniforms;
+    this.surfacePatchMesh = new THREE.Mesh(this.surfacePatchGeom, patch.material);
+    this.surfacePatchMesh.name = `SpotlightWaterEntryPatch_${config.id}`;
+    this.surfacePatchMesh.renderOrder = 24;
+    this.surfacePatchMesh.visible = false;
+    this.surfacePatchMesh.raycast = () => {};
+    this.group.add(this.surfacePatchMesh);
 
     this.syncGeometryAndLight(spec);
   }
@@ -566,15 +731,15 @@ export class SpotlightInstance3D {
   }
 
   public syncGeometryAndLight(spec: TankSpec): void {
+    this.currentSpec = { ...spec };
     const { width: W, height: H, depth: D, glassThickness: t } = spec;
     const halfW = W * 0.5;
     const halfD = D * 0.5;
     const eps = 0.002;
 
-    // Scale spotlight hardware proportionally so 15/30 nano tanks stay sleek & balanced
     const spotScale = THREE.MathUtils.clamp(Math.min(W, H) * 0.27, 0.46, 1.04);
+    this.currentSpotScale = spotScale;
 
-    // Clamp mountX onto tank rim width safely clear of side corner joints
     const rimMargin = Math.min(halfW * 0.35, Math.max(0.09, t * 1.8));
     const mountX = THREE.MathUtils.clamp(this.config.mountX, -halfW + rimMargin, halfW - rimMargin);
     const defaultBackRimZ = -halfD - t * 0.5 - eps;
@@ -583,19 +748,18 @@ export class SpotlightInstance3D {
         ? THREE.MathUtils.clamp(this.config.mountZ, -halfD - t - eps, halfD + t + eps)
         : defaultBackRimZ;
 
-    // Gooseneck arches upward & slightly inward over the water cavity
-    const liftY = THREE.MathUtils.clamp(H * 0.24, 0.34, 1.12);
-    const inwardZ = mountZ <= 0 ? Math.min(D * 0.16, 0.52) : -Math.min(D * 0.16, 0.52);
+    const { liftY, inwardZ } = computeSpotlightHeadOffset(spec, mountZ);
     this.headWorldPos.set(mountX, H + liftY, mountZ + inwardZ);
 
-    // Resolve target world position onto floor/mid-depth
     const targetY = H * 0.12;
-    const tx = THREE.MathUtils.clamp(this.config.targetX, -halfW * 1.1, halfW * 1.1);
-    const tz = THREE.MathUtils.clamp(this.config.targetZ, -halfD * 1.1, halfD * 1.1);
+    let tx = THREE.MathUtils.clamp(this.config.targetX, -halfW * 1.1, halfW * 1.1);
+    let tz = THREE.MathUtils.clamp(this.config.targetZ, -halfD * 1.1, halfD * 1.1);
+    if (Math.hypot(tx - this.headWorldPos.x, tz - this.headWorldPos.z) < 0.002) {
+      tz += 0.002;
+    }
     this.targetWorldPos.set(tx, targetY, tz);
 
-    // Position, scale & aim 3D gimbal spotlight head FIRST so we can read exact world
-    // coordinates of its top U-yoke swivel socket for a seamless zero-pierce gooseneck join!
+    // Position, scale & aim 3D gimbal spotlight head
     this.gimbalHeadGroup.position.copy(this.headWorldPos);
     this.gimbalHeadGroup.scale.setScalar(spotScale);
     this.gimbalHeadGroup.up.set(0, 1, 0);
@@ -618,23 +782,28 @@ export class SpotlightInstance3D {
       mountZ <= 0 ? -1 : 1
     );
 
-    // Configure THREE.SpotLight originating from optical lens face
+    // Compute exact TIR optical lens origin & normalized aim vector
     const lensOffset = 0.088 * spotScale;
-    const aimDir = new THREE.Vector3().subVectors(this.targetWorldPos, this.headWorldPos).normalize();
-    const lensWorldPos = this.headWorldPos.clone().addScaledVector(aimDir, lensOffset);
+    this.aimDir.subVectors(this.targetWorldPos, this.headWorldPos).normalize();
+    this.lensWorldPos.copy(this.headWorldPos).addScaledVector(this.aimDir, lensOffset);
 
     const col = new THREE.Color(this.config.colorHex || '#fff4e0');
     const halfAngleRad = THREE.MathUtils.degToRad(
       THREE.MathUtils.clamp(this.config.coneAngleDeg * 0.5, 6, 52)
     );
+    this.currentHalfAngleRad = halfAngleRad;
     const active = this.config.enabled && this.config.intensity > 0.001;
 
+    // Calibrated physical THREE.SpotLight output across nano (15) to flagship (160) throws
+    const throwRef = Math.max(2.6, Math.hypot(H * 1.15, D * 0.55));
     this.spotLight.visible = active;
     this.spotLight.color.copy(col);
-    this.spotLight.intensity = active ? this.config.intensity * 4.2 : 0;
+    this.spotLight.decay = 0.85;
+    this.spotLight.penumbra = 0.52;
+    this.spotLight.intensity = active ? this.config.intensity * (10.5 + throwRef * 0.9) : 0;
     this.spotLight.angle = halfAngleRad;
-    this.spotLight.distance = Math.max(W, H, D) * 3.2;
-    this.spotLight.position.copy(lensWorldPos);
+    this.spotLight.distance = Math.max(W, H, D) * 3.8;
+    this.spotLight.position.copy(this.lensWorldPos);
     this.spotLight.target.position.copy(this.targetWorldPos);
 
     if (this.spotLight.castShadow) {
@@ -643,46 +812,132 @@ export class SpotlightInstance3D {
       this.spotLight.shadow.camera.updateProjectionMatrix();
     }
 
-    // Lens emissive feedback
+    // Lens emissive & camera-facing optical corona sprite
     this.lensMat.color.copy(active ? col : new THREE.Color(0x22262c));
     this.lensMat.emissive.copy(active ? col : new THREE.Color(0x000000));
-    this.lensMat.emissiveIntensity = active ? 1.2 + this.config.intensity * 0.9 : 0;
+    this.lensMat.emissiveIntensity = active ? 1.6 + this.config.intensity * 1.1 : 0;
 
-    // Aim & scale volumetric Tyndall cone from lens face through target to tank floor
-    const beamVec = new THREE.Vector3().subVectors(this.targetWorldPos, lensWorldPos);
-    const distToTarget = Math.max(0.25, beamVec.length());
-    const fullConeLen = distToTarget * 1.45;
+    this.lensHaloSprite.visible = active;
+    if (active) {
+      this.lensHaloSprite.position
+        .copy(this.lensWorldPos)
+        .addScaledVector(this.aimDir, 0.015 * spotScale);
+      const haloSize =
+        spotScale * (0.28 + 0.13 * Math.min(this.config.intensity, 3.5));
+      this.lensHaloSprite.scale.set(haloSize, haloSize, 1);
+      this.lensHaloMat.color.copy(col).lerp(new THREE.Color(0xffffff), 0.38);
+      this.lensHaloMat.opacity = THREE.MathUtils.clamp(
+        0.44 + this.config.intensity * 0.2,
+        0,
+        0.92
+      );
+    }
+
+    // Aim & scale volumetric Tyndall rig from lens face all the way through tank bottom
+    const distToTarget = Math.max(0.25, this.lensWorldPos.distanceTo(this.targetWorldPos));
+    const fullConeLen = distToTarget * 1.55 + H * 0.35;
     const endRadius = Math.tan(halfAngleRad) * fullConeLen;
 
-    this.coneMesh.position.copy(lensWorldPos);
-    this.coneMesh.lookAt(this.targetWorldPos);
-    this.coneMesh.scale.set(endRadius, endRadius, fullConeLen);
+    this.beamRigGroup.position.copy(this.lensWorldPos);
+    this.beamRigGroup.lookAt(this.targetWorldPos);
+    this.beamRigGroup.scale.set(endRadius, endRadius, fullConeLen);
 
-    this.coneUniforms.uHalfW.value = halfW;
-    this.coneUniforms.uHalfD.value = halfD;
-    this.coneUniforms.uColor.value.copy(col);
+    for (const u of [this.outerUniforms, this.innerUniforms]) {
+      u.uHalfW.value = halfW;
+      u.uHalfD.value = halfD;
+      u.uTankHeight.value = H;
+      u.uColor.value.copy(col);
+      u.uLensPos.value.copy(this.lensWorldPos);
+    }
+
+    this.surfacePatchUniforms.uHalfW.value = halfW;
+    this.surfacePatchUniforms.uHalfD.value = halfD;
+    this.surfacePatchUniforms.uColor.value.copy(col);
   }
 
-  public updateFrame(waterSurfaceY: number, elapsed: number, tyndallIntensity: number): void {
-    const active =
-      this.config.enabled &&
-      this.config.intensity > 0.001 &&
-      waterSurfaceY > 0.08 &&
-      tyndallIntensity > 0.005;
+  public updateFrame(
+    waterSurfaceY: number,
+    elapsed: number,
+    tyndallIntensity: number,
+    flowStrength = 1.0
+  ): void {
+    const lightEnabled = this.config.enabled && this.config.intensity > 0.001;
+    this.lensHaloSprite.visible = lightEnabled;
 
-    this.coneMesh.visible = active;
-    if (!active) {
-      this.coneUniforms.uIntensity.value = 0;
+    if (!lightEnabled || tyndallIntensity <= 0.005) {
+      this.beamRigGroup.visible = false;
+      this.surfacePatchMesh.visible = false;
+      this.outerUniforms.uAirIntensity.value = 0;
+      this.outerUniforms.uWaterIntensity.value = 0;
+      this.innerUniforms.uAirIntensity.value = 0;
+      this.innerUniforms.uWaterIntensity.value = 0;
+      this.surfacePatchUniforms.uIntensity.value = 0;
       return;
     }
 
-    this.coneUniforms.uTime.value = elapsed;
-    this.coneUniforms.uWaterSurfaceY.value = waterSurfaceY;
-    this.coneUniforms.uIntensity.value = THREE.MathUtils.clamp(
-      this.config.intensity * 0.13 * tyndallIntensity,
+    // Subtle classy optical air-haze cone right below the hot TIR lens (even when tank is dry!)
+    const airStrength = THREE.MathUtils.clamp(
+      (0.055 + this.config.intensity * 0.042) * Math.min(1.4, tyndallIntensity),
       0,
-      0.34
+      0.22
     );
+
+    // Rich unmistakable underwater Tyndall volumetric god-ray intensity when water is filled
+    const hasWater = waterSurfaceY > 0.06;
+    const waterStrength = hasWater
+      ? THREE.MathUtils.clamp(
+          (0.075 + this.config.intensity * 0.115) * tyndallIntensity,
+          0,
+          0.46
+        )
+      : 0;
+
+    this.beamRigGroup.visible = airStrength > 0.002 || waterStrength > 0.002;
+
+    for (const u of [this.outerUniforms, this.innerUniforms]) {
+      u.uTime.value = elapsed;
+      u.uFlowStrength.value = flowStrength;
+      u.uWaterSurfaceY.value = waterSurfaceY;
+      u.uAirIntensity.value = airStrength;
+      u.uWaterIntensity.value = waterStrength;
+    }
+
+    // Position shimmering water-surface entry hotspot right where central ray pierces waterSurfaceY
+    if (hasWater && this.aimDir.y < -0.05 && this.lensWorldPos.y > waterSurfaceY) {
+      const tHit = (waterSurfaceY - this.lensWorldPos.y) / this.aimDir.y;
+      const hitX = this.lensWorldPos.x + this.aimDir.x * tHit;
+      const hitZ = this.lensWorldPos.z + this.aimDir.z * tHit;
+      const halfW = this.currentSpec.width * 0.5;
+      const halfD = this.currentSpec.depth * 0.5;
+
+      if (Math.abs(hitX) <= halfW + 0.4 && Math.abs(hitZ) <= halfD + 0.4) {
+        const radiusAtWater = Math.max(
+          0.12 * this.currentSpotScale,
+          Math.tan(this.currentHalfAngleRad) * tHit
+        );
+        // Elongate slightly along horizontal projection for oblique tilt angles
+        const cosTilt = Math.max(0.38, -this.aimDir.y);
+        const majorRadius = radiusAtWater / cosTilt;
+
+        this.surfacePatchMesh.visible = true;
+        this.surfacePatchMesh.position.set(hitX, waterSurfaceY + 0.011, hitZ);
+        const yaw = Math.atan2(this.aimDir.x, this.aimDir.z);
+        this.surfacePatchMesh.rotation.set(0, yaw, 0);
+        this.surfacePatchMesh.scale.set(radiusAtWater * 1.12, 1, majorRadius * 1.12);
+
+        this.surfacePatchUniforms.uTime.value = elapsed;
+        this.surfacePatchUniforms.uFlowStrength.value = flowStrength;
+        this.surfacePatchUniforms.uIntensity.value = THREE.MathUtils.clamp(
+          waterStrength * 0.85,
+          0,
+          0.42
+        );
+      } else {
+        this.surfacePatchMesh.visible = false;
+      }
+    } else {
+      this.surfacePatchMesh.visible = false;
+    }
   }
 
   public dispose(): void {
@@ -692,17 +947,28 @@ export class SpotlightInstance3D {
     this.gimbalHeadGroup.traverse((obj) => {
       if (obj instanceof THREE.Mesh && obj.geometry) obj.geometry.dispose();
     });
-    this.coneGeom.dispose();
-    if (this.coneMesh.material instanceof THREE.Material) {
-      this.coneMesh.material.dispose();
+    this.outerConeGeom.dispose();
+    this.innerConeGeom.dispose();
+    this.bladesGeom.dispose();
+    this.surfacePatchGeom.dispose();
+
+    if (this.outerConeMesh.material instanceof THREE.Material) {
+      this.outerConeMesh.material.dispose();
     }
+    if (this.innerConeMesh.material instanceof THREE.Material) {
+      this.innerConeMesh.material.dispose();
+    }
+    this.bladesMat.dispose();
+    if (this.surfacePatchMesh.material instanceof THREE.Material) {
+      this.surfacePatchMesh.material.dispose();
+    }
+    this.lensHaloMat.dispose();
     this.bodyMat.dispose();
     this.metalAccentMat.dispose();
     this.lensMat.dispose();
   }
 
   private buildGimbalHeadGeometry(): void {
-    // Cylindrical Kessil-style anodized spotlight head oriented along +Z (for lookAt)
     const headRadius = BASE_HEAD_RADIUS;
     const headLen = 0.165;
 
@@ -714,7 +980,6 @@ export class SpotlightInstance3D {
     barrel.raycast = () => {};
     this.gimbalHeadGroup.add(barrel);
 
-    // Rear endcap bevel disc (-Z)
     const rearCap = new THREE.Mesh(
       new THREE.CylinderGeometry(headRadius * 0.72, headRadius * 0.88, 0.018, 18),
       this.bodyMat
@@ -724,7 +989,6 @@ export class SpotlightInstance3D {
     rearCap.raycast = () => {};
     this.gimbalHeadGroup.add(rearCap);
 
-    // Radial heatsink cooling rings
     for (let i = 0; i < 3; i++) {
       const ring = new THREE.Mesh(
         new THREE.CylinderGeometry(headRadius * 1.07, headRadius * 1.07, 0.013, 18),
@@ -736,7 +1000,6 @@ export class SpotlightInstance3D {
       this.gimbalHeadGroup.add(ring);
     }
 
-    // U-shaped gimbal yoke bracket arching OVER +Y in XY plane (0..PI) gripping barrel sides
     const yoke = new THREE.Mesh(
       new THREE.TorusGeometry(BASE_YOKE_RADIUS, 0.013, 8, 16, Math.PI),
       this.bodyMat
@@ -744,7 +1007,6 @@ export class SpotlightInstance3D {
     yoke.raycast = () => {};
     this.gimbalHeadGroup.add(yoke);
 
-    // Left & right metallic trunnion pivot pins connecting U-yoke ends into barrel sides
     const pinSpan = BASE_YOKE_RADIUS * 2.04;
     const trunnionPin = new THREE.Mesh(
       new THREE.CylinderGeometry(0.015, 0.015, pinSpan, 10),
@@ -754,7 +1016,6 @@ export class SpotlightInstance3D {
     trunnionPin.raycast = () => {};
     this.gimbalHeadGroup.add(trunnionPin);
 
-    // Top machined swivel ball-joint socket at apex of U-yoke (0, BASE_YOKE_RADIUS + 0.02, 0)
     const swivelStem = new THREE.Mesh(
       new THREE.CylinderGeometry(0.016, 0.02, 0.026, 10),
       this.metalAccentMat
@@ -771,7 +1032,6 @@ export class SpotlightInstance3D {
     swivelBall.raycast = () => {};
     this.gimbalHeadGroup.add(swivelBall);
 
-    // Front glowing TIR optical lens (+Z end, generous offset to prevent Z-fighting)
     const lens = new THREE.Mesh(new THREE.CircleGeometry(headRadius * 0.82, 18), this.lensMat);
     lens.position.z = headLen * 0.5 + 0.003;
     lens.raycast = () => {};
@@ -792,7 +1052,6 @@ export class SpotlightInstance3D {
     });
     this.clampGroup.clear();
 
-    // U-Saddle Rim Clip straddling the glass rim cleanly (zero intersection through glass/water)
     const clipW = Math.max(0.075, 0.125 * spotScale);
     const jawThick = Math.max(0.014, glassThickness * 0.35);
     const topBridgeH = Math.max(0.018, 0.024 * spotScale);
@@ -826,7 +1085,6 @@ export class SpotlightInstance3D {
     innerJaw.raycast = () => {};
     this.clampGroup.add(innerJaw);
 
-    // Metallic clamping thumbscrew on the outside jaw
     const screwLen = jawThick * 1.6;
     const screw = new THREE.Mesh(
       new THREE.CylinderGeometry(0.017 * spotScale, 0.017 * spotScale, screwLen, 10),
@@ -841,7 +1099,6 @@ export class SpotlightInstance3D {
     screw.raycast = () => {};
     this.clampGroup.add(screw);
 
-    // Base collar on top of the rim saddle
     const baseTopY = rimPos.y + topBridgeH + 0.001;
     const tubeRadius = Math.max(0.011, 0.018 * spotScale);
     const baseCollar = new THREE.Mesh(
@@ -852,7 +1109,6 @@ export class SpotlightInstance3D {
     baseCollar.raycast = () => {};
     this.clampGroup.add(baseCollar);
 
-    // Smooth curved gooseneck TubeGeometry arching cleanly into the yoke's top swivel ball
     const startPos = new THREE.Vector3(rimPos.x, baseTopY + 0.015 * spotScale, rimPos.z);
     const archPeakY = Math.max(startPos.y + 0.14 * spotScale, swivelPos.y + 0.08 * spotScale);
     const mid1 = new THREE.Vector3(
