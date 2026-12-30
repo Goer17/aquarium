@@ -56,10 +56,11 @@ const UV_FISH_ADIPOSE: UVRect = { u0: 0.815, u1: 0.855, v0: 0.02, v1: 0.37 };
 // Exact 1:1 pixel circle on 1024×512 canvas: du=0.12 (122.9px), dv=0.24 (122.9px), center=(0.93, 0.18)
 const UV_FISH_EYE: UVRect = { u0: 0.87, u1: 0.99, v0: 0.06, v1: 0.3 };
 
-const UV_SHRIMP_BODY: UVRect = { u0: 0.02, u1: 0.82, v0: 0.25, v1: 0.98 };
-const UV_SHRIMP_TAILFAN: UVRect = { u0: 0.74, u1: 0.86, v0: 0.28, v1: 0.95 };
-const UV_SHRIMP_LEG: UVRect = { u0: 0.04, u1: 0.52, v0: 0.03, v1: 0.2 };
-const UV_SHRIMP_ANTENNA: UVRect = { u0: 0.56, u1: 0.86, v0: 0.03, v1: 0.2 };
+const UV_SHRIMP_BODY: UVRect = { u0: 0.02, u1: 0.75, v0: 0.25, v1: 0.98 };
+const UV_SHRIMP_TAILFAN: UVRect = { u0: 0.76, u1: 0.88, v0: 0.26, v1: 0.96 };
+const UV_SHRIMP_LEG: UVRect = { u0: 0.03, u1: 0.34, v0: 0.03, v1: 0.21 };
+const UV_SHRIMP_PLEOPOD: UVRect = { u0: 0.36, u1: 0.54, v0: 0.03, v1: 0.21 };
+const UV_SHRIMP_ANTENNA: UVRect = { u0: 0.56, u1: 0.87, v0: 0.03, v1: 0.21 };
 const UV_SHRIMP_EYE: UVRect = { u0: 0.89, u1: 0.99, v0: 0.3, v1: 0.5 };
 
 const UV_CRAB_CARAPACE: UVRect = { u0: 0.02, u1: 0.48, v0: 0.05, v1: 0.95 };
@@ -219,10 +220,13 @@ class AnatomicalMeshBuilder {
           shade *= 1 - mouthCleft * 0.32 * cleftMask;
         }
 
-        if (pleuron > 0 && cosT < 0.15) {
-          const skirtMask = Math.sin(Math.max(0, Math.min(1, (0.15 - cosT) / 1.15)) * Math.PI);
-          widthMod *= 1 + pleuron * 0.26 * skirtMask * absSin;
-          yOffset -= pleuron * st.ryBot * 0.34 * Math.pow(absSin, 1.3) * Math.max(0, -cosT);
+        if (pleuron > 0 && cosT < 0.18) {
+          const skirtMask = Math.sin(Math.max(0, Math.min(1, (0.18 - cosT) / 1.18)) * Math.PI);
+          widthMod *= 1 + pleuron * 0.22 * skirtMask * absSin;
+          // Deep spoon-curved lateral pleuron side-shields + recessed ventral sternite tunnel housing the pleopods!
+          const sideDrop = pleuron * st.ryBot * 0.58 * Math.pow(absSin, 0.92) * Math.pow(Math.max(0, -cosT), 0.72);
+          const sternitePocket = pleuron * st.ryBot * 0.26 * Math.pow(1 - absSin, 2.2) * Math.pow(Math.max(0, -cosT), 1.35);
+          yOffset += sternitePocket - sideDrop;
         }
 
         if (caraRim > 0) {
@@ -1642,201 +1646,316 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
   const L = def.bodyLength;
   const antScale = def.modelParams.antennaScale ?? 1.08;
 
-  const legClearance = L * 0.135;
-  const zCaraFront = L * 0.36;
-  const zTelsonBase = -L * 0.4;
-  const numStations = 26;
+  // Poised, graceful moss-perching Caridean stance with slender thoracic legs
+  const legClearance = L * 0.106;
+  const zCaraFront = L * 0.35;
+  const zTelsonBase = -L * 0.405;
+  const numStations = 38;
   const stations: LoftStation[] = [];
 
   for (let i = 0; i <= numStations; i++) {
-    const s = i / numStations; // 0 = anterior carapace orbital rim, 1 = telson base
+    const s = i / numStations; // 0 = anterior orbital notch beneath rostrum, 1 = 6th somite / telson base
     const z = THREE.MathUtils.lerp(zCaraFront, zTelsonBase, s);
 
-    // Stronger Caridean dorsal arch peaking at 3rd abdominal somite (s ~ 0.58)
-    const hump = Math.sin(Math.pow(s, 1.15) * Math.PI) * L * 0.068;
+    // Graceful Caridean dorsal arch peaking at 3rd abdominal somite (s ~ 0.55) and curving down through elongated 6th somite
+    const archUp = Math.sin(Math.pow(s, 0.96) * Math.PI) * L * 0.064;
+    const tailDrop = s > 0.54 ? Math.pow((s - 0.54) / 0.46, 1.32) * L * 0.068 : 0;
+    const frontLift = s < 0.37 ? (1 - s / 0.37) * L * 0.012 : 0;
+    const cy = legClearance + L * 0.072 + archUp - tailDrop + frontLift;
 
     let somiteRipple = 1.0;
     let pleuronSkirt = 0;
     let shade = 1.0;
-
-    if (s > 0.36 && s < 0.96) {
-      const somitePhase = ((s - 0.36) / 0.6) * 6.0;
-      const withinSomite = somitePhase - Math.floor(somitePhase);
-      const somiteIdx = Math.floor(somitePhase);
-      const dome = Math.sin(withinSomite * Math.PI);
-      somiteRipple = 0.92 + 0.12 * dome;
-      shade = 0.88 + 0.14 * dome;
-      // Enlarged rounded 2nd abdominal pleuron saddle characteristic of Caridean shrimp!
-      const pleuronSize = somiteIdx === 1 ? 1.25 : somiteIdx < 4 ? 0.86 : 0.36;
-      pleuronSkirt = dome * pleuronSize * 0.68;
-    } else if (Math.abs(s - 0.35) < 0.025) {
-      somiteRipple = 0.93;
-      shade = 0.89;
-    }
-
     let rx: number;
     let ryTop: number;
     let ryBot: number;
 
-    if (s < 0.36) {
-      // Smooth rounded anterior cephalothorax carapace (no thick carrot snout!)
-      const cf = s / 0.36;
-      const frontRound = Math.pow(Math.sin(Math.pow(cf, 0.42) * (Math.PI * 0.5)), 0.85);
-      const swell = (0.58 + 0.44 * frontRound) * (1 + 0.06 * Math.sin(cf * Math.PI));
-      const radius = L * 0.092 * swell * somiteRipple;
-      rx = radius * 0.86;
-      ryTop = radius * 1.04;
-      ryBot = radius * 0.92;
+    if (s < 0.37) {
+      // 1) Sleek Laterally-Compressed Tapered Cephalothorax (`rx ~ 0.60 * ry`, NO fat blunt hot-dog nose!)
+      const cf = s / 0.37; // 0 = narrow orbital front -> 1 = posterior carapace margin
+      const orbitalTaper = 0.25 + 0.75 * Math.pow(Math.sin(Math.pow(cf, 0.56) * (Math.PI * 0.5)), 0.88);
+      // Rounded lower branchiostegal gill-chamber cheek (`cf ~ 0.32..0.94`), tucked cleanly up behind mouthparts (`cf < 0.28`)
+      const gillCheek = 0.42 + 0.70 * Math.pow(Math.sin(Math.pow(cf, 0.68) * Math.PI * 0.86), 0.82);
+      const caraRearStep = cf > 0.92 ? 1 - 0.06 * Math.sin(((cf - 0.92) / 0.08) * Math.PI) : 1;
+
+      const baseH = L * 0.094 * caraRearStep;
+      ryTop = baseH * (0.52 + 0.54 * Math.pow(cf, 0.42));
+      ryBot = baseH * gillCheek;
+      rx = baseH * 0.61 * orbitalTaper;
+      shade = cf > 0.93 ? 0.9 : 1.0;
     } else {
-      // Tapering 6-segmented pleon abdomen
-      const t = (s - 0.36) / 0.64;
-      const radius = L * (0.088 * (1 - t * 0.64)) * somiteRipple;
-      rx = radius * 0.82;
-      ryTop = radius * 1.08;
-      ryBot = radius * 0.88;
+      // 2) 6 Telescoping Shingled Abdominal Somites:
+      //    Somites 1..5 span `s = 0.37..0.82` (deep rounded 2nd pleuron saddle skirt!),
+      //    Somite 6 spans `s = 0.82..1.00` (distinctly slender & 2x elongated before the tail fan!).
+      let somiteIdx: number;
+      let withinSomite: number;
+      if (s < 0.82) {
+        const sp = ((s - 0.37) / 0.45) * 5.0;
+        somiteIdx = Math.min(4, Math.floor(sp));
+        withinSomite = sp - somiteIdx;
+      } else {
+        somiteIdx = 5;
+        withinSomite = (s - 0.82) / 0.18;
+      }
+
+      const dome = Math.sin(withinSomite * Math.PI);
+      // Subtle telescopic shingle overlap at each tergite joint (without sawtooth belly notches!)
+      const shingleStep = withinSomite > 0.84 ? 1 - 0.045 * ((withinSomite - 0.84) / 0.16) : 1 + 0.028 * dome;
+      somiteRipple = shingleStep;
+      shade = 0.92 + 0.10 * dome;
+
+      // Plump midbody across somites 1-3 tapering smoothly into slender elongated 6th somite
+      const taper =
+        s < 0.82
+          ? 1.0 - 0.46 * Math.pow((s - 0.37) / 0.45, 1.35)
+          : 0.54 * (1.0 - 0.42 * ((s - 0.82) / 0.18));
+      const baseH = L * 0.092 * taper * somiteRipple;
+
+      // Continuous, plump rounded Caridean pleuron saddle skirt peaking broadly over Somite 2 (`s ~ 0.50`)
+      // with gentle shingle rounding (`0.82 + 0.18 * dome`) instead of 4 pointy sawtooth bumps!
+      const skirtEnv =
+        s < 0.80
+          ? Math.sin(Math.pow((s - 0.36) / 0.44, 0.72) * Math.PI)
+          : 0;
+      const som2Saddle = 1 + 0.32 * Math.exp(-Math.pow((s - 0.505) / 0.075, 2));
+      pleuronSkirt = skirtEnv * som2Saddle * (0.82 + 0.18 * dome) * 0.92;
+
+      rx = baseH * 0.59;
+      ryTop = baseH * 1.05;
+      ryBot = baseH * (0.86 + 0.14 * skirtEnv);
     }
 
     stations.push({
       z,
-      cy: legClearance + L * 0.075 + hump - (s > 0.58 ? (s - 0.58) * L * 0.1 : 0),
+      cy,
       rx,
       ryTop,
       ryBot,
       axial: s,
-      dorsalPinch: 0.16,
+      dorsalPinch: 0.22,
       pleuronSkirt,
       shade,
     });
   }
 
-  b.addLoftedBody(stations, 18, UV_SHRIMP_BODY, (axial) => ({
+  b.addLoftedBody(stations, 20, UV_SHRIMP_BODY, (axial) => ({
     axial,
-    flex: axial > 0.36 ? Math.pow((axial - 0.36) / 0.64, 1.35) : 0,
+    flex: axial > 0.37 ? Math.pow((axial - 0.37) / 0.63, 1.35) : 0,
     appendage: 0,
     mode: 2,
   }));
 
   const frontSt = stations[0];
-  const headSt = stations[2];
+  const orbitalSt = stations[2];
 
-  // Separate Slender Needle-Like Serrated Rostrum Blade between the stalked eyes!
+  // 3) Crisp Triangular Serrated Rostrum Blade (额角) Seamless with Dorsal Carapace Crest!
   const rRoots: THREE.Vector3[] = [];
   const rTips: THREE.Vector3[] = [];
-  for (let r = 0; r < 6; r++) {
-    const rf = r / 5;
-    const rz = THREE.MathUtils.lerp(zCaraFront - L * 0.03, zCaraFront + L * 0.145, rf);
-    const upCurve = Math.pow(rf, 1.5) * L * 0.024;
-    const bladeH = L * 0.028 * (1 - rf * 0.78) * (1 + 0.18 * Math.sin(rf * Math.PI * 6));
-    rRoots.push(new THREE.Vector3(0, frontSt.cy + frontSt.ryTop * 0.35 + upCurve, rz));
-    rTips.push(new THREE.Vector3(0, frontSt.cy + frontSt.ryTop * 0.35 + upCurve + bladeH, rz + L * 0.01));
+  const rostrumSteps = 8;
+  for (let r = 0; r < rostrumSteps; r++) {
+    const rf = r / (rostrumSteps - 1);
+    const rz = THREE.MathUtils.lerp(zCaraFront - L * 0.055, zCaraFront + L * 0.145, rf);
+    const dorsalJoinY = THREE.MathUtils.lerp(
+      orbitalSt.cy + orbitalSt.ryTop * 0.72,
+      frontSt.cy + frontSt.ryTop * 0.62 + L * 0.014,
+      Math.min(1, rf * 1.15)
+    );
+    const tipLift = Math.pow(rf, 1.8) * L * 0.014;
+    const serration = rf > 0.15 && rf < 0.9 ? 1 + 0.16 * Math.sin(rf * Math.PI * 9) : 1;
+    const bladeH = L * 0.032 * Math.pow(1 - rf, 0.78) * serration;
+    rRoots.push(new THREE.Vector3(0, dorsalJoinY + tipLift - bladeH * 0.38, rz));
+    rTips.push(new THREE.Vector3(0, dorsalJoinY + tipLift + bladeH * 0.62, rz + L * 0.008));
   }
   b.addSculptedFin(
     rRoots,
     rTips,
     new THREE.Vector3(1, 0, 0),
-    L * 0.0022,
-    { u0: 0.02, u1: 0.14, v0: 0.6, v1: 0.96 },
+    L * 0.0024,
+    { u0: 0.02, u1: 0.13, v0: 0.62, v1: 0.97 },
     false,
     () => ({ axial: 0.02, flex: 0, appendage: 0, mode: 2 }),
     2,
     undefined,
-    6,
-    0.04
+    7,
+    0.035
   );
 
-  // Stalked Jet-Black Bead Eyes + Scaphocerite Antennal Scales + Dedicated Snow-White Antennae!
+  // 4) Prominent Glossy Stalked Compound Eyes + Translucent Leaf Scaphocerites + Unbroken Sweeping Antennae!
   for (const side of [1, -1] as const) {
-    // Short outward eyestalk
-    const stalkBase = new THREE.Vector3(side * L * 0.034, frontSt.cy + L * 0.022, zCaraFront - L * 0.01);
-    const eyeCenter = new THREE.Vector3(side * L * 0.072, frontSt.cy + L * 0.036, zCaraFront + L * 0.022);
+    // Perched outward-forward eyestalk emerging cleanly from the orbital notch right beside the rostrum
+    const stalkBase = new THREE.Vector3(side * L * 0.018, frontSt.cy + L * 0.016, zCaraFront - L * 0.018);
+    const eyeCenter = new THREE.Vector3(side * L * 0.052, frontSt.cy + L * 0.024, zCaraFront + L * 0.018);
     b.addArticulatedLimb(
       [stalkBase, eyeCenter],
-      [L * 0.014, L * 0.016],
-      6,
-      UV_SHRIMP_LEG,
-      () => ({ axial: 0.05, flex: 0, appendage: 0, mode: 2 })
+      [L * 0.012, L * 0.014],
+      7,
+      UV_SHRIMP_ANTENNA,
+      () => ({ axial: 0.04, flex: 0, appendage: 0, mode: 2 })
     );
-    b.addEye(eyeCenter.x, eyeCenter.y, eyeCenter.z, L * 0.025, side, UV_SHRIMP_EYE, {
-      axial: 0.05,
-      flex: 0,
-      appendage: 0,
-      mode: 2,
-    });
+    b.addEye(
+      eyeCenter.x,
+      eyeCenter.y,
+      eyeCenter.z,
+      L * 0.03,
+      side,
+      UV_SHRIMP_EYE,
+      { axial: 0.04, flex: 0, appendage: 0, mode: 2 },
+      0.16
+    );
 
-    // Flat leaf-like Antennal Scale (Scaphocerite) projecting forward beneath eye
+    // Broad translucent oval-lanceolate Antennal Scale (Scaphocerite) projecting forward beneath eye
     b.addSculptedFin(
       [
-        new THREE.Vector3(side * L * 0.025, frontSt.cy - L * 0.006, zCaraFront - L * 0.01),
-        new THREE.Vector3(side * L * 0.052, frontSt.cy - L * 0.008, zCaraFront - L * 0.015),
+        new THREE.Vector3(side * L * 0.015, frontSt.cy - L * 0.008, zCaraFront - L * 0.012),
+        new THREE.Vector3(side * L * 0.048, frontSt.cy - L * 0.012, zCaraFront - L * 0.018),
       ],
       [
-        new THREE.Vector3(side * L * 0.032, frontSt.cy + L * 0.004, zCaraFront + L * 0.12),
-        new THREE.Vector3(side * L * 0.068, frontSt.cy + L * 0.002, zCaraFront + L * 0.105),
+        new THREE.Vector3(side * L * 0.02, frontSt.cy - L * 0.002, zCaraFront + L * 0.145),
+        new THREE.Vector3(side * L * 0.062, frontSt.cy - L * 0.006, zCaraFront + L * 0.122),
       ],
-      new THREE.Vector3(0, 1, 0),
+      new THREE.Vector3(side * 0.22, 0.96, 0.12),
       L * 0.0016,
       UV_SHRIMP_ANTENNA,
       true,
-      () => ({ axial: 0.04, flex: 0.08, appendage: 0, mode: 2 }),
-      2,
-      undefined,
+      () => ({ axial: 0.03, flex: 0.06, appendage: 0, mode: 2 }),
       3,
-      0.02
+      undefined,
+      4,
+      0.025
     );
 
-    // Bifid Forward Sensory Antennules -> UV_SHRIMP_ANTENNA (no body stripe bleed, L-scaled flex!)
+    // Delicate setose 3rd Maxilliped (mouthpart feeler) projecting forward-downward beneath scaphocerite
     b.addArticulatedLimb(
       [
-        new THREE.Vector3(side * L * 0.022, frontSt.cy + L * 0.006, zCaraFront - L * 0.015),
-        new THREE.Vector3(side * L * 0.072, frontSt.cy + L * 0.038, zCaraFront + L * 0.11 * antScale),
-        new THREE.Vector3(side * L * 0.13, frontSt.cy + L * 0.068, zCaraFront + L * 0.24 * antScale),
-        new THREE.Vector3(side * L * 0.185, frontSt.cy + L * 0.09, zCaraFront + L * 0.36 * antScale),
+        new THREE.Vector3(side * L * 0.018, frontSt.cy - L * 0.024, zCaraFront - L * 0.03),
+        new THREE.Vector3(side * L * 0.028, frontSt.cy - L * 0.032, zCaraFront + L * 0.035),
+        new THREE.Vector3(side * L * 0.034, frontSt.cy - L * 0.038, zCaraFront + L * 0.105),
       ],
-      [L * 0.0048, L * 0.0035, L * 0.0023, L * 0.0013],
+      [L * 0.0052, L * 0.0042, L * 0.0024],
       5,
-      UV_SHRIMP_ANTENNA,
-      (jf) => ({ axial: 0.04, flex: jf * L * 0.18, appendage: side * 0.25, mode: 3 })
+      UV_SHRIMP_LEG,
+      (jf) => ({ axial: 0.06, flex: jf * L * 0.08, appendage: side * 0.2, mode: 3 })
     );
 
-    // Long Graceful Backward-Sweeping Whip Antennae (~1.08× to 1.36× L) -> UV_SHRIMP_ANTENNA!
+    // Dual-Branch Biramous Forward Antennules (upper-outward V-arc + lower-forward V-arc, 7 smooth points each!)
+    const antUpperPts: THREE.Vector3[] = [];
+    const antLowerPts: THREE.Vector3[] = [];
+    const antUpperRad: number[] = [];
+    const antLowerRad: number[] = [];
+    for (let k = 0; k < 7; k++) {
+      const tf = k / 6;
+      antUpperPts.push(
+        new THREE.Vector3(
+          side * L * (0.018 + 0.18 * Math.pow(tf, 1.18) * antScale),
+          frontSt.cy + L * (0.004 + 0.115 * Math.sin(tf * Math.PI * 0.72) * antScale),
+          zCaraFront + L * (-0.008 + 0.36 * tf * antScale)
+        )
+      );
+      antLowerPts.push(
+        new THREE.Vector3(
+          side * L * (0.016 + 0.125 * Math.pow(tf, 1.22) * antScale),
+          frontSt.cy - L * (0.004 + 0.048 * Math.pow(tf, 1.35)),
+          zCaraFront + L * (-0.006 + 0.31 * tf * antScale)
+        )
+      );
+      antUpperRad.push(THREE.MathUtils.lerp(L * 0.0044, L * 0.0022, tf));
+      antLowerRad.push(THREE.MathUtils.lerp(L * 0.0038, L * 0.002, tf));
+    }
     b.addArticulatedLimb(
-      [
-        new THREE.Vector3(side * L * 0.034, headSt.cy - L * 0.008, zCaraFront - L * 0.022),
-        new THREE.Vector3(side * L * 0.115, headSt.cy + L * 0.036, zCaraFront + L * 0.09),
-        new THREE.Vector3(side * L * 0.195, headSt.cy + L * 0.082, zCaraFront - L * 0.02),
-        new THREE.Vector3(side * L * 0.24 * antScale, headSt.cy + L * 0.11, -L * 0.18 * antScale),
-        new THREE.Vector3(side * L * 0.23 * antScale, headSt.cy + L * 0.095, -L * 0.36 * antScale),
-        new THREE.Vector3(side * L * 0.2 * antScale, headSt.cy + L * 0.072, -L * 0.52 * antScale),
-      ],
-      [L * 0.0056, L * 0.0042, L * 0.0032, L * 0.0024, L * 0.0017, L * 0.0011],
+      antUpperPts,
+      antUpperRad,
       5,
       UV_SHRIMP_ANTENNA,
-      (jf) => ({ axial: 0.1, flex: jf * L * 0.26, appendage: side * 0.35, mode: 3 })
+      (jf) => ({ axial: 0.04, flex: jf * L * 0.15, appendage: side * 0.24, mode: 3 })
+    );
+    b.addArticulatedLimb(
+      antLowerPts,
+      antLowerRad,
+      5,
+      UV_SHRIMP_ANTENNA,
+      (jf) => ({ axial: 0.04, flex: jf * L * 0.12, appendage: side * 0.28, mode: 3 })
+    );
+
+    // Continuous 10-Point Unbroken Graceful Backward-Sweeping Whip Antennae (~1.15x to 1.4x L)!
+    // Arches high and airy above the dorsal carapace (just like `ref_dwarf_shrimp_anatomy`) so it never cuts across the cheek!
+    const whipPts: THREE.Vector3[] = [];
+    const whipRad: number[] = [];
+    const pStart = new THREE.Vector3(side * L * 0.03, orbitalSt.cy + L * 0.004, zCaraFront - L * 0.006);
+    const pCtrl = new THREE.Vector3(side * L * 0.21 * antScale, orbitalSt.cy + L * 0.25 * antScale, zCaraFront - L * 0.04);
+    const pEnd = new THREE.Vector3(side * L * 0.18 * antScale, orbitalSt.cy + L * 0.125, -L * 0.58 * antScale);
+    const tmpW = new THREE.Vector3();
+    for (let k = 0; k < 10; k++) {
+      const tf = k / 9;
+      quadBezierVec3(pStart, pCtrl, pEnd, tf, tmpW);
+      whipPts.push(tmpW.clone());
+      whipRad.push(THREE.MathUtils.lerp(L * 0.0052, L * 0.0025, Math.pow(tf, 0.85)));
+    }
+    b.addArticulatedLimb(
+      whipPts,
+      whipRad,
+      6,
+      UV_SHRIMP_ANTENNA,
+      (jf) => ({ axial: 0.1, flex: jf * L * 0.22, appendage: side * 0.35, mode: 3 })
     );
   }
 
-  // 5 Pairs of Articulated Grazing Pereiopods (pairs 1–2 reach forward to pick biofilm) -> UV_SHRIMP_LEG!
-  for (let p = 0; p < 5; p++) {
-    const legZ = L * (0.24 - p * 0.072);
+  // 5) Anatomically Differentiated Pereiopods STRICTLY Beneath Cephalothorax (`z = +0.255*L .. +0.048*L`)!
+  //    - Pairs 1 & 2 (`p = 0, 1`): Short, ultra-delicate forward-reaching feeding chelipeds with tiny split pincer tips!
+  //    - Pairs 3, 4, 5 (`p = 2, 3, 4`): Slender glass-jointed walking legs fanning naturally forward/mid/back from thorax!
+  for (let p = 0; p < 2; p++) {
+    const coxaZ = L * (0.255 - p * 0.048);
     const legIdx = p + 1;
-    const isChelaPair = p < 2;
     for (const side of [1, -1] as const) {
-      const tipX = side * L * (isChelaPair ? 0.068 : 0.095);
-      const tipZ = legZ + (2.6 - p) * L * (isChelaPair ? 0.036 : 0.024);
+      const coxa = new THREE.Vector3(side * L * 0.024, legClearance + L * 0.032, coxaZ);
+      const merus = new THREE.Vector3(side * L * (0.052 + p * 0.006), legClearance * 0.76, coxaZ - L * 0.016);
+      const carpus = new THREE.Vector3(side * L * (0.048 + p * 0.008), legClearance * 0.44, coxaZ + L * (0.042 - p * 0.01));
+      const propodus = new THREE.Vector3(side * L * (0.036 + p * 0.01), legClearance * 0.22, coxaZ + L * (0.088 - p * 0.016));
+      const tipA = new THREE.Vector3(side * L * (0.03 + p * 0.01), L * (0.016 - p * 0.006), coxaZ + L * (0.112 - p * 0.018));
+      const tipB = new THREE.Vector3(side * L * (0.038 + p * 0.01), L * (0.025 - p * 0.006), coxaZ + L * (0.108 - p * 0.018));
+
+      b.addArticulatedLimb(
+        [coxa, merus, carpus, propodus, tipA],
+        [L * 0.0052, L * 0.0046, L * 0.004, L * 0.0044, L * 0.002],
+        5,
+        UV_SHRIMP_LEG,
+        (jf) => ({ axial: 0.14 + p * 0.04, flex: jf * L * 0.14, appendage: side * legIdx, mode: 3 }),
+        0.84,
+        true
+      );
+      b.addArticulatedLimb(
+        [propodus, tipB],
+        [L * 0.0034, L * 0.0018],
+        5,
+        UV_SHRIMP_LEG,
+        (jf) => ({ axial: 0.14 + p * 0.04, flex: (0.75 + 0.25 * jf) * L * 0.14, appendage: side * legIdx, mode: 3 })
+      );
+    }
+  }
+
+  const walkConfigs = [
+    { coxaZ: 0.156, kneeZ: 0.185, kneeX: 0.078, kneeY: 0.88, shinZ: 0.222, tipZ: 0.245, tipX: 0.088 }, // Pair 3: forward-stepping
+    { coxaZ: 0.102, kneeZ: 0.096, kneeX: 0.088, kneeY: 0.92, shinZ: 0.102, tipZ: 0.106, tipX: 0.102 }, // Pair 4: mid-thorax stance
+    { coxaZ: 0.048, kneeZ: 0.004, kneeX: 0.082, kneeY: 0.94, shinZ: -0.038, tipZ: -0.068, tipX: 0.092 }, // Pair 5: graceful backward reach
+  ];
+  for (let wIdx = 0; wIdx < 3; wIdx++) {
+    const wc = walkConfigs[wIdx];
+    const legIdx = wIdx + 3;
+    for (const side of [1, -1] as const) {
       const joints = [
-        new THREE.Vector3(side * L * 0.044, legClearance + L * 0.032, legZ),
-        new THREE.Vector3(side * L * 0.092, legClearance * 0.92, legZ + (2 - p) * L * 0.012),
-        new THREE.Vector3(side * L * 0.114, legClearance * 0.5, legZ + (2.2 - p) * L * 0.02),
-        new THREE.Vector3(tipX, 0.002, tipZ),
+        new THREE.Vector3(side * L * 0.028, legClearance + L * 0.026, L * wc.coxaZ),
+        new THREE.Vector3(side * L * wc.kneeX, legClearance * wc.kneeY, L * wc.kneeZ),
+        new THREE.Vector3(side * L * (wc.tipX * 0.96), legClearance * 0.52, L * wc.shinZ),
+        new THREE.Vector3(side * L * wc.tipX, legClearance * 0.18, L * THREE.MathUtils.lerp(wc.shinZ, wc.tipZ, 0.72)),
+        new THREE.Vector3(side * L * (wc.tipX * 0.98), 0.0015, L * wc.tipZ),
       ];
       b.addArticulatedLimb(
         joints,
-        [L * 0.01, L * 0.0082, L * 0.0064, isChelaPair ? L * 0.0052 : L * 0.0034],
-        5,
+        [L * 0.0062, L * 0.005, L * 0.0038, L * 0.0027, L * 0.0017],
+        6,
         UV_SHRIMP_LEG,
         (jf) => ({
-          axial: 0.2 + p * 0.05,
-          flex: jf * L * 0.18,
+          axial: 0.22 + wIdx * 0.05,
+          flex: jf * L * 0.15,
           appendage: side * legIdx,
           mode: 3,
         }),
@@ -1846,91 +1965,143 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
     }
   }
 
-  // 5 Distinct Pairs of Articulated Paddle-Shaped Ventral Pleopods (腹足 / Swimmerets)
-  // beneath abdominal somites 1..5, driven by GPU metachronal paddling wave (Mode 6)!
+  // 6) 5 Pairs of Slim, Feathery, Semi-Translucent Ventral Pleopods (腹足 / Swimmerets -> UV_SHRIMP_PLEOPOD)
+  //    Tucked high inside the ventral pocket beneath abdominal pleura skirts 1..5, angled ~38° backward,
+  //    driven by GPU metachronal ~11.8 Hz paddling wave (Mode 6)!
   for (let sw = 0; sw < 5; sw++) {
-    const swS = 0.42 + sw * 0.105; // exact centers of abdominal somites 1..5
+    const swS = 0.415 + sw * 0.09; // exact centers of abdominal somites 1..5 (`0.415 .. 0.775`)
     const stIdx = Math.min(numStations, Math.round(swS * numStations));
     const somSt = stations[stIdx];
-    const paddleLen = L * (0.098 - sw * 0.008);
+    const paddleLen = L * (0.068 - sw * 0.0055);
 
     for (const side of [1, -1] as const) {
-      const rootX = side * somSt.rx * 0.38;
-      const rootY = somSt.cy - somSt.ryBot * 0.74;
+      const rootX = side * somSt.rx * 0.34;
+      // Attach high inside the recessed ventral sternite tunnel so only feathery plumose tips peek below the pleuron skirt!
+      const rootY = somSt.cy - somSt.ryBot * 0.56;
       const rootZ = somSt.z;
 
-      // Sculpted flattened biramous paddle blade (protopodite hinge -> feathered swimmeret oar)
       const pRoots = [
-        new THREE.Vector3(rootX, rootY, rootZ + L * 0.009),
-        new THREE.Vector3(rootX * 1.08, rootY, rootZ - L * 0.009),
+        new THREE.Vector3(rootX, rootY, rootZ + L * 0.006),
+        new THREE.Vector3(rootX * 1.06, rootY - L * 0.003, rootZ - L * 0.006),
       ];
       const pMids = [
-        new THREE.Vector3(rootX + side * L * 0.014, rootY - paddleLen * 0.52, rootZ + L * 0.004),
-        new THREE.Vector3(rootX + side * L * 0.018, rootY - paddleLen * 0.54, rootZ - L * 0.016),
+        new THREE.Vector3(rootX + side * L * 0.008, rootY - paddleLen * 0.46, rootZ - paddleLen * 0.26),
+        new THREE.Vector3(rootX + side * L * 0.011, rootY - paddleLen * 0.5, rootZ - paddleLen * 0.38),
       ];
       const pTips = [
-        new THREE.Vector3(rootX + side * L * 0.02, Math.max(0.012, rootY - paddleLen), rootZ - L * 0.018),
-        new THREE.Vector3(rootX + side * L * 0.026, Math.max(0.012, rootY - paddleLen * 0.96), rootZ - L * 0.042),
+        new THREE.Vector3(rootX + side * L * 0.012, Math.max(0.014, rootY - paddleLen * 0.88), rootZ - paddleLen * 0.62),
+        new THREE.Vector3(rootX + side * L * 0.016, Math.max(0.014, rootY - paddleLen * 0.82), rootZ - paddleLen * 0.78),
       ];
 
       b.addSculptedFin(
         pRoots,
         pTips,
-        new THREE.Vector3(side * 0.92, 0.15, 0.36),
-        L * 0.0028,
-        UV_SHRIMP_LEG,
+        new THREE.Vector3(side * 0.88, 0.22, 0.42),
+        L * 0.0014,
+        UV_SHRIMP_PLEOPOD,
         false,
         (_rf, sf) => ({
           axial: sw, // somite index 0..4 for front-to-back metachronal phase wave!
-          flex: sf, // 0 at abdominal hinge -> 1 at swimmeret paddle tip!
+          flex: sf, // 0 at abdominal hinge -> 1 at feathery swimmeret tip!
           appendage: side,
           mode: 6,
         }),
         2,
         pMids,
-        3,
-        0.04
+        4,
+        0.05
       );
     }
   }
 
-  // 5-Blade Flared Uropod & Telson Tail Fan -> UV_SHRIMP_TAILFAN!
+  // 7) Broad, Translucent, Downward-Angled & Vertically-Fanned 5-Blade Tail Fan (Telson + 4 Overlapping Teardrop Uropods)!
+  //    Fanned both laterally AND vertically (telson upper ridge at -15°, outer exopod mid-fan at -24°, inner endopod lower fan at -33°)
+  //    with a 32° cupped dihedral roll so the lush translucent tail fan reads clearly in BOTH pure side profile AND top 3/4 views!
   const tailSt = stations[stations.length - 1];
-  const fanLen = L * 0.175;
-  for (const blade of [-2, -1, 0, 1, 2] as const) {
-    const absB = Math.abs(blade);
-    const bladeLen = fanLen * (absB === 0 ? 0.94 : absB === 1 ? 1.0 : 0.92);
-    const roots = [
-      new THREE.Vector3(blade * L * 0.008, tailSt.cy - absB * L * 0.002, tailSt.z),
-      new THREE.Vector3(blade * L * 0.016, tailSt.cy - L * 0.005, tailSt.z - L * 0.008),
+  const fanLen = L * 0.225;
+
+  // Central pointed tapered Telson upper spine blade (`blade = 0`)
+  {
+    const tRoots = [
+      new THREE.Vector3(-L * 0.012, tailSt.cy + L * 0.009, tailSt.z + L * 0.006),
+      new THREE.Vector3(0, tailSt.cy + L * 0.013, tailSt.z + L * 0.008),
+      new THREE.Vector3(L * 0.012, tailSt.cy + L * 0.009, tailSt.z + L * 0.006),
     ];
-    const spreadX = blade * L * 0.052;
-    const tips = [
-      new THREE.Vector3(spreadX * 0.82, tailSt.cy - L * 0.028 - absB * L * 0.004, tailSt.z - bladeLen),
-      new THREE.Vector3(
-        spreadX * 1.18 + (blade >= 0 ? 1 : -1) * L * 0.014,
-        tailSt.cy - L * 0.034 - absB * L * 0.004,
-        tailSt.z - bladeLen * 0.93
-      ),
+    const tTips = [
+      new THREE.Vector3(-L * 0.005, Math.max(0.02, tailSt.cy - fanLen * 0.25), tailSt.z - fanLen * 0.94),
+      new THREE.Vector3(0, Math.max(0.02, tailSt.cy - fanLen * 0.24), tailSt.z - fanLen * 0.99),
+      new THREE.Vector3(L * 0.005, Math.max(0.02, tailSt.cy - fanLen * 0.25), tailSt.z - fanLen * 0.94),
     ];
     b.addSculptedFin(
-      roots,
-      tips,
-      new THREE.Vector3(0, 1, 0),
-      L * 0.0024,
+      tRoots,
+      tTips,
+      new THREE.Vector3(0, 0.94, 0.34),
+      L * 0.0022,
       UV_SHRIMP_TAILFAN,
       true,
-      (_rf, sf) => ({
-        axial: 0.92 + sf * 0.08,
-        flex: 0.95 + sf * 0.35,
-        appendage: Math.sign(blade),
-        mode: 2,
-      }),
+      (_rf, sf) => ({ axial: 0.94 + sf * 0.06, flex: 0.96 + sf * 0.3, appendage: 0, mode: 2 }),
       3,
       undefined,
-      6,
-      0.025
+      5,
+      0.02
     );
+  }
+
+  // 4 Broad Overlapping Oval-Teardrop Uropod Blades (inner lower endopods + wider outer exopods) with 3D vertical & lateral spread!
+  for (const side of [1, -1] as const) {
+    for (const tier of [1, 2] as const) {
+      // tier 1 = inner lower endopod, tier 2 = broad outer upper-mid exopod
+      const isOuter = tier === 2;
+      const bLen = fanLen * (isOuter ? 1.0 : 0.95);
+      const uRoots: THREE.Vector3[] = [];
+      const uMids: THREE.Vector3[] = [];
+      const uTips: THREE.Vector3[] = [];
+      const rays = 5;
+      for (let r = 0; r < rays; r++) {
+        const rf = r / (rays - 1); // 0 = medial edge -> 1 = lateral outer margin
+        const teardrop = Math.sin((0.12 + rf * 0.78) * Math.PI);
+        const rootX = side * L * ((isOuter ? 0.011 : 0.005) + rf * 0.012);
+        const rootY = tailSt.cy + L * (isOuter ? 0.006 : -0.003) - (1 - rf) * L * 0.005;
+        const rootZ = tailSt.z + L * 0.004 - rf * L * 0.006;
+
+        const baseSpread = isOuter ? 0.038 + rf * 0.074 : 0.012 + rf * 0.05;
+        const tipX = side * L * baseSpread;
+        // Vertical fan spread in side profile: outer margin sweeps higher (`-0.24*bLen`), inner/lower margin sweeps deeper (`-0.54*bLen`)!
+        const dropFactor = isOuter ? THREE.MathUtils.lerp(0.42, 0.24, rf) : THREE.MathUtils.lerp(0.56, 0.38, rf);
+        const tipY = Math.max(0.008, tailSt.cy - bLen * dropFactor);
+        const tipZ = tailSt.z - bLen * (0.82 + 0.18 * teardrop);
+
+        const rPt = new THREE.Vector3(rootX, rootY, rootZ);
+        const tPt = new THREE.Vector3(tipX, tipY, tipZ);
+        const mPt = new THREE.Vector3(
+          THREE.MathUtils.lerp(rootX, tipX, 0.58) + side * L * 0.008 * teardrop,
+          THREE.MathUtils.lerp(rootY, tipY, 0.46) + L * 0.005,
+          THREE.MathUtils.lerp(rootZ, tipZ, 0.48)
+        );
+        uRoots.push(rPt);
+        uMids.push(mPt);
+        uTips.push(tPt);
+      }
+
+      b.addSculptedFin(
+        uRoots,
+        uTips,
+        new THREE.Vector3(side * 0.58, 0.76, 0.28),
+        L * 0.0018,
+        UV_SHRIMP_TAILFAN,
+        true,
+        (_rf, sf) => ({
+          axial: 0.93 + sf * 0.07,
+          flex: 0.95 + sf * 0.34,
+          appendage: side,
+          mode: 2,
+        }),
+        3,
+        uMids,
+        7,
+        0.03
+      );
+    }
   }
 
   return b.build();
@@ -2856,10 +3027,10 @@ vec3 applyFaunaDeformation(vec3 p) {
     float metaWave = phase - axial * 1.15;
     float stroke = sin(metaWave);
     float recovery = cos(metaWave);
-    float paddleAmp = clamp(amp, 0.0, 1.35) * bodyLen * 0.24 * flex;
+    float paddleAmp = clamp(amp, 0.0, 1.35) * bodyLen * 0.16 * flex;
     p.z -= stroke * paddleAmp;
     p.y += max(0.0, recovery) * paddleAmp * 0.46;
-    p.x += side * (0.01 * bodyLen * flex + max(0.0, stroke) * paddleAmp * 0.2);
+    p.x += side * (0.008 * bodyLen * flex + max(0.0, stroke) * paddleAmp * 0.18);
     // Tuck swimmerets smoothly with abdomen during caridoid startle curl
     float curl = clamp(special, 0.0, 1.0) * (0.25 + axial * 0.14);
     p.y -= curl * bodyLen * 0.22;
