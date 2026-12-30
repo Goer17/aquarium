@@ -755,6 +755,7 @@ export class HardscapeManager implements IHardscapeModule {
       elapsed,
       0.32 * caustics
     );
+    this.substrate.setWetLevel(levelRatio);
     this.physics.setWaterLevelRatio(levelRatio);
 
     // 2. Step cannon-es physics world and sync dynamic / auto-planted rigid bodies back to Three.js meshes

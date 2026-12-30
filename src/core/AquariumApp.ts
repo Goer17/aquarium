@@ -85,10 +85,14 @@ export class AquariumApp {
   private fpsAccumTime = 0;
   private currentFps = 60;
   private statsSyncAccum = 0;
-  private maxDeviceDpr = 1.5;
-  private currentDpr = 1.5;
+  private maxDeviceDpr = 1.35;
+  private currentDpr = 1.35;
   private dprSampleFrames = 0;
   private dprSampleTime = 0;
+  private dprHighStreak = 0;
+  private shadowDirty = true;
+  private shadowActiveUntil = 1.5;
+  private shadowFrameTick = 0;
 
   private customBackdropDataUrl: string | null = null;
   private readonly customModelCache = new Map<string, SerializedCustomModelAsset>();
@@ -125,7 +129,7 @@ export class AquariumApp {
       alpha: false,
       stencil: false,
     });
-    this.maxDeviceDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.maxDeviceDpr = AquariumApp.computeMaxDpr(width, height);
     this.currentDpr = this.maxDeviceDpr;
     this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.setSize(width, height);
@@ -134,6 +138,8 @@ export class AquariumApp {
     this.renderer.toneMappingExposure = 1.08;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.renderer.shadowMap.autoUpdate = false;
+    this.renderer.shadowMap.needsUpdate = true;
     this.container.appendChild(this.renderer.domElement);
 
     // 3. Offline Procedural Studio PMREM Environment + Gallery Fill
@@ -149,7 +155,10 @@ export class AquariumApp {
 
     // 5. Undo/Redo Stack
     this.undoManager = new UndoManager(80);
-    this.undoManager.onChange(() => this.pushRuntimeStats());
+    this.undoManager.onChange(() => {
+      this.markShadowDirty();
+      this.pushRuntimeStats();
+    });
 
     // 6. Interactive 3D Viewport Controller
     this.viewport = new ViewportController({
@@ -167,7 +176,10 @@ export class AquariumApp {
       getFauna: () => this.faunaModule,
       getEnvironment: () => this.envModule,
       getUI: () => this.uiModule,
-      onStateChanged: () => this.pushRuntimeStats(),
+      onStateChanged: () => {
+        this.markShadowDirty();
+        this.pushRuntimeStats();
+      },
     });
 
     // 7. Shared AquariumContext passed to all subsystems
@@ -686,12 +698,14 @@ export class AquariumApp {
   public updateMainLight(patch: Partial<MainLightConfig>): void {
     if (!this.envModule) return;
     this.envModule.updateMainLight(patch);
+    this.markShadowDirty();
     this.uiModule?.syncMainLight?.(this.envModule.getMainLightConfig());
   }
 
   public addSpotlight(partial?: Partial<SpotlightConfig>): SpotlightConfig | null {
     if (!this.envModule) return null;
     const created = this.envModule.addSpotlight(partial);
+    this.markShadowDirty();
     this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
     return created;
   }
@@ -699,12 +713,14 @@ export class AquariumApp {
   public updateSpotlight(id: string, patch: Partial<SpotlightConfig>): void {
     if (!this.envModule) return;
     this.envModule.updateSpotlight(id, patch);
+    this.markShadowDirty();
     this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
   }
 
   public removeSpotlight(id: string): void {
     if (!this.envModule) return;
     this.envModule.removeSpotlight(id);
+    this.markShadowDirty();
     this.uiModule?.syncSpotlights?.(this.envModule.getSpotlights());
   }
 
@@ -782,6 +798,7 @@ export class AquariumApp {
       flowStrength: ws.flowStrength,
     });
     this.syncUIFauna();
+    this.markShadowDirty();
     this.uiModule?.showToast?.(
       this.getLanguage() === 'en'
         ? 'Loaded Nature Aquarium Showcase Layout'
@@ -809,6 +826,7 @@ export class AquariumApp {
 
     this.undoManager.clear();
     this.syncUIFauna();
+    this.markShadowDirty();
     this.uiModule?.showToast?.(
       this.getLanguage() === 'en'
         ? 'Tank cleared and water drained — ready for a new aquascape'
@@ -1120,6 +1138,17 @@ export class AquariumApp {
     };
   }
 
+  private static computeMaxDpr(width: number, height: number): number {
+    const raw = window.devicePixelRatio || 1;
+    const cap = width * height > 1_100_000 ? 1.35 : 1.5;
+    return Math.min(raw, cap);
+  }
+
+  public markShadowDirty(): void {
+    this.shadowDirty = true;
+    this.shadowActiveUntil = this.elapsedSeconds + 1.4;
+  }
+
   public pushRuntimeStats(): void {
     this.uiModule?.syncStats?.(this.getRuntimeStats());
   }
@@ -1127,7 +1156,7 @@ export class AquariumApp {
   private handleWindowResize = (): void => {
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
-    this.maxDeviceDpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    this.maxDeviceDpr = AquariumApp.computeMaxDpr(w, h);
     this.currentDpr = Math.min(this.currentDpr, this.maxDeviceDpr);
     this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.setSize(w, h);
@@ -1135,6 +1164,7 @@ export class AquariumApp {
       this.cameraController.setRightInsetPx(this.uiModule.getOccupiedRightPx(), true);
     }
     this.cameraController.onViewportResize(w, h);
+    this.markShadowDirty();
   };
 
   private handleWindowDragOver = (event: DragEvent): void => {
@@ -1190,23 +1220,39 @@ export class AquariumApp {
       if (rawDt < 0.25) {
         this.dprSampleFrames++;
         this.dprSampleTime += rawDt;
-        if (this.dprSampleTime >= 2.0) {
+        if (this.dprSampleTime >= 0.85) {
           const avgFps = this.dprSampleFrames / this.dprSampleTime;
           this.dprSampleFrames = 0;
           this.dprSampleTime = 0;
 
           let nextDpr = this.currentDpr;
-          if (avgFps < 38 && this.currentDpr > 1.0) {
-            nextDpr = this.currentDpr > 1.2 ? Math.min(this.maxDeviceDpr, 1.15) : 1.0;
-          } else if (avgFps >= 54 && this.currentDpr < this.maxDeviceDpr) {
+          if (avgFps < 44 && this.currentDpr > 1.0) {
+            this.dprHighStreak = 0;
+            nextDpr = 1.0;
+          } else if (avgFps < 54 && this.currentDpr > 1.0) {
+            this.dprHighStreak = 0;
             nextDpr =
-              this.currentDpr < 1.14
-                ? Math.min(this.maxDeviceDpr, 1.15)
-                : this.maxDeviceDpr;
+              this.currentDpr > 1.28
+                ? Math.min(this.maxDeviceDpr, 1.22)
+                : this.currentDpr > 1.13
+                  ? Math.min(this.maxDeviceDpr, 1.1)
+                  : 1.0;
+          } else if (avgFps >= 58.8 && this.currentDpr < this.maxDeviceDpr) {
+            this.dprHighStreak++;
+            if (this.dprHighStreak >= 2) {
+              this.dprHighStreak = 0;
+              nextDpr =
+                this.currentDpr < 1.18
+                  ? Math.min(this.maxDeviceDpr, 1.2)
+                  : this.maxDeviceDpr;
+            }
+          } else {
+            this.dprHighStreak = 0;
           }
           if (Math.abs(nextDpr - this.currentDpr) > 0.02) {
             this.currentDpr = nextDpr;
             this.renderer.setPixelRatio(this.currentDpr);
+            this.markShadowDirty();
           }
         }
       }
@@ -1229,6 +1275,24 @@ export class AquariumApp {
       if (this.statsSyncAccum >= 0.5) {
         this.statsSyncAccum = 0;
         this.pushRuntimeStats();
+      }
+
+      // Smart shadow-map refresh throttling: 60 Hz during active drag/sculpt/trim/fill/growth
+      // or immediate scene mutation, and ~20 Hz (every 3rd frame) during calm viewing/orbiting
+      this.shadowFrameTick++;
+      const waterLevel = this.envModule ? this.envModule.getWaterState().levelRatio ?? 0 : 0;
+      const isWaterTransitioning = waterLevel > 0.002 && waterLevel < 0.998;
+      const isGrowing = activeSpeed > 0 && plantCount > 0;
+      if (
+        this.shadowDirty ||
+        this.elapsedSeconds < this.shadowActiveUntil ||
+        this.viewport.isActivelyEditing() ||
+        isWaterTransitioning ||
+        isGrowing ||
+        this.shadowFrameTick % 3 === 0
+      ) {
+        this.renderer.shadowMap.needsUpdate = true;
+        this.shadowDirty = false;
       }
 
       this.renderer.render(this.scene, this.camera);

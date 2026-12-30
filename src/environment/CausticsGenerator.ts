@@ -15,8 +15,8 @@ export class CausticsGenerator {
 
   private overlayGeom: THREE.PlaneGeometry;
   private overlayMat: THREE.ShaderMaterial;
-  private readonly gridSegX = 40;
-  private readonly gridSegZ = 24;
+  private readonly gridSegX = 32;
+  private readonly gridSegZ = 20;
   private tankWidth = 8.0;
   private tankDepth = 4.0;
 
@@ -113,8 +113,8 @@ export class CausticsGenerator {
           vec3 c1 = vec3(c1R, c1G, c1B);
           vec3 c2 = texture2D(uCausticsMap, uv2).rgb;
 
-          vec3 caustic = (c1 * 0.54 + c2 * 0.50) + (c1 * c2) * 0.75;
-          caustic = pow(max(caustic, vec3(0.0)), vec3(1.28));
+          vec3 cPos = max((c1 * 0.54 + c2 * 0.50) + (c1 * c2) * 0.75, vec3(0.0));
+          vec3 caustic = cPos * (0.72 + 0.36 * cPos);
 
           // Upward-facing normal modulation + water-depth & glass-wall soft fade
           float upFacing = clamp(dot(normalize(vWorldNormal), vec3(0.0, 1.0, 0.0)), 0.18, 1.0);

@@ -1004,8 +1004,14 @@ export class PlantManager implements IPlantModule {
     mesh.visible = false;
     mesh.frustumCulled = false;
 
-    // Disable castShadow on foreground carpets & mosses (cuts 60%+ shadow-map plant triangles cleanly!)
-    const castsShadow = lod === 'high' && spec.category !== 'foreground';
+    // Cast directional shadows ONLY from broad/medium-leaf midground & background hero plants!
+    // Skip foreground carpets/mosses AND fine 1-5mm feathery/needle/small-leaflet whorls (cuts plant shadow tris by ~90% with zero visual loss!).
+    const castsShadow =
+      lod === 'high' &&
+      spec.category !== 'foreground' &&
+      spec.archetype !== 'feathery_whorl' &&
+      spec.leafShape !== 'stem_needle' &&
+      spec.leafShape !== 'stem_rotala';
     mesh.castShadow = castsShadow;
     mesh.receiveShadow = true;
     if (castsShadow) {

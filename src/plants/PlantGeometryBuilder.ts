@@ -263,53 +263,56 @@ function addSplineTube(
     }
   }
 
-  // Watertight base & tip cap vertices at exact spline endpoints points[0] and points[n - 1]
-  // Eliminates hollow open pipe ends on stems/rhizomes and welds petiole tips to leaf blade origins to 0.000mm!
-  const p0 = points[0];
-  const t0 = tangents[0];
-  const baseCapIdx = mb.pushVertex(
-    p0.x,
-    p0.y,
-    p0.z,
-    -t0.x,
-    -t0.y,
-    -t0.z,
-    0.5,
-    0,
-    colStart.r * 0.9,
-    colStart.g * 0.9,
-    colStart.b * 0.9,
-    hStart,
-    thinness,
-    apicalStart,
-    flexibility
-  );
-  for (let j = 0; j < radialSegs; j++) {
-    mb.pushTri(baseCapIdx, ringStartIdx + j + 1, ringStartIdx + j);
-  }
+  // Watertight base & tip cap vertices on >=4-sided or thicker stems/petioles (skip invisible <1mm micro-caps on 3-sided carpet petioles!)
+  if (radialSegs >= 4 || rEnd >= 0.0095) {
+    if (points[0].y > -0.02) {
+      const p0 = points[0];
+      const t0 = tangents[0];
+      const baseCapIdx = mb.pushVertex(
+        p0.x,
+        p0.y,
+        p0.z,
+        -t0.x,
+        -t0.y,
+        -t0.z,
+        0.5,
+        0,
+        colStart.r * 0.9,
+        colStart.g * 0.9,
+        colStart.b * 0.9,
+        hStart,
+        thinness,
+        apicalStart,
+        flexibility
+      );
+      for (let j = 0; j < radialSegs; j++) {
+        mb.pushTri(baseCapIdx, ringStartIdx + j + 1, ringStartIdx + j);
+      }
+    }
 
-  const pLast = points[n - 1];
-  const tLast = tangents[n - 1];
-  const lastRingIdx = ringStartIdx + (n - 1) * stride;
-  const tipCapIdx = mb.pushVertex(
-    pLast.x,
-    pLast.y,
-    pLast.z,
-    tLast.x,
-    tLast.y,
-    tLast.z,
-    0.5,
-    1,
-    colEnd.r,
-    colEnd.g,
-    colEnd.b,
-    hEnd,
-    thinness,
-    apicalEnd,
-    flexibility
-  );
-  for (let j = 0; j < radialSegs; j++) {
-    mb.pushTri(lastRingIdx + j, lastRingIdx + j + 1, tipCapIdx);
+    const pLast = points[n - 1];
+    const tLast = tangents[n - 1];
+    const lastRingIdx = ringStartIdx + (n - 1) * stride;
+    const tipCapIdx = mb.pushVertex(
+      pLast.x,
+      pLast.y,
+      pLast.z,
+      tLast.x,
+      tLast.y,
+      tLast.z,
+      0.5,
+      1,
+      colEnd.r,
+      colEnd.g,
+      colEnd.b,
+      hEnd,
+      thinness,
+      apicalEnd,
+      flexibility
+    );
+    for (let j = 0; j < radialSegs; j++) {
+      mb.pushTri(lastRingIdx + j, lastRingIdx + j + 1, tipCapIdx);
+    }
   }
 }
 
@@ -641,8 +644,8 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
     const isOrbicular = spec.leafShape === 'pillow_orbicular';
     const shootCount = spec.stemCount;
     const nodes = spec.nodesPerStem;
-    const leafCols = isHigh ? 4 : 2;
-    const leafRows = isHigh ? (isOrbicular ? 4 : 5) : 3;
+    const leafCols = 2;
+    const leafRows = isHigh ? 3 : isOrbicular ? 3 : 2;
     const lodWidthMul = isHigh ? 1.0 : 1.08;
     const goldenAngle = 2.39996323;
 
@@ -675,7 +678,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
         pts,
         isOrbicular ? 0.008 : 0.015,
         isOrbicular ? 0.0045 : 0.008,
-        isHigh ? 4 : 3,
+        3,
         pal.stem,
         pal.base,
         0,
@@ -776,7 +779,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
       runnerPts,
       0.008,
       0.005,
-      isHigh ? 4 : 3,
+      3,
       pal.stem,
       pal.stem,
       0.0,
@@ -808,15 +811,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
 
       addSplineTube(
         mb,
-        [
-          nodeBase,
-          new THREE.Vector3(
-            lerp(nodeBase.x, crown.x, 0.5),
-            lerp(nodeBase.y, crown.y, 0.55),
-            lerp(nodeBase.z, crown.z, 0.5)
-          ),
-          crown,
-        ],
+        [nodeBase, crown],
         0.006,
         0.004,
         3,
@@ -845,8 +840,8 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
             up: new THREE.Vector3(0, 1, 0),
             length: spec.leafLength * 0.58 * leafScale,
             width: spec.leafWidth * 0.52 * leafScale * carpetWidthMul,
-            cols: isHigh ? 4 : 2,
-            rows: isHigh ? 3 : 2,
+            cols: 2,
+            rows: 2,
             profile: 'obcordate_lobe',
             curvature: 0.28,
             cupDepth: 0.08,
@@ -878,8 +873,8 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
             up: new THREE.Vector3(0, 1, 0),
             length: spec.leafLength * 0.54 * leafScale,
             width: spec.leafWidth * 0.46 * leafScale * carpetWidthMul,
-            cols: isHigh ? 4 : 2,
-            rows: isHigh ? 4 : 2,
+            cols: 2,
+            rows: 2,
             profile: 'obcordate_lobe',
             curvature: 0.22,
             cupDepth: 0.06,
@@ -922,11 +917,11 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
               leafScale *
               (pairs === 4 && side >= 2 ? 0.82 : 1.0) *
               carpetWidthMul,
-            cols: isHigh ? 4 : 2,
-            rows: isHigh ? 3 : 2,
+            cols: 2,
+            rows: 2,
             profile,
             curvature: spec.leafCurvature,
-            cupDepth: 0.2,
+            cupDepth: 0.14,
             waveAmp: spec.leafWave,
             waveFreq: 2,
             twistRad: (rng() - 0.5) * 0.16,
@@ -958,8 +953,8 @@ function buildGrassTuft(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLod
   const isHigh = lod === 'high';
 
   const bladeCount = spec.stemCount;
-  const segs = isHigh ? spec.nodesPerStem + 1 : 3;
-  const cols = isHigh && spec.leafWidth > 0.025 ? 2 : 1;
+  const segs = isHigh ? Math.min(4, spec.nodesPerStem) : 3;
+  const cols: number = 1;
   const grassWidthMul = isHigh ? 1.0 : 1.1;
 
   const goldenAngle = 2.39996323;
@@ -1092,6 +1087,64 @@ function addDichotomousThallus(
   mixColor(colBase, colTip, t0, c0);
   mixColor(colBase, colTip, t1, c1);
 
+  if (depth <= 1) {
+    // Crisp tapered 1-triangle terminal needle/thallus tip (50% fewer pinna tris, sharper botanical tip!)
+    const wBase = width * 0.58;
+    const v0 = mb.pushVertex(
+      pos.x - right.x * wBase,
+      pos.y - right.y * wBase,
+      pos.z - right.z * wBase,
+      realUp.x,
+      realUp.y,
+      realUp.z,
+      0.44,
+      t0,
+      c0.r,
+      c0.g,
+      c0.b,
+      h0,
+      th0,
+      ap0,
+      flexibility
+    );
+    const v1 = mb.pushVertex(
+      pos.x + right.x * wBase,
+      pos.y + right.y * wBase,
+      pos.z + right.z * wBase,
+      realUp.x,
+      realUp.y,
+      realUp.z,
+      0.56,
+      t0,
+      c0.r,
+      c0.g,
+      c0.b,
+      h0,
+      th0,
+      ap0,
+      flexibility
+    );
+    const vTip = mb.pushVertex(
+      end.x,
+      end.y,
+      end.z,
+      realUp.x,
+      realUp.y,
+      realUp.z,
+      0.5,
+      t1,
+      c1.r,
+      c1.g,
+      c1.b,
+      h1,
+      th1,
+      ap1,
+      flexibility
+    );
+    mb.pushTri(v0, v1, vTip);
+    return;
+  }
+
   const w0 = width * 0.5;
   const w1 = width * 0.44;
   const v0 = mb.pushVertex(
@@ -1163,8 +1216,6 @@ function addDichotomousThallus(
     flexibility
   );
   mb.pushQuad(v0, v1, v2, v3);
-
-  if (depth <= 1) return;
 
   // Y-fork bifurcation into 2 diverging pads sharing exact (end, h1, th1) at the fork
   const spread = 0.44 + (rng() - 0.5) * 0.14;
@@ -1266,7 +1317,7 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   if (spec.leafShape === 'moss_flame') {
     // 火焰莫斯 (Flame Moss): upward spiraling twisted flame ribbons with analytical grid normals
     const shootCount = spec.stemCount;
-    const segs = isHigh ? 16 : 8;
+    const segs = isHigh ? 10 : 7;
     const flameWidthMul = isHigh ? 1.0 : 1.1;
     const cTmp: ColorTriple = { r: 0, g: 0, b: 0 };
     const dU = new THREE.Vector3();
@@ -1444,8 +1495,8 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
           up: new THREE.Vector3(0, 1, 0),
           length: pinnaLen,
           width: pinnaW,
-          cols: 2,
-          rows: isHigh ? 3 : 2,
+          cols: 1,
+          rows: 2,
           profile: isFeather ? 'serrated' : 'lance',
           curvature: isWeeping ? 0.65 : 0.25,
           cupDepth: 0.08,
@@ -1498,7 +1549,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
     rhizomePts,
     0.032,
     0.022,
-    isHigh ? 6 : 4,
+    isHigh ? 5 : 4,
     pal.underside,
     pal.stem,
     0.0,
@@ -1510,7 +1561,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
   );
 
   // Small dark gripping aerial rootlets anchoring below y=0 into bark, rock crevices, or substrate
-  const rootletCount = 5;
+  const rootletCount = 4;
   const darkRoot: ColorTriple = { r: 0.06, g: 0.045, b: 0.03 };
   for (let i = 0; i < rootletCount; i++) {
     const t = (i + 0.5) / rootletCount;
@@ -1560,7 +1611,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
         [attach, midPt, bladeBase],
         isBuce ? 0.012 : 0.016,
         isBuce ? 0.008 : 0.011,
-        isHigh ? 5 : 3,
+        isHigh ? 4 : 3,
         pal.stem,
         pal.stem,
         lerp(0.0, 0.06, rPosT),
@@ -1583,8 +1634,8 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
         up: new THREE.Vector3(0, 1, 0),
         length: spec.leafLength * sizeScale,
         width: spec.leafWidth * sizeScale * epiphyteWidthMul,
-        cols: isHigh ? 8 : 4,
-        rows: isHigh ? 14 : 6,
+        cols: isBuce ? 2 : isHigh ? 4 : 2,
+        rows: isHigh ? 5 : 4,
         profile: isBuce ? 'spatulate' : 'heart',
         curvature: spec.leafCurvature,
         cupDepth: isBuce ? 0.14 : 0.16,
@@ -1627,7 +1678,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
         rachisPts,
         0.013,
         0.005,
-        isHigh ? 4 : 3,
+        3,
         pal.stem,
         pal.base,
         0.04,
@@ -1658,7 +1709,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
             length: pinnaL,
             width: pinnaL * 0.42 * epiphyteWidthMul,
             cols: 2,
-            rows: isHigh ? 4 : 3,
+            rows: isHigh ? 3 : 2,
             profile: 'serrated',
             curvature: 0.35,
             cupDepth: 0.1,
@@ -1695,7 +1746,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
         [attach, bladeStart],
         0.014,
         0.01,
-        isHigh ? 4 : 3,
+        3,
         pal.stem,
         pal.underside,
         lerp(0.0, 0.06, rPosT),
@@ -1713,14 +1764,15 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
 
       const mainBladeLen = spec.leafLength * (isWindelov ? 0.68 : 0.86) * sizeScale;
       const mainCurv = spec.leafCurvature * (isWindelov ? 0.55 : 1.0);
+      const fernMainRows = isHigh ? 5 : 4;
       addSculptedLeaf(mb, {
         origin: bladeStart,
         forward: fwd,
         up: new THREE.Vector3(0, 1, 0),
         length: mainBladeLen,
         width: spec.leafWidth * sizeScale * epiphyteWidthMul,
-        cols: isHigh ? 6 : 2,
-        rows: isHigh ? 12 : 6,
+        cols: 2,
+        rows: fernMainRows,
         profile: 'lance',
         curvature: mainCurv,
         cupDepth: 0.14,
@@ -1742,10 +1794,10 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
       });
 
       if (isWindelov) {
-        // Dichotomous antler-forked leaf tips welded to the exact main-blade spine apex!
+        // Dichotomous antler-forked leaf tips welded to exact vertex row (fernMainRows - 1) / fernMainRows!
         const bladeRight = new THREE.Vector3().crossVectors(fwd, WORLD_UP_REF).normalize();
         const bladeUp = new THREE.Vector3().crossVectors(bladeRight, fwd).normalize();
-        const vFork = 0.94;
+        const vFork = (fernMainRows - 1) / fernMainRows;
         const archAngle = mainCurv * vFork * vFork * 1.15;
         const alongDist = mainBladeLen * (vFork - 0.14 * mainCurv * vFork * vFork * vFork);
         const dropDist = -mainBladeLen * Math.sin(archAngle) * 0.42 * vFork;
@@ -1770,8 +1822,8 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
             up: bladeUp,
             length: spec.leafLength * 0.28 * sizeScale,
             width: spec.leafWidth * 0.24 * sizeScale * (isHigh ? 1.0 : 1.1),
-            cols: 2,
-            rows: isHigh ? 4 : 3,
+            cols: 1,
+            rows: 2,
             profile: 'narrow_strap',
             curvature: 0.42,
             cupDepth: 0.06,
@@ -1832,7 +1884,7 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
         [p0, p1, p2],
         0.016,
         0.01,
-        isHigh ? 5 : 3,
+        isHigh ? 4 : 3,
         pal.stem,
         pal.base,
         0.0,
@@ -1842,10 +1894,10 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
         spec.flexibility
       );
 
-      // Build high-subdivision organic 3D arched cordate lily pad with rounded basal cleft lobes!
+      // Build organic 3D arched cordate lily pad with rounded basal cleft lobes (even radialSegs keeps U=0.5 midrib exact!)
       const padRadius = spec.leafLength * 0.54 * (0.74 + 0.34 * Math.sin(frac * Math.PI * 0.7 + 0.4));
-      const radialSegs = isHigh ? 30 : 16;
-      const rings = isHigh ? 7 : 4;
+      const radialSegs = isHigh ? 20 : 14;
+      const rings = isHigh ? 5 : 4;
       const padTiltX = Math.cos(az) * 0.24 + (rng() - 0.5) * 0.08;
       const padTiltZ = Math.sin(az) * 0.24 + (rng() - 0.5) * 0.08;
       const padUp = new THREE.Vector3(-padTiltX, 1, -padTiltZ).normalize();
@@ -2020,7 +2072,7 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
         [rootPt, midPetiole, bladeStart],
         0.015,
         0.011,
-        isHigh ? 5 : 3,
+        isHigh ? 4 : 3,
         pal.stem,
         pal.underside,
         0.0,
@@ -2043,8 +2095,8 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
       up: new THREE.Vector3(0, 1, 0),
       length: spec.leafLength * sizeScale,
       width: spec.leafWidth * sizeScale * rosetteWidthMul,
-      cols: isHigh ? (isStrap ? 2 : 8) : 2,
-      rows: isHigh ? (isBullosa ? 14 : 12) : 5,
+      cols: isStrap ? 1 : 2,
+      rows: isHigh ? (isBullosa ? 6 : 5) : 4,
       profile: isStrap ? 'narrow_strap' : isSword ? 'lance' : 'ovate',
       curvature: spec.leafCurvature * (1.15 - 0.45 * frac),
       cupDepth: isBullosa ? 0.16 : 0.14,
@@ -2127,7 +2179,7 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
       stemPts,
       stemRadiusBase,
       stemRadiusBase * 0.48,
-      isHigh ? 5 : 3,
+      3,
       pal.underside,
       pal.stem,
       0.0,
@@ -2202,8 +2254,8 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
           up: tang,
           length: spec.leafLength * crownLeafScale,
           width: spec.leafWidth * crownLeafScale * stemLeafWidthMul,
-          cols: isHigh ? (isNeedle ? 2 : isBroad ? 6 : 4) : 2,
-          rows: isHigh ? (isSerrated ? 10 : isBroad ? 8 : 4) : isSerrated ? 4 : isBroad ? 4 : 2,
+          cols: isNeedle ? 1 : 2,
+          rows: isHigh ? (isSerrated ? 5 : isBroad ? 4 : 2) : isSerrated ? 3 : 2,
           profile: isSerrated
             ? 'serrated'
             : isNeedle
@@ -2214,7 +2266,7 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
                   : 'lance'
                 : 'ovate',
           curvature: spec.leafCurvature * (isNeedle ? -0.45 : 1.0), // Pine needles curve gently upward!
-          cupDepth: isNeedle ? 0.02 : 0.13,
+          cupDepth: isNeedle ? 0.02 : 0.11,
           waveAmp: spec.leafWave,
           waveFreq: 4.5,
           twistRad: (rng() - 0.5) * 0.16,
@@ -2273,7 +2325,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
         rachisPts,
         0.02,
         0.007,
-        isHigh ? 4 : 3,
+        3,
         pal.stem,
         pal.base,
         0.0,
@@ -2371,7 +2423,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
       stemPts,
       0.015,
       0.008,
-      isHigh ? 4 : 3,
+      3,
       pal.underside,
       pal.stem,
       0.0,
@@ -2503,12 +2555,12 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             forward: radDir,
             up: tang,
             length: radialReach,
-            width: radialReach * (isHigh ? 0.175 : 0.195),
-            cols: 2,
-            rows: isHigh ? 4 : 3,
+            width: radialReach * (isHigh ? 0.18 : 0.195),
+            cols: 1,
+            rows: 3,
             profile: 'narrow_strap',
             curvature: leafCurv,
-            cupDepth: 0.03,
+            cupDepth: 0.02,
             waveAmp: 0.05,
             waveFreq: 2,
             twistRad: 0,
@@ -2527,8 +2579,8 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             baseThinness: 0.08,
           });
 
-          // Wide-fanned feathery side pinnae pairs welded at exact vertex rows r=1,2,3 (High) or r=1,2 (Low)!
-          const pinnaStations = isHigh ? [0.25, 0.5, 0.75] : [1 / 3, 2 / 3];
+          // Wide-fanned tapered 1-tri feathery side pinnae pairs welded at exact vertex rows r=1,2!
+          const pinnaStations = [1 / 3, 2 / 3];
           for (let ps = 0; ps < pinnaStations.length; ps++) {
             const st = pinnaStations[ps];
             const archAngle = leafCurv * st * st * 1.15;
@@ -2541,7 +2593,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
 
             const hPinnaBase = clamp(parentH + leafHSpan * st, 0, 1);
             const thinPinnaBase = lerp(0.08, leafMaxThin, Math.sqrt(st));
-            const subLen = radialReach * (0.44 - 0.18 * st);
+            const subLen = radialReach * (0.48 - 0.16 * st);
 
             for (let side = -1; side <= 1; side += 2) {
               const pinnaDir = radDir
@@ -2556,7 +2608,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
                 pinnaDir,
                 leafUp,
                 subLen,
-                isHigh ? 0.0195 : 0.024,
+                isHigh ? 0.021 : 0.024,
                 1,
                 1,
                 pal.mature,
@@ -2615,7 +2667,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             length: spec.leafLength * tierScale,
             width: spec.leafWidth * tierScale * (isHigh ? 1.08 : 1.18),
             cols: 2,
-            rows: isHigh ? 6 : 3,
+            rows: isHigh ? 4 : 3,
             profile: 'serrated',
             curvature: spec.leafCurvature,
             cupDepth: 0.06,
@@ -2651,8 +2703,8 @@ function buildRibbonBlade(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   const isCorkscrew = spec.leafShape === 'ribbon_corkscrew';
 
   const bladeCount = spec.stemCount;
-  const segs = isHigh ? (isCorkscrew ? 24 : 13) : isCorkscrew ? 14 : 7;
-  const cols = isHigh ? 2 : 1;
+  const segs = isHigh ? (isCorkscrew ? 16 : 9) : isCorkscrew ? 11 : 6;
+  const cols: number = 1;
   const ribbonWidthMul = isHigh ? 1.0 : 1.06;
   const stride = cols + 1;
 

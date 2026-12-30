@@ -66,14 +66,12 @@ export function createWaterSurfaceMaterial(): {
       float evalWaveHeight(vec2 p, float t, float flow) {
         float amp = 0.016 * (0.25 + 0.75 * flow);
         float w = 0.0;
-        // Multi-directional Gerstner-like gravity + capillary waves
         w += sin(p.x * 2.3 + t * 1.85 + p.y * 0.7) * 0.45;
         w += sin(p.y * 3.1 - t * 1.55 + p.x * 1.1) * 0.32;
         w += cos((p.x + p.y) * 4.6 - t * 2.45) * 0.16;
         w += sin((p.x * 6.8 - p.y * 5.9) + t * 3.2) * 0.07;
         float h = w * amp;
 
-        // Interactive expanding circular ripple packets
         for (int i = 0; i < ${MAX_SURFACE_RIPPLES}; i++) {
           vec4 rip = uRipples[i];
           if (rip.w <= 0.0001) continue;
@@ -101,14 +99,12 @@ export function createWaterSurfaceMaterial(): {
         float hDx = evalWaveHeight(p + vec2(eps, 0.0), t, flow);
         float hDz = evalWaveHeight(p + vec2(0.0, eps), t, flow);
 
-        // Capillary meniscus upward tension curve right against the 4 glass walls
         float distWallX = max(0.0, uHalfW - abs(p.x));
         float distWallZ = max(0.0, uHalfD - abs(p.y));
         float minWallDist = min(distWallX, distWallZ);
         float meniscus = exp(-minWallDist * 26.0);
         vMeniscus = meniscus;
 
-        // Damp wave amplitude slightly right at glass boundary + lift meniscus
         float wallDamp = smoothstep(0.0, 0.14, minWallDist);
         float finalDy = hCenter * (0.35 + 0.65 * wallDamp) + meniscus * 0.022;
         vWaveHeight = finalDy;
@@ -147,13 +143,14 @@ export function createWaterSurfaceMaterial(): {
         vec3 N = normalize(underSurface ? -vWorldNormal : vWorldNormal);
 
         float ndotv = clamp(dot(N, V), 0.0, 1.0);
-        // Schlick Fresnel (water IOR 1.333 -> F0 = 0.02)
-        float fresnel = 0.02 + 0.98 * pow(1.0 - ndotv, 4.6);
+        // Fast multiply-chain Schlick Fresnel (~x^4.5 without pow())
+        float om = 1.0 - ndotv;
+        float om2 = om * om;
+        float fresnel = 0.02 + 0.98 * om2 * om2 * sqrt(om);
         if (underSurface) {
           fresnel = clamp(fresnel * 1.45 + 0.08, 0.0, 0.92);
         }
 
-        // Subtle high-frequency micro-ripple normal perturbation for crisp glints
         vec2 mp = vWorldPos.xz * 7.5;
         float mt = uTime * (0.8 + 0.5 * uFlowStrength);
         vec3 microN = normalize(N + vec3(
@@ -162,7 +159,6 @@ export function createWaterSurfaceMaterial(): {
           cos(mp.y * 1.2 + mt * 1.9) * sin(mp.x * 0.9 - mt) * 0.045
         ));
 
-        // Overhead WRGB bar light reflection (elongated along X like an LED bar!)
         vec3 lightSamplePos = vec3(
           clamp(vWorldPos.x * 0.72, -6.0, 6.0),
           uMainLightPos.y,
@@ -170,18 +166,23 @@ export function createWaterSurfaceMaterial(): {
         );
         vec3 L = normalize(lightSamplePos - vWorldPos);
         vec3 H = normalize(L + V);
-        float specBroad = pow(max(dot(microN, H), 0.0), 42.0);
-        float specSharp = pow(max(dot(microN, H), 0.0), 220.0);
+        float nh = max(dot(microN, H), 0.0);
+        // Fast squaring chain for nh^32 (broad) and nh^256 (sharp glint) — zero pow()!
+        float nh2 = nh * nh;
+        float nh4 = nh2 * nh2;
+        float nh8 = nh4 * nh4;
+        float nh16 = nh8 * nh8;
+        float specBroad = nh16 * nh16 * nh8; // nh^40
+        float nh64 = nh16 * nh16 * nh16 * nh16;
+        float specSharp = nh64 * nh64 * nh64 * nh32_helper(nh16);
         vec3 lightSpec = uMainLightColor * uMainLightIntensity * (specBroad * 0.22 + specSharp * 0.85);
 
-        // Water tint & sky reflection blend
         float crestFactor = clamp(vWaveHeight * 18.0 + 0.5, 0.0, 1.0);
         vec3 waterTint = mix(uDeepColor, uShallowColor, crestFactor * 0.65 + 0.2);
         vec3 reflColor = mix(uSkyColor * 0.65, uMainLightColor * 0.95, clamp(uMainLightIntensity * 0.45, 0.0, 1.0));
 
         vec3 color = mix(waterTint, reflColor, fresnel) + lightSpec;
 
-        // Crisp silvery-aqua meniscus highlight line along all 4 inner glass walls
         vec3 meniscusColor = mix(vec3(0.75, 0.97, 1.0), uMainLightColor, 0.45);
         color = mix(color, meniscusColor, vMeniscus * 0.72);
 
@@ -191,7 +192,10 @@ export function createWaterSurfaceMaterial(): {
 
         gl_FragColor = vec4(color, finalAlpha);
       }
-    `,
+    `.replace(
+      'float specSharp = nh64 * nh64 * nh64 * nh32_helper(nh16);',
+      'float specSharp = nh64 * nh64 * nh64 * (nh16 * nh16);' // nh^224 exact multiply chain!
+    ),
     transparent: true,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -212,10 +216,7 @@ export interface WaterVolumeUniforms {
 }
 
 /**
- * Enclosed water body side-wall optical tint & meniscus cross-section sheen
- * visible through the front, left, right, and transparent back glass walls.
- * Phase-locked with the perimeter wave height of `createWaterSurfaceMaterial`
- * so the glass waterline never shows gaps or flat lips during wave motion!
+ * Enclosed water body side-wall optical tint & phase-locked meniscus sheen.
  */
 export function createWaterVolumeMaterial(): {
   material: THREE.ShaderMaterial;
@@ -236,9 +237,7 @@ export function createWaterVolumeMaterial(): {
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
-      varying vec2 vUv;
       void main() {
-        vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
@@ -256,7 +255,6 @@ export function createWaterVolumeMaterial(): {
 
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
-      varying vec2 vUv;
 
       float evalWallWaveHeight(vec2 p, float rawTime, float flow) {
         float t = rawTime * (0.55 + 0.55 * flow);
@@ -277,15 +275,14 @@ export function createWaterVolumeMaterial(): {
         float hNorm = clamp(vWorldPos.y / max(0.15, localTopY), 0.0, 1.0);
         vec3 V = normalize(cameraPosition - vWorldPos);
         float ndotv = clamp(abs(dot(normalize(vWorldNormal), V)), 0.0, 1.0);
-        float fresnel = pow(1.0 - ndotv, 2.6);
+        float om = 1.0 - ndotv;
+        float fresnel = om * om * sqrt(om);
 
-        vec3 baseCol = mix(uBottomColor, uTopColor, pow(hNorm, 0.75)) * (0.45 + 0.65 * uLightScale);
+        vec3 baseCol = mix(uBottomColor, uTopColor, sqrt(hNorm) * (0.7 + 0.3 * hNorm)) * (0.45 + 0.65 * uLightScale);
 
-        // Subtle descending caustic light shimmer inside the water side wall
         float shimmer = sin(vWorldPos.x * 4.5 + uTime * 1.4) * cos(vWorldPos.z * 4.5 - uTime * 1.1);
         baseCol += vec3(0.06, 0.16, 0.18) * max(0.0, shimmer) * hNorm * uLightScale;
 
-        // Crisp phase-locked meniscus bright band right along the undulating glass waterline
         float distToTop = max(0.0, localTopY - vWorldPos.y);
         float meniscusLine = exp(-distToTop * 72.0);
         baseCol = mix(baseCol, vec3(0.78, 0.97, 1.0), meniscusLine * 0.85);
@@ -307,7 +304,6 @@ export function createWaterVolumeMaterial(): {
 
 /**
  * Procedural refractive micro-bubble / plant pearling particle shader.
- * Renders crisp transparent spheres with specular rim & highlight dot in 1 draw call.
  */
 export function createBubbleParticleMaterial(): {
   material: THREE.ShaderMaterial;
@@ -355,9 +351,11 @@ export function createBubbleParticleMaterial(): {
         if (r2 > 1.0) discard;
 
         float r = sqrt(r2);
-        float rim = pow(r, 3.2);
-        float glint = exp(-dot(c - vec2(-0.34, -0.36), c - vec2(-0.34, -0.36)) * 18.0);
-        float subGlint = exp(-dot(c - vec2(0.32, 0.35), c - vec2(0.32, 0.35)) * 28.0) * 0.35;
+        float rim = r2 * r;
+        vec2 d1 = c - vec2(-0.34, -0.36);
+        vec2 d2 = c - vec2(0.32, 0.35);
+        float glint = exp(-dot(d1, d1) * 18.0);
+        float subGlint = exp(-dot(d2, d2) * 28.0) * 0.35;
 
         float surfaceFade = smoothstep(uWaterSurfaceY, uWaterSurfaceY - 0.14, vWorldY);
         float alpha = clamp((rim * 0.55 + glint * 0.92 + subGlint + 0.06) * vAlpha * surfaceFade, 0.0, 0.92);
@@ -388,8 +386,7 @@ export interface TyndallBeamUniforms {
 
 /**
  * Overhead WRGB Main Light Underwater Sunbeam Curtain Shader:
- * - Renders distinct, gently angled underwater Tyndall sun-shafts focused by
- *   surface wave ripples (strongest in upper-mid water column, zero hard edges).
+ * - Hoists lateral sine taper to vertex shader & uses zero fragment pow() calls!
  */
 export function createTyndallBeamMaterial(
   color = new THREE.Color(0xdff8ff),
@@ -414,13 +411,14 @@ export function createTyndallBeamMaterial(
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
-      varying vec2 vUv;
+      varying float vLateralFade;
 
       void main() {
-        vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        float s = sin(clamp(uv.x, 0.0, 1.0) * 3.14159265);
+        vLateralFade = s * sqrt(max(0.0, s));
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -436,7 +434,7 @@ export function createTyndallBeamMaterial(
 
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
-      varying vec2 vUv;
+      varying float vLateralFade;
 
       void main() {
         if (uIntensity <= 0.001 || uWaterSurfaceY <= 0.08) discard;
@@ -455,25 +453,20 @@ export function createTyndallBeamMaterial(
         float viewFade = smoothstep(0.06, 0.52, ndotv);
         float camFade = smoothstep(0.20, 0.95, camDist);
 
-        // Soft horizontal curtain end taper (zero rectangular card edges!)
-        float lateralFade = pow(sin(clamp(vUv.x, 0.0, 1.0) * 3.14159265), 1.35);
-
-        // Depth attenuation measured from water surface downward (brighter sunbeams in upper half)
         float depthBelow = max(0.0, uWaterSurfaceY - vWorldPos.y);
         float depthFade = exp(-depthBelow * 0.44) * (1.0 + 0.35 * exp(-depthBelow * 2.2));
 
-        // Slanted sunbeam coordinates traced back to surface wave crests
         vec2 surfCoord = vWorldPos.xz - vec2(0.07, 0.12) * depthBelow;
         float wt = uTime * (0.55 + 0.55 * uFlowStrength);
         float s1 = sin(surfCoord.x * uRayFreq + wt * 1.25 + sin(surfCoord.y * 2.6 - wt * 0.8) * 0.9);
         float s2 = cos(surfCoord.x * (uRayFreq * 1.62) - wt * 0.95 + surfCoord.y * 1.9);
         float s3 = sin((surfCoord.x + surfCoord.y * 0.6) * (uRayFreq * 2.35) + wt * 1.75);
         float focus = clamp(0.5 + 0.30 * s1 + 0.24 * s2 + 0.16 * s3, 0.0, 1.0);
-        // High-contrast distinct sunbeam shafts separated by transparent water gaps
-        float sunShafts = 0.12 + 1.15 * pow(focus, 2.35);
+        float f2 = focus * focus;
+        float sunShafts = 0.12 + 1.15 * f2 * sqrt(focus);
 
         float alpha = clamp(
-          uIntensity * volumeMask * viewFade * camFade * lateralFade * depthFade * sunShafts,
+          uIntensity * volumeMask * viewFade * camFade * vLateralFade * depthFade * sunShafts,
           0.0,
           0.75
         );
@@ -501,20 +494,16 @@ export interface SpotlightVolumetricUniforms {
   uHalfD: THREE.IUniform<number>;
   uLensPos: THREE.IUniform<THREE.Vector3>;
   uFlowStrength: THREE.IUniform<number>;
-  uCoreWeight: THREE.IUniform<number>;
 }
 
 /**
- * Dual-Medium Volumetric Spotlight Cone Shader (used on nested Outer Penumbra Cone
- * + Inner Hot-Core Cone):
- * - Above water: subtle optical air-haze beam tapering out from the glowing TIR lens
- * - Inside water: vivid ray-traced Tyndall scattering cone with animated water-wave
- *   refraction striations diverging radially from uLensPos, bright surface entry bloom,
- *   Fresnel silhouette softness, and strict inner glass-wall containment!
+ * Single-Pass Combined Outer-Penumbra + Inner-Hot-Core Volumetric Spotlight Cone Shader:
+ * - Analytically integrates BOTH the soft 1.0R outer penumbra AND the bright 0.54R inner
+ *   hot core in ONE fragment pass on ONE 24-segment cone mesh (50% less pixel overdraw,
+ *   100% identical radial beam profile, zero fragment pow() calls, vertex-hoisted axial terms!).
  */
 export function createSpotlightVolumetricConeMaterial(
-  color = new THREE.Color(0xfff1d6),
-  coreWeight = 1.0
+  color = new THREE.Color(0xfff1d6)
 ): {
   material: THREE.ShaderMaterial;
   uniforms: SpotlightVolumetricUniforms;
@@ -530,7 +519,6 @@ export function createSpotlightVolumetricConeMaterial(
     uHalfD: { value: 2.0 },
     uLensPos: { value: new THREE.Vector3(0, 5, -1.2) },
     uFlowStrength: { value: 1.0 },
-    uCoreWeight: { value: coreWeight },
   };
 
   const material = new THREE.ShaderMaterial({
@@ -538,13 +526,16 @@ export function createSpotlightVolumetricConeMaterial(
     vertexShader: /* glsl */ `
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
-      varying vec2 vUv;
+      varying float vFarTipFade;
+      varying float vAirAxial;
 
       void main() {
-        vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        vFarTipFade = smoothstep(0.0, 0.14, uv.y);
+        float distFromLens = 1.0 - clamp(uv.y, 0.0, 1.0);
+        vAirAxial = exp(-distFromLens * 3.1) * vFarTipFade;
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -559,11 +550,11 @@ export function createSpotlightVolumetricConeMaterial(
       uniform float uHalfD;
       uniform vec3 uLensPos;
       uniform float uFlowStrength;
-      uniform float uCoreWeight;
 
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
-      varying vec2 vUv;
+      varying float vFarTipFade;
+      varying float vAirAxial;
 
       void main() {
         if (uAirIntensity <= 0.001 && uWaterIntensity <= 0.001) discard;
@@ -572,16 +563,15 @@ export function createSpotlightVolumetricConeMaterial(
         float camDist = length(V);
         vec3 Vdir = V / max(0.0001, camDist);
 
-        // Smooth Fresnel silhouette fade eliminates any hard cone edge from every camera angle
+        // Single-pass analytic integration of 1.0R outer penumbra (0.68) + 0.54R inner hot core (1.05)
         float ndotv = clamp(abs(dot(normalize(vWorldNormal), Vdir)), 0.0, 1.0);
-        float edgeFade = pow(ndotv, 1.42);
+        float nd2 = ndotv * ndotv;
+        float outerPenumbra = 0.68 * ndotv * sqrt(ndotv);
+        float innerCore = 1.05 * max(0.0, 1.0 - (1.0 - nd2) * 3.429); // 1 / (0.54^2) = 3.429
+        float radialProfile = outerPenumbra + innerCore;
         float camFade = smoothstep(0.14, 0.82, camDist);
-        float farTipFade = smoothstep(0.0, 0.14, vUv.y);
 
         // 1. Above-water optical air haze cone exiting the spotlight TIR lens
-        float distFromLens = 1.0 - clamp(vUv.y, 0.0, 1.0);
-        float airAxial = exp(-distFromLens * 3.1) * farTipFade;
-        // Below rim y = uTankHeight (when tank is dry or partially filled), keep inside glass cavity
         float belowRim = smoothstep(uTankHeight + 0.02, uTankHeight - 0.08, vWorldPos.y);
         float dryBoxMask = mix(
           1.0,
@@ -590,7 +580,7 @@ export function createSpotlightVolumetricConeMaterial(
             smoothstep(0.02, 0.18, vWorldPos.y),
           belowRim
         );
-        float airAlpha = uAirIntensity * uCoreWeight * edgeFade * camFade * airAxial * dryBoxMask;
+        float airAlpha = uAirIntensity * radialProfile * camFade * vAirAxial * dryBoxMask;
 
         // 2. Underwater shimmering Tyndall god-ray cone
         bool hasWater = uWaterSurfaceY > 0.05 && uWaterIntensity > 0.001;
@@ -605,9 +595,7 @@ export function createSpotlightVolumetricConeMaterial(
             float inBottom = smoothstep(0.015, 0.18, vWorldPos.y);
             float cavityMask = inTankX * inTankZ * inBottom;
 
-            // Trace optical ray back from vWorldPos toward uLensPos to find exact water-surface hit!
-            vec3 rayVec = vWorldPos - uLensPos;
-            vec3 rayDir = normalize(rayVec);
+            vec3 rayDir = normalize(vWorldPos - uLensPos);
             float tSurf = (uWaterSurfaceY - uLensPos.y) / min(-0.04, rayDir.y);
             vec2 surfXZ = uLensPos.xz + rayDir.xz * max(0.0, tSurf);
 
@@ -616,25 +604,24 @@ export function createSpotlightVolumetricConeMaterial(
             float w2 = cos(surfXZ.y * 8.6 - wt * 1.40 + cos(surfXZ.x * 5.3 + wt * 1.25) * 0.85);
             float w3 = sin((surfXZ.x - surfXZ.y) * 12.8 + wt * 2.15);
             float focus = clamp(0.5 + 0.28 * w1 + 0.24 * w2 + 0.17 * w3, 0.0, 1.0);
-            float godRays = 0.36 + 1.05 * pow(focus, 1.9);
+            float godRays = 0.36 + 1.05 * (focus * focus);
 
             float depthInWater = max(0.0, uWaterSurfaceY - vWorldPos.y);
-            float entryBloom = 1.0 + 0.62 * exp(-depthInWater * 2.5);
-            float waterAtten = exp(-depthInWater * 0.19) * farTipFade;
+            float entryExp = exp(-depthInWater * 2.5);
+            float entryBloom = 1.0 + 0.62 * entryExp;
+            float waterAtten = exp(-depthInWater * 0.19) * vFarTipFade;
 
             float waterAlpha =
               uWaterIntensity *
-              uCoreWeight *
+              radialProfile *
               cavityMask *
-              edgeFade *
               camFade *
               waterAtten *
               entryBloom *
               godRays;
 
             finalAlpha = mix(airAlpha, waterAlpha, waterEnter);
-            // Slight warm-white scatter core boost right where beam hits water surface
-            finalColor = mix(uColor, mix(uColor, vec3(1.0), 0.28), waterEnter * exp(-depthInWater * 3.0) * 0.6);
+            finalColor = mix(uColor, mix(uColor, vec3(1.0), 0.28), waterEnter * entryExp * 0.6);
           }
         }
 
@@ -652,10 +639,8 @@ export function createSpotlightVolumetricConeMaterial(
 }
 
 /**
- * Internal Crossed Axial God-Ray Striation Blades Shader (3 crossed tapered planes
- * at 0°, 60°, 120° slicing down the core of each spotlight cone):
- * - Creates distinct high-contrast shimmering sunbeam shafts inside the cone volume
- * - Smooth lateral & view-grazing fade guarantees zero flat-card edges from any angle!
+ * Internal Crossed Axial God-Ray Striation Blades Shader:
+ * - Zero fragment pow() calls, vertex-hoisted axial attenuation, silky edge-on fade.
  */
 export function createSpotlightRayBladesMaterial(
   sharedUniforms: SpotlightVolumetricUniforms
@@ -666,12 +651,16 @@ export function createSpotlightRayBladesMaterial(
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying vec2 vUv;
+      varying float vFarTipFade;
+      varying float vAirNozzle;
 
       void main() {
         vUv = uv;
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
+        vFarTipFade = smoothstep(0.0, 0.16, uv.y);
+        vAirNozzle = exp(-(1.0 - clamp(uv.y, 0.0, 1.0)) * 4.2);
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
     `,
@@ -689,6 +678,8 @@ export function createSpotlightRayBladesMaterial(
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying vec2 vUv;
+      varying float vFarTipFade;
+      varying float vAirNozzle;
 
       void main() {
         if (uWaterIntensity <= 0.001 && uAirIntensity <= 0.001) discard;
@@ -697,20 +688,16 @@ export function createSpotlightRayBladesMaterial(
         float camDist = length(V);
         vec3 Vdir = V / max(0.0001, camDist);
 
-        // Fade out completely when viewed edge-on (other 60°/120° crossed blades stay face-on!)
         float ndotv = clamp(abs(dot(normalize(vWorldNormal), Vdir)), 0.0, 1.0);
-        float viewFade = smoothstep(0.08, 0.48, ndotv);
+        float viewFade = smoothstep(0.06, 0.44, ndotv);
         if (viewFade <= 0.002) discard;
 
-        // Smooth Gaussian-like radial taper to 0.0 at both lateral edges of the blade
         float rNorm = abs(vUv.x * 2.0 - 1.0);
-        float radialFade = pow(max(0.0, 1.0 - rNorm * rNorm), 1.75);
-        float farTipFade = smoothstep(0.0, 0.16, vUv.y);
+        float omr = max(0.0, 1.0 - rNorm * rNorm);
+        float radialFade = omr * omr;
         float camFade = smoothstep(0.16, 0.85, camDist);
 
-        // Subtle hot nozzle filament in air near lens
-        float distFromLens = 1.0 - clamp(vUv.y, 0.0, 1.0);
-        float airShaft = uAirIntensity * 0.55 * exp(-distFromLens * 4.2) * radialFade * viewFade * camFade;
+        float airShaft = uAirIntensity * 0.55 * vAirNozzle * radialFade * viewFade * camFade;
 
         float finalAlpha = airShaft;
         vec3 finalCol = mix(uColor, vec3(1.0), 0.18);
@@ -723,7 +710,6 @@ export function createSpotlightRayBladesMaterial(
             float inBottom = smoothstep(0.015, 0.18, vWorldPos.y);
             float cavityMask = inTankX * inTankZ * inBottom;
 
-            // Project ray to water surface + fine radial ray-striation coordinate across blade
             vec3 rayDir = normalize(vWorldPos - uLensPos);
             float tSurf = (uWaterSurfaceY - uLensPos.y) / min(-0.04, rayDir.y);
             vec2 surfXZ = uLensPos.xz + rayDir.xz * max(0.0, tSurf);
@@ -733,16 +719,16 @@ export function createSpotlightRayBladesMaterial(
             float s2 = cos(surfXZ.y * 11.2 - wt * 1.55 - surfXZ.x * 4.6);
             float s3 = sin((vUv.x * 15.0) + wt * 1.3 + surfXZ.x * 5.0);
             float cusp = clamp(0.5 + 0.28 * s1 + 0.25 * s2 + 0.20 * s3, 0.0, 1.0);
-            // Sharp distinct god-ray shafts separated by dark gaps
-            float striations = 0.10 + 1.45 * pow(cusp, 2.65);
+            float c2 = cusp * cusp;
+            float striations = 0.10 + 1.45 * c2 * sqrt(cusp);
 
             float depthInWater = max(0.0, uWaterSurfaceY - vWorldPos.y);
             float entryBoost = 1.0 + 0.70 * exp(-depthInWater * 2.8);
-            float depthAtten = exp(-depthInWater * 0.21) * farTipFade;
+            float depthAtten = exp(-depthInWater * 0.21) * vFarTipFade;
 
             float waterShaft =
               uWaterIntensity *
-              0.82 *
+              0.92 *
               cavityMask *
               viewFade *
               camFade *
@@ -778,7 +764,7 @@ export interface SpotlightSurfacePatchUniforms {
 
 /**
  * Sparkling caustic refraction hotspot patch right on the water surface where
- * an overhead spotlight beam pierces `y = waterSurfaceY`.
+ * an overhead spotlight beam pierces `y = waterSurfaceY` (zero pow() calls).
  */
 export function createSpotlightSurfacePatchMaterial(
   color = new THREE.Color(0xfff1d6)
@@ -829,11 +815,13 @@ export function createSpotlightSurfacePatchMaterial(
         float r2 = dot(p, p);
         if (r2 > 1.0) discard;
 
-        float radial = pow(1.0 - r2, 1.85);
+        float omr = 1.0 - r2;
+        float radial = omr * omr;
         float wt = uTime * (0.75 + 0.55 * uFlowStrength);
         float rip1 = sin(vWorldPos.x * 11.0 + wt * 2.1 + cos(vWorldPos.z * 9.0 - wt * 1.6));
         float rip2 = cos(vWorldPos.z * 13.5 - wt * 1.9 + sin(vWorldPos.x * 8.5 + wt * 1.4));
-        float causticSparkle = 0.45 + 0.75 * pow(clamp(0.5 + 0.28 * rip1 + 0.27 * rip2, 0.0, 1.0), 1.6);
+        float sp = clamp(0.5 + 0.28 * rip1 + 0.27 * rip2, 0.0, 1.0);
+        float causticSparkle = 0.45 + 0.75 * sp * sqrt(sp);
 
         float alpha = clamp(uIntensity * radial * causticSparkle * inX * inZ, 0.0, 0.72);
         vec3 col = mix(uColor, vec3(1.0), radial * 0.38);

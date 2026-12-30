@@ -854,15 +854,12 @@ export class EnvironmentManager implements IEnvironmentModule {
     const H = this.spec.height * WATER_FILL_HEIGHT_RATIO;
     const D = this.spec.depth;
 
-    // 3 soft interior Z-depth atmospheric perspective veil planes inside back half of water
-    const zFractions = [-0.12, -0.28, -0.42];
-    for (const zf of zFractions) {
-      const plane = new THREE.Mesh(new THREE.PlaneGeometry(W, H), this.depthHazeMat);
-      plane.position.set(0, H * 0.5, D * zf);
-      plane.renderOrder = 9;
-      plane.raycast = () => {};
-      this.depthHazeGroup.add(plane);
-    }
+    // Single mid-back Z-depth atmospheric perspective veil plane (saves 2x full-tank overdraw)
+    const plane = new THREE.Mesh(new THREE.PlaneGeometry(W, H), this.depthHazeMat);
+    plane.position.set(0, H * 0.5, -D * 0.26);
+    plane.renderOrder = 9;
+    plane.raycast = () => {};
+    this.depthHazeGroup.add(plane);
   }
 
   private updateUnderwaterAtmosphere(waterSurfaceY: number, lightFactor: number): void {
@@ -881,7 +878,7 @@ export class EnvironmentManager implements IEnvironmentModule {
         .setHex(0x104452)
         .lerp(this.effectiveMainColor, 0.18);
       this.depthHazeMat.opacity =
-        0.022 * THREE.MathUtils.clamp(0.4 + lightFactor * 0.6, 0.2, 1.2) * yScale;
+        0.046 * THREE.MathUtils.clamp(0.4 + lightFactor * 0.6, 0.2, 1.2) * yScale;
     }
 
     // Engage smooth THREE.FogExp2 when camera enters or peers intimately into the water volume

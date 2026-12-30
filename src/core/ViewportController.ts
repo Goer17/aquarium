@@ -557,6 +557,16 @@ export class ViewportController {
     return this.toolMode;
   }
 
+  public isActivelyEditing(): boolean {
+    return (
+      Boolean((this.transformControls as unknown as { dragging?: boolean }).dragging) ||
+      this.isDirectDragging ||
+      this.isShovelStroking ||
+      this.isScissorsStroking ||
+      this.isPlantPainting
+    );
+  }
+
   public setActiveCatalogItem(item: CatalogItem | null): void {
     this.activeCatalogItem = item;
     if (item) {

@@ -499,7 +499,9 @@ export class FaunaManager implements IFaunaModule {
     mesh.name = `FaunaBatch_${speciesId}`;
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.customDepthMaterial = asset.depthMaterial;
-    mesh.castShadow = def?.category === 'fish' || bodyLen >= 0.28;
+    // Cast soft shadows ONLY from larger centerpiece fish (>= 4.8 cm: Discus, Angelfish, Bettas, Gouramis, Pleco, etc.)
+    // eliminating shadow-pass triangles from all small invertebrates & tiny nano fish!
+    mesh.castShadow = def?.category === 'fish' && bodyLen >= 0.48;
     mesh.receiveShadow = bodyLen >= 0.7;
     // Render RGBA-translucent fins & shrimp after terrain/plants/caustics (0..4) and before water/glass (8..48)
     mesh.renderOrder = asset.material.transparent ? 6 : 0;
@@ -553,14 +555,19 @@ export class FaunaManager implements IFaunaModule {
       batch.mesh.count = 0;
     }
 
+    let lastSpeciesId = '';
+    let lastBatch: SpeciesInstancedBatch | undefined;
+
     for (let i = 0; i < this.agents.length; i++) {
       const a = this.agents[i];
       if (!a.activeInWater) continue;
 
-      let batch = this.batches.get(a.speciesId);
+      let batch = a.speciesId === lastSpeciesId ? lastBatch : this.batches.get(a.speciesId);
       if (!batch || batch.mesh.count >= batch.capacity) {
         batch = this.ensureBatchCapacity(a.speciesId, (batch ? batch.capacity : 16) * 2);
       }
+      lastSpeciesId = a.speciesId;
+      lastBatch = batch;
 
       const idx = batch.mesh.count;
 
