@@ -130,7 +130,9 @@ export function getFishBottomClearance(
   const factor =
     def.id === 'koi_angelfish'
       ? 1.06
-      : Math.max(0.32, depthRatio * 0.56 * Math.sqrt(Math.min(1.4, finScale)) + 0.08 + pitchMargin);
+      : mp.caudalShape === 'halfmoon' || mp.analShape === 'betta_curtain'
+        ? Math.max(0.64, depthRatio * 1.65 + 0.14 + pitchMargin)
+        : Math.max(0.32, depthRatio * 0.56 * Math.sqrt(Math.min(1.4, finScale)) + 0.08 + pitchMargin);
   return Math.max(0.09, L * factor + 0.04);
 }
 
