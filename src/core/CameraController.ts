@@ -75,6 +75,7 @@ export class CameraController {
       this.camera.setViewOffset(w, h, this.currentRightInsetPx * 0.5, 0, w, h);
     } else {
       this.camera.clearViewOffset();
+      this.camera.updateProjectionMatrix();
     }
   }
 

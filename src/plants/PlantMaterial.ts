@@ -188,7 +188,7 @@ if (dot(wallPush, wallPush) > 1e-8) {
 }
 `;
 
-const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v5';
+const PLANT_PROGRAM_CACHE_KEY = 'aquarium-plant-pbr-sss-sway-v6';
 const PLANT_DEPTH_CACHE_KEY = 'aquarium-plant-depth-sway-v4';
 
 interface SharedPlantTextures {
@@ -336,6 +336,12 @@ varying vec2 vPlantUv;
         '#include <color_fragment>',
         `#include <color_fragment>
 // High-light anthocyanin apical color shift (长高发色) while preserving photographic leaf venation!
+float camDist = length(vViewPosition);
+#ifdef USE_MAP
+  // Prevent mipmap vein-groove darkening on ultra-fine feathery pinnae at overview distances
+  float fineDistLift = smoothstep(5.5, 16.0, camDist) * smoothstep(0.82, 0.96, vBotany.y) * 0.22;
+  diffuseColor.rgb *= (1.0 + fineDistLift);
+#endif
 float flushAmt = clamp(vInstanceState.y * (0.20 + 0.88 * vBotany.z), 0.0, 1.0);
 vec3 flushTarget = uFlushColor;
 #ifdef USE_MAP

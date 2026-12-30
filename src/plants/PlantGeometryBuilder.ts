@@ -639,10 +639,11 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
   if (spec.leafShape === 'decussate_carpet' || spec.leafShape === 'pillow_orbicular') {
     // Staurogyne repens & 微果草 (Micranthemum umbrosum): pillowy dome bush of 90° decussate opposite shoots
     const isOrbicular = spec.leafShape === 'pillow_orbicular';
-    const shootCount = isHigh ? spec.stemCount : Math.max(5, Math.round(spec.stemCount * 0.58));
-    const nodes = isHigh ? spec.nodesPerStem : Math.max(3, spec.nodesPerStem - 1);
+    const shootCount = spec.stemCount;
+    const nodes = spec.nodesPerStem;
     const leafCols = isHigh ? 4 : 2;
     const leafRows = isHigh ? (isOrbicular ? 4 : 5) : 3;
+    const lodWidthMul = isHigh ? 1.0 : 1.08;
     const goldenAngle = 2.39996323;
 
     for (let s = 0; s < shootCount; s++) {
@@ -720,7 +721,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
             forward: fwd,
             up: tang,
             length: spec.leafLength * sizeScale,
-            width: spec.leafWidth * sizeScale * (isOrbicular ? 1.08 : 1.0),
+            width: spec.leafWidth * sizeScale * (isOrbicular ? 1.08 : 1.0) * lodWidthMul,
             cols: leafCols,
             rows: leafRows,
             profile: isOrbicular ? 'ovate' : 'lance',
@@ -749,8 +750,10 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
   }
 
   // Creeping stolon/runner cushion tuft (HC Cuba, Monte Carlo, Glosso, Hydrocotyle tripartita, Marsilea)
-  const runnerCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.55));
-  const nodesPerRunner = isHigh ? spec.nodesPerStem : Math.max(2, spec.nodesPerStem - 1);
+  // Preserve 100% identical runner & node counts across High/Low LOD (only simplify quad subdivisions!)
+  const runnerCount = spec.stemCount;
+  const nodesPerRunner = spec.nodesPerStem;
+  const carpetWidthMul = isHigh ? 1.0 : 1.08;
 
   for (let r = 0; r < runnerCount; r++) {
     const ringFrac = runnerCount <= 1 ? 0 : r / (runnerCount - 1);
@@ -841,7 +844,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
             forward: fwd,
             up: new THREE.Vector3(0, 1, 0),
             length: spec.leafLength * 0.58 * leafScale,
-            width: spec.leafWidth * 0.52 * leafScale,
+            width: spec.leafWidth * 0.52 * leafScale * carpetWidthMul,
             cols: isHigh ? 4 : 2,
             rows: isHigh ? 3 : 2,
             profile: 'obcordate_lobe',
@@ -874,7 +877,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
             forward: fwd,
             up: new THREE.Vector3(0, 1, 0),
             length: spec.leafLength * 0.54 * leafScale,
-            width: spec.leafWidth * 0.46 * leafScale,
+            width: spec.leafWidth * 0.46 * leafScale * carpetWidthMul,
             cols: isHigh ? 4 : 2,
             rows: isHigh ? 4 : 2,
             profile: 'obcordate_lobe',
@@ -901,7 +904,7 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
         // HC Cuba, Monte Carlo, Glossostigma: 90° decussate paired cupped ovate or spatulate cushion leaflets
         const profile = spec.leafShape === 'spatulate' ? 'spatulate' : 'ovate';
         const decussateYaw = yawBase + n * (Math.PI * 0.5);
-        const pairs = isHigh && n === 0 && r < 4 ? 4 : 2;
+        const pairs = n === 0 && r < 4 ? 4 : 2;
         for (let side = 0; side < pairs; side++) {
           const a =
             pairs === 4
@@ -914,7 +917,11 @@ function buildCreepingCarpet(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pla
             forward: fwd,
             up: new THREE.Vector3(0, 1, 0),
             length: spec.leafLength * leafScale * (pairs === 4 && side >= 2 ? 0.82 : 1.0),
-            width: spec.leafWidth * leafScale * (pairs === 4 && side >= 2 ? 0.82 : 1.0),
+            width:
+              spec.leafWidth *
+              leafScale *
+              (pairs === 4 && side >= 2 ? 0.82 : 1.0) *
+              carpetWidthMul,
             cols: isHigh ? 4 : 2,
             rows: isHigh ? 3 : 2,
             profile,
@@ -950,9 +957,10 @@ function buildGrassTuft(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLod
   const pal = buildPalette(spec);
   const isHigh = lod === 'high';
 
-  const bladeCount = isHigh ? spec.stemCount : Math.max(9, Math.round(spec.stemCount * 0.42));
+  const bladeCount = spec.stemCount;
   const segs = isHigh ? spec.nodesPerStem + 1 : 3;
   const cols = isHigh && spec.leafWidth > 0.025 ? 2 : 1;
+  const grassWidthMul = isHigh ? 1.0 : 1.1;
 
   const goldenAngle = 2.39996323;
   for (let b = 0; b < bladeCount; b++) {
@@ -994,7 +1002,7 @@ function buildGrassTuft(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantLod
       const cy = height;
       const cz = bz + dirZ * reach + perpZ * wiggle;
 
-      const halfW = 0.5 * spec.leafWidth * Math.pow(1 - v * 0.94, 0.58);
+      const halfW = 0.5 * spec.leafWidth * grassWidthMul * Math.pow(1 - v * 0.94, 0.58);
       mixColor(pal.stem, pal.base, Math.pow(v, 0.7), cTmp);
       if (v > 0.7) {
         mixColor(cTmp, pal.highLight, (v - 0.7) * 0.5, cTmp);
@@ -1221,8 +1229,10 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
 
   if (spec.leafShape === 'moss_riccia' || spec.leafShape === 'moss_coral') {
     // Riccia fluitans & Riccardia coral moss: hemispherical Y-forking dichotomous thallus cushion
-    const sprigCount = isHigh ? spec.stemCount : Math.max(8, Math.round(spec.stemCount * 0.45));
+    const sprigCount = spec.stemCount;
     const maxDepth = isHigh ? 3 : 2;
+    const lenComp = isHigh ? 1.0 : 1.38;
+    const widthComp = isHigh ? 1.0 : 1.12;
     for (let i = 0; i < sprigCount; i++) {
       const az = (i / sprigCount) * Math.PI * 2 + (rng() - 0.5) * 0.4;
       const elev = 0.25 + rng() * 1.15;
@@ -1234,19 +1244,20 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
         Math.sin(az) * Math.cos(elev)
       ).normalize();
       const up = new THREE.Vector3(-Math.sin(az) * 0.25, 1, Math.cos(az) * 0.25).normalize();
+      const subRng = createRng(spec.seed + i * 997 + 41);
       addDichotomousThallus(
         mb,
         start,
         dir,
         up,
-        spec.leafLength * (0.8 + 0.35 * rng()),
-        spec.leafWidth,
+        spec.leafLength * (0.8 + 0.35 * rng()) * lenComp,
+        spec.leafWidth * widthComp,
         maxDepth,
         maxDepth,
         pal.underside,
         pal.base,
         spec.flexibility,
-        rng
+        subRng
       );
     }
     return;
@@ -1254,8 +1265,9 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
 
   if (spec.leafShape === 'moss_flame') {
     // 火焰莫斯 (Flame Moss): upward spiraling twisted flame ribbons with analytical grid normals
-    const shootCount = isHigh ? spec.stemCount : Math.max(10, Math.round(spec.stemCount * 0.48));
-    const segs = isHigh ? 16 : 9;
+    const shootCount = spec.stemCount;
+    const segs = isHigh ? 16 : 8;
+    const flameWidthMul = isHigh ? 1.0 : 1.1;
     const cTmp: ColorTriple = { r: 0, g: 0, b: 0 };
     const dU = new THREE.Vector3();
     const dV = new THREE.Vector3();
@@ -1280,7 +1292,12 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
         const cx = bx + Math.cos(angle) * spiralAmp * v;
         const cy = -0.02 + (hMax + 0.02) * v;
         const cz = bz + Math.sin(angle) * spiralAmp * v;
-        const halfW = 0.5 * spec.leafWidth * (0.6 + 0.5 * Math.sin(v * Math.PI)) * (1 - 0.55 * v * v);
+        const halfW =
+          0.5 *
+          spec.leafWidth *
+          flameWidthMul *
+          (0.6 + 0.5 * Math.sin(v * Math.PI)) *
+          (1 - 0.55 * v * v);
         const rx = Math.cos(angle + Math.PI * 0.5);
         const rz = Math.sin(angle + Math.PI * 0.5);
 
@@ -1336,8 +1353,8 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   }
 
   // Pinnate frond mosses: Christmas Moss (fir-branch), Weeping Moss (cascading), Fissidens (feather)
-  const frondCount = isHigh ? spec.stemCount : Math.max(8, Math.round(spec.stemCount * 0.48));
-  const pinnaPairs = isHigh ? spec.nodesPerStem : Math.max(3, Math.round(spec.nodesPerStem * 0.55));
+  const frondCount = spec.stemCount;
+  const pinnaPairs = spec.nodesPerStem;
   const isWeeping = spec.leafShape === 'moss_weeping';
   const isFeather = spec.leafShape === 'moss_feather';
 
@@ -1411,7 +1428,7 @@ function buildMossCushion(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
         : 1.05 - 0.82 * t; // Triangular Christmas fir silhouette!
 
       const pinnaLen = spec.leafWidth * (isFeather ? 0.75 : 0.92) * Math.max(0.18, pinnaEnvelope);
-      const pinnaW = isFeather ? 0.024 : 0.032;
+      const pinnaW = (isFeather ? 0.024 : 0.032) * (isHigh ? 1.0 : 1.1);
 
       for (let side = -1; side <= 1; side += 2) {
         const pinnaDir = tang
@@ -1493,7 +1510,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
   );
 
   // Small dark gripping aerial rootlets anchoring below y=0 into bark, rock crevices, or substrate
-  const rootletCount = isHigh ? 6 : 3;
+  const rootletCount = 5;
   const darkRoot: ColorTriple = { r: 0.06, g: 0.045, b: 0.03 };
   for (let i = 0; i < rootletCount; i++) {
     const t = (i + 0.5) / rootletCount;
@@ -1508,7 +1525,8 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
     addSplineTube(mb, [base, tip], 0.007, 0.003, 3, pal.stem, darkRoot, 0, 0.01, 0, 0, 0.05);
   }
 
-  const leafCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.55));
+  const leafCount = spec.stemCount;
+  const epiphyteWidthMul = isHigh ? 1.0 : 1.05;
   const goldenAngle = 2.39996323;
 
   for (let i = 0; i < leafCount; i++) {
@@ -1564,9 +1582,9 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
         forward: fwd,
         up: new THREE.Vector3(0, 1, 0),
         length: spec.leafLength * sizeScale,
-        width: spec.leafWidth * sizeScale,
-        cols: isHigh ? 8 : 6,
-        rows: isHigh ? 14 : 9,
+        width: spec.leafWidth * sizeScale * epiphyteWidthMul,
+        cols: isHigh ? 8 : 4,
+        rows: isHigh ? 14 : 6,
         profile: isBuce ? 'spatulate' : 'heart',
         curvature: spec.leafCurvature,
         cupDepth: isBuce ? 0.14 : 0.16,
@@ -1592,7 +1610,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
       const elev = lerp(0.45, 1.08, frac);
       const dirH = new THREE.Vector3(Math.cos(az), 0, Math.sin(az));
       const sideH = new THREE.Vector3(-Math.sin(az), 0, Math.cos(az));
-      const segs = isHigh ? 6 : 4;
+      const segs = 6;
       const rachisPts: THREE.Vector3[] = [];
 
       for (let s = 0; s <= segs; s++) {
@@ -1638,9 +1656,9 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
             forward: pDir,
             up: new THREE.Vector3(0, 1, 0),
             length: pinnaL,
-            width: pinnaL * 0.42,
+            width: pinnaL * 0.42 * epiphyteWidthMul,
             cols: 2,
-            rows: isHigh ? 4 : 2,
+            rows: isHigh ? 4 : 3,
             profile: 'serrated',
             curvature: 0.35,
             cupDepth: 0.1,
@@ -1700,9 +1718,9 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
         forward: fwd,
         up: new THREE.Vector3(0, 1, 0),
         length: mainBladeLen,
-        width: spec.leafWidth * sizeScale,
-        cols: isHigh ? 6 : 4,
-        rows: isHigh ? 12 : 8,
+        width: spec.leafWidth * sizeScale * epiphyteWidthMul,
+        cols: isHigh ? 6 : 2,
+        rows: isHigh ? 12 : 6,
         profile: 'lance',
         curvature: mainCurv,
         cupDepth: 0.14,
@@ -1737,7 +1755,7 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
           .addScaledVector(bladeUp, dropDist);
         const hFork = 0.18 + 0.54 * vFork;
         const thinFork = lerp(0.08, 0.85, Math.sqrt(vFork));
-        const forkCount = isHigh ? 4 : 3;
+        const forkCount = 4;
 
         for (let fk = 0; fk < forkCount; fk++) {
           const spreadT = (fk / (forkCount - 1)) * 2 - 1; // -1..1
@@ -1751,9 +1769,9 @@ function buildRhizomeEpiphyte(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Pl
             forward: forkDir,
             up: bladeUp,
             length: spec.leafLength * 0.28 * sizeScale,
-            width: spec.leafWidth * 0.24 * sizeScale,
+            width: spec.leafWidth * 0.24 * sizeScale * (isHigh ? 1.0 : 1.1),
             cols: 2,
-            rows: isHigh ? 4 : 2,
+            rows: isHigh ? 4 : 3,
             profile: 'narrow_strap',
             curvature: 0.42,
             cupDepth: 0.06,
@@ -1787,7 +1805,8 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
   const rng = createRng(spec.seed);
   const pal = buildPalette(spec);
   const isHigh = lod === 'high';
-  const leafCount = isHigh ? spec.stemCount : Math.max(6, Math.round(spec.stemCount * 0.55));
+  const leafCount = spec.stemCount;
+  const rosetteWidthMul = isHigh ? 1.0 : 1.06;
   const goldenAngle = 2.39996323;
 
   if (spec.leafShape === 'lotus_pad') {
@@ -1825,8 +1844,8 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
 
       // Build high-subdivision organic 3D arched cordate lily pad with rounded basal cleft lobes!
       const padRadius = spec.leafLength * 0.54 * (0.74 + 0.34 * Math.sin(frac * Math.PI * 0.7 + 0.4));
-      const radialSegs = isHigh ? 30 : 20;
-      const rings = isHigh ? 7 : 5;
+      const radialSegs = isHigh ? 30 : 16;
+      const rings = isHigh ? 7 : 4;
       const padTiltX = Math.cos(az) * 0.24 + (rng() - 0.5) * 0.08;
       const padTiltZ = Math.sin(az) * 0.24 + (rng() - 0.5) * 0.08;
       const padUp = new THREE.Vector3(-padTiltX, 1, -padTiltZ).normalize();
@@ -2023,9 +2042,9 @@ function buildRosetteCrown(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plant
       forward: fwd,
       up: new THREE.Vector3(0, 1, 0),
       length: spec.leafLength * sizeScale,
-      width: spec.leafWidth * sizeScale,
-      cols: isHigh ? (isStrap ? 2 : 8) : isStrap ? 2 : 6,
-      rows: isHigh ? (isBullosa ? 14 : 12) : 8,
+      width: spec.leafWidth * sizeScale * rosetteWidthMul,
+      cols: isHigh ? (isStrap ? 2 : 8) : 2,
+      rows: isHigh ? (isBullosa ? 14 : 12) : 5,
       profile: isStrap ? 'narrow_strap' : isSword ? 'lance' : 'ovate',
       curvature: spec.leafCurvature * (1.15 - 0.45 * frac),
       cupDepth: isBullosa ? 0.16 : 0.14,
@@ -2056,12 +2075,13 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   const pal = buildPalette(spec);
   const isHigh = lod === 'high';
 
-  const baseStems = spec.stemCount + (isHigh ? 1 : 0);
-  const stemCount = isHigh ? baseStems : Math.max(3, Math.round(spec.stemCount * 0.65));
-  const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.58));
+  // Preserve 100% identical stem count, node count, and whorl leaf count across High/Low LOD (zero foliage pop!)
+  const stemCount = spec.stemCount + 1;
+  const nodes = spec.nodesPerStem;
   const isNeedle = spec.leafShape === 'stem_needle';
   const isSerrated = spec.leafShape === 'stem_serrated';
   const isBroad = spec.leafShape === 'stem_broad';
+  const stemLeafWidthMul = isNeedle ? (isHigh ? 1.22 : 1.34) : isHigh ? 1.0 : 1.08;
   const goldenAngle = 2.39996323;
 
   for (let s = 0; s < stemCount; s++) {
@@ -2119,11 +2139,7 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
 
     // Opposite-leaved stems keep exact 2-leaf decussate pairs in both LODs!
     const isOpposite = spec.whorlCount === 2;
-    const whorlN = isOpposite
-      ? 2
-      : isHigh
-        ? spec.whorlCount
-        : Math.max(3, Math.ceil(spec.whorlCount * 0.65));
+    const whorlN = isOpposite ? 2 : spec.whorlCount;
     const stemPhaseYaw = rng() * Math.PI * 2;
     const leafColBase: ColorTriple = { r: 0, g: 0, b: 0 };
     const leafColTip: ColorTriple = { r: 0, g: 0, b: 0 };
@@ -2185,9 +2201,9 @@ function buildWhorledStem(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
           forward: fwd,
           up: tang,
           length: spec.leafLength * crownLeafScale,
-          width: spec.leafWidth * crownLeafScale,
-          cols: isHigh ? (isNeedle ? 2 : isBroad ? 6 : 4) : isNeedle ? 2 : isBroad ? 4 : 2,
-          rows: isHigh ? (isSerrated ? 10 : isBroad ? 8 : 4) : isSerrated ? 6 : isBroad ? 5 : 2,
+          width: spec.leafWidth * crownLeafScale * stemLeafWidthMul,
+          cols: isHigh ? (isNeedle ? 2 : isBroad ? 6 : 4) : 2,
+          rows: isHigh ? (isSerrated ? 10 : isBroad ? 8 : 4) : isSerrated ? 4 : isBroad ? 4 : 2,
           profile: isSerrated
             ? 'serrated'
             : isNeedle
@@ -2230,8 +2246,10 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
 
   if (spec.leafShape === 'frond_lacy') {
     // 水芹 (Ceratopteris thalictroides / Water Sprite): rosette of tall lacy bi-pinnate antler fronds
-    const frondCount = isHigh ? spec.stemCount : Math.max(5, Math.round(spec.stemCount * 0.6));
-    const pinnaNodes = isHigh ? spec.nodesPerStem : 4;
+    const frondCount = spec.stemCount;
+    const pinnaNodes = spec.nodesPerStem;
+    const lacyLenComp = isHigh ? 1.0 : 1.72;
+    const lacyWidthComp = isHigh ? 1.0 : 1.22;
     const goldenAngle = 2.39996323;
 
     for (let f = 0; f < frondCount; f++) {
@@ -2281,19 +2299,20 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             .addScaledVector(sideH, side * 0.84)
             .normalize();
           const hFrondNode = 0.92 * (ptIdx / maxRachisIdx);
+          const subRng = createRng(spec.seed + f * 997 + k * 67 + (side > 0 ? 13 : 29));
           addDichotomousThallus(
             mb,
             node,
             pDir,
             new THREE.Vector3(0, 1, 0),
-            pinnaLen * 0.58,
-            0.036,
+            pinnaLen * 0.58 * lacyLenComp,
+            0.038 * lacyWidthComp,
             isHigh ? 2 : 1,
             isHigh ? 2 : 1,
             pal.mature,
             pal.base,
             spec.flexibility,
-            rng,
+            subRng,
             hFrondNode,
             Math.min(1.0, hFrondNode + 0.06),
             0.08,
@@ -2308,8 +2327,9 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
   }
 
   // Pagoda Whorl (宝塔草 Limnophila), Fan Whorl (绿菊花草 Cabomba), Plumose Whorl (羽毛草 Myriophyllum)
-  const stemCount = isHigh ? spec.stemCount : Math.max(3, Math.round(spec.stemCount * 0.65));
-  const nodes = isHigh ? spec.nodesPerStem : Math.max(6, Math.round(spec.nodesPerStem * 0.6));
+  // Preserve 100% identical stem count & whorl node count across High/Low LOD so foliage NEVER pops!
+  const stemCount = spec.stemCount;
+  const nodes = spec.nodesPerStem;
   const goldenAngle = 2.39996323;
 
   for (let s = 0; s < stemCount; s++) {
@@ -2383,7 +2403,9 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
 
       if (spec.leafShape === 'whorl_fan') {
         // 绿菊花草 (Cabomba aquatica): opposite semicircular fan-dissected thread whorls with connected petioles!
-        const rays = isHigh ? 6 : 3;
+        const rays = isHigh ? 6 : 5;
+        const cabLenComp = isHigh ? 1.0 : 1.74;
+        const cabWidth = isHigh ? 0.021 : 0.026;
         for (let side = 0; side < 2; side++) {
           const fanCenterYaw = baseYaw + side * Math.PI;
           const radialOut = frameX
@@ -2421,19 +2443,20 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
               .addScaledVector(tang, 0.16 + 0.14 * Math.cos(fanSpread))
               .normalize();
 
+            const subRng = createRng(spec.seed + s * 997 + k * 67 + side * 19 + ray * 7);
             addDichotomousThallus(
               mb,
               petioleTip,
               rayDir,
               tang,
-              spec.leafLength * 0.58 * tierScale,
-              0.018,
+              spec.leafLength * 0.58 * tierScale * cabLenComp,
+              cabWidth,
               isHigh ? 2 : 1,
               isHigh ? 2 : 1,
               pal.mature,
               t > 0.8 ? pal.highLight : pal.base,
               spec.flexibility,
-              rng,
+              subRng,
               hPetiole,
               Math.min(1.0, hPetiole + 0.036),
               0.08,
@@ -2480,9 +2503,9 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             forward: radDir,
             up: tang,
             length: radialReach,
-            width: radialReach * 0.15,
+            width: radialReach * (isHigh ? 0.175 : 0.195),
             cols: 2,
-            rows: isHigh ? 4 : 2,
+            rows: isHigh ? 4 : 3,
             profile: 'narrow_strap',
             curvature: leafCurv,
             cupDepth: 0.03,
@@ -2504,8 +2527,8 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             baseThinness: 0.08,
           });
 
-          // Wide-fanned feathery side pinnae pairs welded at exact vertex rows r=1,2,3 (High) or r=1 (Low)!
-          const pinnaStations = isHigh ? [0.25, 0.5, 0.75] : [0.5];
+          // Wide-fanned feathery side pinnae pairs welded at exact vertex rows r=1,2,3 (High) or r=1,2 (Low)!
+          const pinnaStations = isHigh ? [0.25, 0.5, 0.75] : [1 / 3, 2 / 3];
           for (let ps = 0; ps < pinnaStations.length; ps++) {
             const st = pinnaStations[ps];
             const archAngle = leafCurv * st * st * 1.15;
@@ -2533,7 +2556,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
                 pinnaDir,
                 leafUp,
                 subLen,
-                isHigh ? 0.015 : 0.018,
+                isHigh ? 0.0195 : 0.024,
                 1,
                 1,
                 pal.mature,
@@ -2553,19 +2576,19 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
 
         const fullReach = spec.leafLength * 1.16 * tierScale;
         if (k === stemNodes) {
-          const outerCount = isHigh ? 10 : 7;
+          const outerCount = 10;
           for (let w = 0; w < outerCount; w++) {
             const yaw = baseYaw + (w / outerCount) * Math.PI * 2;
             renderPagodaLeaflet(node, hNode, yaw, 0.03 + 0.04 * (w % 2), fullReach * 0.96, true);
           }
-          const innerCount = isHigh ? 7 : 5;
+          const innerCount = 7;
           for (let w = 0; w < innerCount; w++) {
             const yaw = baseYaw + 0.31 + (w / innerCount) * Math.PI * 2;
             renderPagodaLeaflet(node, hNode, yaw, 0.18, fullReach * 0.58, true);
           }
         } else {
           // Slight alternating micro-pitch across leaflets so wheels look organically feathery rather than laser-flat
-          const whorlSegs = isHigh ? Math.max(9, spec.whorlCount) : 6;
+          const whorlSegs = Math.max(9, spec.whorlCount);
           const wheelPitch = lerp(-0.05, 0.08, t);
           for (let w = 0; w < whorlSegs; w++) {
             const yaw = baseYaw + (w / whorlSegs) * Math.PI * 2;
@@ -2575,7 +2598,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
         }
       } else {
         // 羽毛草 (Myriophyllum): whorls of 4-5 gracefully drooping herringbone feather leaves
-        const whorlSegs = isHigh ? spec.whorlCount : 3;
+        const whorlSegs = spec.whorlCount;
         for (let w = 0; w < whorlSegs; w++) {
           const yaw = baseYaw + (w / whorlSegs) * Math.PI * 2;
           const pitch = k === stemNodes ? 0.48 : 0.18;
@@ -2590,7 +2613,7 @@ function buildFeatheryWhorl(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: Plan
             forward: fwd,
             up: tang,
             length: spec.leafLength * tierScale,
-            width: spec.leafWidth * tierScale,
+            width: spec.leafWidth * tierScale * (isHigh ? 1.08 : 1.18),
             cols: 2,
             rows: isHigh ? 6 : 3,
             profile: 'serrated',
@@ -2627,9 +2650,10 @@ function buildRibbonBlade(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
   const isHigh = lod === 'high';
   const isCorkscrew = spec.leafShape === 'ribbon_corkscrew';
 
-  const bladeCount = isHigh ? spec.stemCount : Math.max(5, Math.round(spec.stemCount * 0.55));
-  const segs = isHigh ? (isCorkscrew ? 24 : 13) : isCorkscrew ? 12 : 6;
+  const bladeCount = spec.stemCount;
+  const segs = isHigh ? (isCorkscrew ? 24 : 13) : isCorkscrew ? 14 : 7;
   const cols = isHigh ? 2 : 1;
+  const ribbonWidthMul = isHigh ? 1.0 : 1.06;
   const stride = cols + 1;
 
   const goldenAngle = 2.39996323;
@@ -2673,7 +2697,7 @@ function buildRibbonBlade(mb: MeshBuilder, spec: PlantBotanicalSpec, lod: PlantL
       const wz = perpZ * cosP + dirZ * sinP;
 
       const taper = v < 0.85 ? 0.82 + 0.18 * Math.sin((v / 0.85) * Math.PI * 0.5) : 1 - ((v - 0.85) / 0.15) * 0.88;
-      const halfW = 0.5 * spec.leafWidth * taper;
+      const halfW = 0.5 * spec.leafWidth * ribbonWidthMul * taper;
 
       mixColor(pal.stem, pal.base, Math.min(1, v * 1.4), cTmp);
       if (v > 0.68) {

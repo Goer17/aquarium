@@ -1064,12 +1064,15 @@ export class PlantManager implements IPlantModule {
     lowToHighSq: number;
   } {
     const totalPlants = this.orderedPlants.length;
-    const densityFactor = clamp(1 - (totalPlants - 140) / 950, 0.54, 1.0);
+    // Keep 100% High-LOD across all normal orbiting & zooming distances (0 .. maxDim * 3.65, min 16u, max 52u);
+    // only taper gently at far distance in extreme >900-instance mega-carpets.
+    const densityFactor =
+      totalPlants <= 900 ? 1.0 : clamp(1 - (totalPlants - 900) / 2800, 0.75, 1.0);
     const maxDim = Math.max(this.tankSpec.width, this.tankSpec.depth, this.tankSpec.height);
-    const catFactor = spec.category === 'foreground' ? 0.88 : 1.0;
-    const baseLodDist = clamp(maxDim * 1.18, 2.6, 13.5) * densityFactor * catFactor;
-    const highToLowSq = (baseLodDist + 0.28) * (baseLodDist + 0.28);
-    const lowToHighSq = Math.max(1.2, baseLodDist - 0.28) ** 2;
+    const catFactor = spec.category === 'foreground' ? 0.95 : 1.0;
+    const baseLodDist = clamp(maxDim * 3.65, 16.0, 52.0) * densityFactor * catFactor;
+    const highToLowSq = (baseLodDist + 0.8) * (baseLodDist + 0.8);
+    const lowToHighSq = Math.max(8.0, baseLodDist - 0.8) ** 2;
     return { highToLowSq, lowToHighSq };
   }
 
