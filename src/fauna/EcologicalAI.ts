@@ -1127,10 +1127,10 @@ export class EcologicalAISimulator {
         agent.velocity.y = -0.15;
       }
 
-      // Ventral abdominal pitch-curl snaps tightly at start of flick, then uncurls into pleopod-fanned drift
-      agent.animSpecial = Math.max(0, agent.animSpecial - dt * 1.85);
-      agent.animPhase += dt * 74.0; // rapid ~11.8 Hz pleopod stabilization wave
-      agent.animAmp = 0.85;
+      // Ventral abdominal pitch-curl snaps tightly at start of flick (`animSpecial > 0`), then transitions smoothly into pleopod-rowed glide (`animSpecial < 0`)!
+      agent.animSpecial = Math.max(-0.85, agent.animSpecial - dt * 2.1);
+      agent.animPhase += dt * 48.0; // crisp anti-aliased ~7.6 Hz pleopod stabilization wave!
+      agent.animAmp = 0.0;
       agent.up.lerp(_tmpV2.set(0, 1, 0), 1 - Math.exp(-8 * dt)).normalize();
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
 
@@ -1139,31 +1139,47 @@ export class EcologicalAISimulator {
         agent.velocity.set(0, 0, 0);
         agent.animSpecial = 0;
         agent.state = 'graze_substrate';
-        agent.stateTimer = randRange(3.5, 7.0);
+        agent.stateTimer = randRange(3.2, 6.2);
       } else if (agent.stateTimer <= 0) {
-        // Never snap down to substrate from mid-water — glide down smoothly on beating pleopods!
+        // Never snap down to substrate from mid-water — glide down smoothly on rowing pleopods!
         agent.state = 'settle_glide';
         agent.stateTimer = 8.0;
       }
       return;
     }
 
-    // 2b) Smooth Pleopod-Powered Downward Settling Glide (zero vertical snap!)
+    // 2b) Smooth Pleopod-Rowed Downward Hovering Settle Glide (nose-up braking flare + extended rowing pleopods, zero snap!)
     if (agent.state === 'settle_glide') {
-      const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
-      const glideSpeed = Math.max(0.22, agent.def.cruiseSpeed * 0.85);
-      const sinkRate = Math.min(glideSpeed * 0.72, 0.28);
-      agent.velocity.set(agent.forward.x * glideSpeed * 0.55, -sinkRate, agent.forward.z * glideSpeed * 0.55);
+      const preSub = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
+      const alt = Math.max(0, agent.position.y - preSub);
+      const flareBlend = alt < 0.28 ? 1 - alt / 0.28 : 0;
+      const glideSpeed = Math.max(0.18, agent.def.cruiseSpeed * (0.82 - 0.36 * flareBlend));
+      const sinkRate = Math.min(glideSpeed * (0.66 - 0.28 * flareBlend), 0.25);
+
+      const gentleYaw = Math.sin(agent.stateTimer * 1.4 + agent.seed * 3.1) * 0.55 * dt;
+      agent.forward.applyAxisAngle(_tmpV2.set(0, 1, 0), gentleYaw);
+      const bob = Math.sin(agent.animPhase * 0.24) * 0.022 * (1 - flareBlend);
+      agent.velocity.set(agent.forward.x * glideSpeed * 0.62, -sinkRate + bob, agent.forward.z * glideSpeed * 0.62);
       agent.position.addScaledVector(agent.velocity, dt);
       agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
       agent.position.z = THREE.MathUtils.clamp(agent.position.z, -halfD, halfD);
       agent.position.y = Math.min(waterY - 0.09, agent.position.y);
 
-      agent.animSpecial = Math.max(0, agent.animSpecial - dt * 2.2);
-      agent.animPhase += dt * 66.0; // ~10.5 Hz metachronal pleopod paddling
-      agent.animAmp = 0.92;
-      agent.up.lerp(_tmpV2.set(0, 1, 0), 1 - Math.exp(-8 * dt)).normalize();
-      agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
+      // Smoothly transition into active pleopod-rowing pose (`animSpecial < 0`) and untuck legs gently right before touch-down!
+      const targetSpecial = alt < 0.09 ? -0.35 * (alt / 0.09) : -0.92;
+      agent.animSpecial = THREE.MathUtils.lerp(agent.animSpecial, targetSpecial, 1 - Math.exp(-10 * dt));
+      agent.animPhase += dt * (42.0 + 4.0 * flareBlend); // ~6.7–7.3 Hz anti-aliased metachronal pleopod rowing!
+      agent.animAmp = 0.0;
+
+      // Subtle nose-up ~16° parachute hover flare as the shrimp nears the bottom!
+      _desiredFwd.set(agent.forward.x, 0.28 * flareBlend, agent.forward.z).normalize();
+      agent.forward.lerp(_desiredFwd, 1 - Math.exp(-7 * dt)).normalize();
+      sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _tmpV3);
+      _desiredUp.set(0, 1, 0).lerp(_tmpV3, flareBlend * 0.85).normalize();
+      _rightAxis.crossVectors(_desiredUp, agent.forward);
+      if (_rightAxis.lengthSq() < 1e-5) _rightAxis.set(1, 0, 0);
+      else _rightAxis.normalize();
+      agent.up.crossVectors(agent.forward, _rightAxis).normalize();
 
       const postSub = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
       if (agent.position.y <= postSub + 0.004) {
@@ -1171,69 +1187,107 @@ export class EcologicalAISimulator {
         agent.velocity.set(0, 0, 0);
         agent.animSpecial = 0;
         agent.state = 'graze_substrate';
-        agent.stateTimer = randRange(4.0, 8.0);
+        agent.stateTimer = randRange(3.2, 6.5);
       }
       return;
     }
 
-    // 3) Straight-Body Metachronal Pleopod (腹足) Swimming Glide to Rock/Driftwood Perch or Substrate!
+    // 3) Organic Metachronal Pleopod (`腹足`) Mid-Water Cruise:
+    //    Smooth liftoff -> meandering S-arc glide with pleopod-synced buoyant bob -> +18° nose-up hover braking flare -> soft touch-down!
     if (agent.state === 'swim_hop') {
       _tmpV1.subVectors(agent.targetPos, agent.position);
       const dist = _tmpV1.length();
-      const hopSpeed = agent.def.cruiseSpeed * 1.12;
-      const stepThisFrame = hopSpeed * dt;
+      const baseCruise = agent.def.cruiseSpeed * 1.14;
+      // Graceful hover deceleration over the final 3.4 cm (`0.34u`) + smooth launch ramp
+      const approachSlow = THREE.MathUtils.clamp(dist / 0.34, 0.3, 1.0);
+      const swimBlendNow = THREE.MathUtils.clamp(-agent.animSpecial, 0, 1);
+      const launchRamp = 0.55 + 0.45 * swimBlendNow;
+      const curSpeed = baseCruise * approachSlow * launchRamp;
+      const stepThisFrame = curSpeed * dt;
 
-      if (dist <= stepThisFrame + 0.001) {
-        // Natural zero-teleport touch-down right onto perch or substrate!
+      if (dist <= stepThisFrame + 0.0015) {
+        // Gentle zero-teleport touch-down onto hardscape perch or substrate!
         agent.position.copy(agent.targetPos);
         agent.velocity.set(0, 0, 0);
         agent.animSpecial = 0;
+        agent.bankAngle = 0;
         const localSub = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
         agent.state = agent.targetPos.y > localSub + 0.035 ? 'perch_hardscape' : 'graze_substrate';
-        agent.stateTimer = randRange(4.5, 8.5);
+        agent.stateTimer = randRange(3.4, 6.8);
       } else if (agent.stateTimer <= 0) {
         // Never snap onto a distant rock/wood perch — transition into smooth downward settle_glide!
         agent.state = 'settle_glide';
         agent.stateTimer = 8.0;
       } else {
         _tmpV1.divideScalar(dist);
-        // Gentle hydrofoil lift arc only when well away from target so arrival is smooth and direct
-        const arcLift = Math.min(1, dist / 0.45) * 0.08;
-        agent.velocity.copy(_tmpV1).multiplyScalar(hopSpeed);
-        agent.velocity.y += arcLift;
+
+        // Smooth curving horizontal S-arc wander (fades cleanly to 0 near target so perch landing is pinpoint accurate!)
+        const wanderFade = Math.min(1, Math.max(0, (dist - 0.12) / 0.48));
+        const wanderWave = Math.sin(agent.stateTimer * 1.85 + agent.seed * 4.7) * 0.32 * wanderFade;
+        const perpX = -_tmpV1.z;
+        const perpZ = _tmpV1.x;
+
+        // Hydrofoil cruise arch + subtle rhythmic buoyant bobbing synced to pleopod propulsion!
+        const arcLift = Math.min(1, dist / 0.5) * 0.095;
+        const pleopodBob = Math.sin(agent.animPhase * 0.25) * 0.034 * Math.min(1, dist / 0.22);
+
+        agent.velocity.set(
+          (_tmpV1.x + perpX * wanderWave) * curSpeed,
+          _tmpV1.y * curSpeed + arcLift + pleopodBob,
+          (_tmpV1.z + perpZ * wanderWave) * curSpeed
+        );
         const curV = agent.velocity.length();
-        if (curV > hopSpeed * 1.15) {
-          agent.velocity.multiplyScalar((hopSpeed * 1.15) / curV);
+        if (curV > baseCruise * 1.18) {
+          agent.velocity.multiplyScalar((baseCruise * 1.18) / curV);
         }
 
         agent.position.addScaledVector(agent.velocity, dt);
         agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
         agent.position.z = THREE.MathUtils.clamp(agent.position.z, -halfD, halfD);
         const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
-        agent.position.y = THREE.MathUtils.clamp(agent.position.y, subH + 0.003, Math.max(subH + 0.04, waterY - 0.1));
+        agent.position.y = THREE.MathUtils.clamp(agent.position.y, subH + 0.004, Math.max(subH + 0.04, waterY - 0.1));
 
-        // Smooth straight forward pitch & heading along glide path (ZERO lateral tail wag!)
+        // Expressive Caridean Flight Attitude:
+        // Streamlined glide along path + graceful +16°..+21° nose-up braking hover flare as shrimp approaches its perch!
+        const hoverWindow = dist < 0.32 ? 1 - dist / 0.32 : 0;
+        const hoverFlarePitch = Math.sin(hoverWindow * Math.PI) * 0.36;
         _desiredFwd.copy(agent.velocity);
-        _desiredFwd.y = THREE.MathUtils.clamp(_desiredFwd.y, -0.35 * hopSpeed, 0.35 * hopSpeed);
+        _desiredFwd.y = THREE.MathUtils.clamp(_desiredFwd.y, -0.32 * baseCruise, 0.36 * baseCruise) + hoverFlarePitch * baseCruise;
         if (_desiredFwd.lengthSq() > 1e-5) {
-          agent.forward.lerp(_desiredFwd.normalize(), 1 - Math.exp(-8 * dt)).normalize();
+          agent.forward.lerp(_desiredFwd.normalize(), 1 - Math.exp(-8.5 * dt)).normalize();
         }
-        const approachBlend = dist < 0.22 ? 1 - dist / 0.22 : 0;
+
+        // Subtle natural banking into S-arc turns + smooth surface-normal alignment right before touch-down
+        const targetBank = THREE.MathUtils.clamp(-wanderWave * 0.42, -0.22, 0.22) * (1 - hoverWindow);
+        agent.bankAngle = THREE.MathUtils.lerp(agent.bankAngle, targetBank, 1 - Math.exp(-7 * dt));
+        const approachBlend = dist < 0.2 ? 1 - dist / 0.2 : 0;
         _desiredUp.set(0, 1, 0).lerp(agent.targetNormal, approachBlend).normalize();
+        if (Math.abs(agent.bankAngle) > 0.004) {
+          _desiredUp.applyAxisAngle(agent.forward, agent.bankAngle).normalize();
+        }
         _rightAxis.crossVectors(_desiredUp, agent.forward);
         if (_rightAxis.lengthSq() < 1e-5) _rightAxis.set(1, 0, 0);
         else _rightAxis.normalize();
         agent.up.crossVectors(agent.forward, _rightAxis).normalize();
 
-        // Rapid ~11.8 Hz (74 rad/s) front-to-back metachronal ventral pleopod paddling wave!
-        agent.animPhase += dt * 74.0;
-        agent.animAmp = 1.0;
-        agent.animSpecial = 0;
+        // Crystal-clear ~7.0–7.5 Hz (`44–47 rad/s`) front-to-back metachronal pleopod rowing wave (ZERO 60-FPS aliasing!),
+        // with `animSpecial < 0` tucking walking legs streamlined under thorax & extending pleopods downward into full view!
+        // During the final 8 mm (`dist < 0.08`), smoothly untuck walking legs so feet reach down naturally to land!
+        const targetSwimSpecial = dist < 0.085 ? -0.35 - 0.65 * (dist / 0.085) : -1.0;
+        agent.animSpecial = THREE.MathUtils.lerp(agent.animSpecial, targetSwimSpecial, 1 - Math.exp(-12 * dt));
+        agent.animAmp = 0.0; // zero walking-leg bicycling during pleopod flight!
+        agent.animPhase += dt * (44.0 + 3.5 * hoverWindow);
       }
       return;
     }
 
-    // 4) Substrate Grazing or Hardscape Perching (gentle ~2.5 Hz pleopod oxygenation fanning!)
+    // 4) Authentic Stop-Pick-Step-Pick Grazing & Perching Rhythm:
+    //    Alternates between quiet planted biofilm-picking pauses (`walkGate = 0`: legs planted, front chelipeds picking,
+    //    ~2.5 Hz pleopod oxygenation fanning!) and delicate short grazing walks (`walkGate > 0`)!
+    agent.animSpecial = THREE.MathUtils.lerp(agent.animSpecial, 0, 1 - Math.exp(-10 * dt));
+    const rawGait = Math.sin(agent.stateTimer * 1.75 + agent.seed * 5.3);
+    const walkGate = THREE.MathUtils.smoothstep(rawGait, 0.2, 0.56); // ~62% planted picking pause, ~38% dainty short walk!
+
     if (agent.state === 'perch_hardscape') {
       agent.up.lerp(agent.targetNormal, 1 - Math.exp(-8 * dt)).normalize();
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up));
@@ -1247,16 +1301,18 @@ export class EcologicalAISimulator {
         if (_tmpV1.lengthSq() > 1e-5) {
           agent.forward.lerp(_tmpV1.normalize(), 1 - Math.exp(-4.5 * dt)).normalize();
         }
+      } else {
+        const browseTurn = Math.sin(agent.stateTimer * 1.1 + agent.seed * 2.7) * 0.35 * (0.25 + 0.75 * walkGate) * dt;
+        agent.forward.applyAxisAngle(agent.up, browseTurn).normalize();
       }
-      agent.position.addScaledVector(agent.forward, 0.014 * dt);
+      agent.position.addScaledVector(agent.forward, 0.022 * walkGate * dt);
       agent.position.x = THREE.MathUtils.clamp(agent.position.x, -halfW, halfW);
       agent.position.z = THREE.MathUtils.clamp(agent.position.z, -halfD, halfD);
-      agent.animPhase += dt * 15.7; // gentle ~2.5 Hz pleopod oxygenation fanning
-      agent.animAmp = 0.34;
-      agent.animSpecial = 0;
+      agent.animPhase += dt * 15.7; // calm ~2.5 Hz pleopod oxygenation fanning + front cheliped picking!
+      agent.animAmp = 0.32 * walkGate; // legs completely planted (`0`) during picking pauses!
     } else {
       // 'graze_substrate'
-      const walkSpeed = agent.def.cruiseSpeed * 0.22;
+      const walkSpeed = agent.def.cruiseSpeed * 0.28 * walkGate;
       agent.position.x = THREE.MathUtils.clamp(agent.position.x + agent.forward.x * walkSpeed * dt, -halfW, halfW);
       agent.position.z = THREE.MathUtils.clamp(agent.position.z + agent.forward.z * walkSpeed * dt, -halfD, halfD);
       const subH = ctx.getSubstrateHeightAt(agent.position.x, agent.position.z);
@@ -1266,13 +1322,12 @@ export class EcologicalAISimulator {
       sampleSubstrateNormal(ctx, agent.position.x, agent.position.z, _desiredUp);
       agent.up.lerp(_desiredUp, 1 - Math.exp(-8 * dt)).normalize();
 
-      const yawDrift = Math.sin(agent.animPhase * 0.08 + agent.seed) * 0.42 * dt;
+      const yawDrift = Math.sin(agent.stateTimer * 1.2 + agent.seed * 3.1) * (0.14 + 0.52 * walkGate) * dt;
       agent.forward.applyAxisAngle(agent.up, yawDrift);
       agent.forward.addScaledVector(agent.up, -agent.forward.dot(agent.up)).normalize();
 
-      agent.animPhase += dt * 15.7; // gentle ~2.5 Hz pleopod oxygenation fanning + grazing legs
-      agent.animAmp = 0.38;
-      agent.animSpecial = 0;
+      agent.animPhase += dt * 15.7; // calm ~2.5 Hz pleopod oxygenation fanning + front cheliped picking!
+      agent.animAmp = 0.36 * walkGate; // legs completely planted (`0`) during picking pauses!
     }
 
     if (agent.stateTimer <= 0) {
@@ -1282,17 +1337,17 @@ export class EcologicalAISimulator {
         findHardscapePerch(obstacles, tank, waterY, wallClear, agent.targetPos, agent.targetNormal)
       ) {
         agent.state = 'swim_hop';
-        agent.stateTimer = Math.min(14.0, agent.position.distanceTo(agent.targetPos) / hopSpeed + 2.0);
+        agent.stateTimer = Math.min(15.0, agent.position.distanceTo(agent.targetPos) / (hopSpeed * 0.75) + 2.4);
       } else {
-        // Pick a nearby reachable swimming-glide destination (within 0.6..2.2 units)
+        // Pick a scenic reachable pleopod-swimming destination (`0.75..2.6` units across the aquascape!)
         const hopAngle = randRange(0, Math.PI * 2);
-        const hopDist = randRange(0.55, 2.1);
+        const hopDist = randRange(0.75, 2.65);
         const tx = THREE.MathUtils.clamp(agent.position.x + Math.cos(hopAngle) * hopDist, -halfW, halfW);
         const tz = THREE.MathUtils.clamp(agent.position.z + Math.sin(hopAngle) * hopDist, -halfD, halfD);
         agent.targetPos.set(tx, ctx.getSubstrateHeightAt(tx, tz) + 0.003, tz);
         sampleSubstrateNormal(ctx, tx, tz, agent.targetNormal);
         agent.state = 'swim_hop';
-        agent.stateTimer = Math.min(14.0, agent.position.distanceTo(agent.targetPos) / hopSpeed + 2.0);
+        agent.stateTimer = Math.min(15.0, agent.position.distanceTo(agent.targetPos) / (hopSpeed * 0.75) + 2.4);
       }
     }
   }

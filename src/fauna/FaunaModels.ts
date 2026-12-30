@@ -1824,7 +1824,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
       0.025
     );
 
-    // Delicate setose 3rd Maxilliped (mouthpart feeler) projecting forward-downward beneath scaphocerite
+    // Delicate setose 3rd Maxilliped (mouthpart feeler -> `appId = ±0.62` for active biofilm-picking dabs!)
     b.addArticulatedLimb(
       [
         new THREE.Vector3(side * L * 0.018, frontSt.cy - L * 0.024, zCaraFront - L * 0.03),
@@ -1834,7 +1834,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
       [L * 0.0052, L * 0.0042, L * 0.0024],
       3,
       UV_SHRIMP_LEG,
-      (jf) => ({ axial: 0.06, flex: jf * L * 0.08, appendage: side * 0.2, mode: 3 })
+      (jf) => ({ axial: 0.06, flex: jf * L * 0.09, appendage: side * 0.62, mode: 3 })
     );
 
     // Dual-Branch Biramous Forward Antennules (upper-outward V-arc + lower-forward V-arc, 5 smooth points each!)
@@ -1904,7 +1904,8 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
   //    - Pairs 3, 4, 5 (`p = 2, 3, 4`): Slender glass-jointed walking legs fanning naturally forward/mid/back from thorax!
   for (let p = 0; p < 2; p++) {
     const coxaZ = L * (0.255 - p * 0.048);
-    const legIdx = p + 1;
+    // Dedicated cheliped `appId` (`0.72` & `0.86`) separates feeding-claw biofilm picking from rear walking legs!
+    const chelaAppId = p === 0 ? 0.72 : 0.86;
     for (const side of [1, -1] as const) {
       const coxa = new THREE.Vector3(side * L * 0.024, legClearance + L * 0.032, coxaZ);
       const merus = new THREE.Vector3(side * L * (0.052 + p * 0.006), legClearance * 0.72, coxaZ - L * 0.014);
@@ -1917,7 +1918,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
         [L * 0.0052, L * 0.0044, L * 0.0042, L * 0.002],
         3,
         UV_SHRIMP_LEG,
-        (jf) => ({ axial: 0.14 + p * 0.04, flex: jf * L * 0.14, appendage: side * legIdx, mode: 3 }),
+        (jf) => ({ axial: 0.14 + p * 0.04, flex: jf * L * 0.14, appendage: side * chelaAppId, mode: 3 }),
         0.84,
         true
       );
@@ -1926,7 +1927,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
         [L * 0.0034, L * 0.0018],
         3,
         UV_SHRIMP_LEG,
-        (jf) => ({ axial: 0.14 + p * 0.04, flex: (0.75 + 0.25 * jf) * L * 0.14, appendage: side * legIdx, mode: 3 })
+        (jf) => ({ axial: 0.14 + p * 0.04, flex: (0.75 + 0.25 * jf) * L * 0.14, appendage: side * chelaAppId, mode: 3 })
       );
     }
   }
@@ -1963,39 +1964,43 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
     }
   }
 
-  // 6) 5 Pairs of Slim, Feathery, Semi-Translucent Ventral Pleopods (腹足 / Swimmerets -> UV_SHRIMP_PLEOPOD)
-  //    Tucked high inside the ventral pocket beneath abdominal pleura skirts 1..5, angled ~38° backward,
-  //    driven by GPU metachronal ~11.8 Hz paddling wave (Mode 6)!
+  // 6) 5 Pairs of Clearly Visible, Feathery, Semi-Translucent Ventral Pleopods (腹足 / Swimmerets -> UV_SHRIMP_PLEOPOD)
+  //    Anchored inside the upper sternite hinge and extending gracefully below the curved 2nd-5th pleura rims,
+  //    driven by GPU front-to-back metachronal rowing wave (Mode 6: ~7.2 Hz rowing in flight, ~2.5 Hz oxygenation fanning perched)!
   for (let sw = 0; sw < 5; sw++) {
     const swS = 0.415 + sw * 0.09; // exact centers of abdominal somites 1..5 (`0.415 .. 0.775`)
     const stIdx = Math.min(numStations, Math.round(swS * numStations));
     const somSt = stations[stIdx];
-    const paddleLen = L * (0.068 - sw * 0.0055);
+    const paddleLen = L * (0.104 - sw * 0.007);
 
     for (const side of [1, -1] as const) {
-      const rootX = side * somSt.rx * 0.34;
-      // Attach high inside the recessed ventral sternite tunnel so only feathery plumose tips peek below the pleuron skirt!
-      const rootY = somSt.cy - somSt.ryBot * 0.56;
+      const rootX = side * somSt.rx * 0.36;
+      const rootY = somSt.cy - somSt.ryBot * 0.68;
       const rootZ = somSt.z;
 
+      // 3-ray oval-feathered biramous paddle leaflet posed at ~-14° rest angle so hinged GPU metachronal rotation
+      // sweeps symmetrically forward (+41°) and backward (-69°) at constant oar length without stretching!
       const pRoots = [
-        new THREE.Vector3(rootX, rootY, rootZ + L * 0.006),
-        new THREE.Vector3(rootX * 1.06, rootY - L * 0.003, rootZ - L * 0.006),
+        new THREE.Vector3(rootX, rootY, rootZ + L * 0.008),
+        new THREE.Vector3(rootX * 1.05, rootY - L * 0.002, rootZ),
+        new THREE.Vector3(rootX * 1.08, rootY - L * 0.004, rootZ - L * 0.008),
       ];
       const pMids = [
-        new THREE.Vector3(rootX + side * L * 0.008, rootY - paddleLen * 0.46, rootZ - paddleLen * 0.26),
-        new THREE.Vector3(rootX + side * L * 0.011, rootY - paddleLen * 0.5, rootZ - paddleLen * 0.38),
+        new THREE.Vector3(rootX + side * L * 0.009, rootY - paddleLen * 0.49, rootZ - paddleLen * 0.05 + L * 0.011),
+        new THREE.Vector3(rootX + side * L * 0.012, rootY - paddleLen * 0.53, rootZ - paddleLen * 0.12),
+        new THREE.Vector3(rootX + side * L * 0.014, rootY - paddleLen * 0.50, rootZ - paddleLen * 0.20 - L * 0.009),
       ];
       const pTips = [
-        new THREE.Vector3(rootX + side * L * 0.012, Math.max(0.014, rootY - paddleLen * 0.88), rootZ - paddleLen * 0.62),
-        new THREE.Vector3(rootX + side * L * 0.016, Math.max(0.014, rootY - paddleLen * 0.82), rootZ - paddleLen * 0.78),
+        new THREE.Vector3(rootX + side * L * 0.014, Math.max(0.013, rootY - paddleLen * 0.91), rootZ - paddleLen * 0.12),
+        new THREE.Vector3(rootX + side * L * 0.018, Math.max(0.012, rootY - paddleLen * 0.97), rootZ - paddleLen * 0.25),
+        new THREE.Vector3(rootX + side * L * 0.02, Math.max(0.013, rootY - paddleLen * 0.90), rootZ - paddleLen * 0.39),
       ];
 
       b.addSculptedFin(
         pRoots,
         pTips,
-        new THREE.Vector3(side * 0.88, 0.22, 0.42),
-        L * 0.0014,
+        new THREE.Vector3(side * 0.94, 0.16, 0.3),
+        L * 0.0016,
         UV_SHRIMP_PLEOPOD,
         false,
         (_rf, sf) => ({
@@ -2004,10 +2009,10 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
           appendage: side,
           mode: 6,
         }),
-        1,
+        2,
         pMids,
-        4,
-        0.05
+        5,
+        0.06
       );
     }
   }
@@ -2976,27 +2981,46 @@ vec3 applyFaunaDeformation(vec3 p) {
     p.x += trunkWave + side * flutter;
     p.z -= abs(flutter) * 0.35;
   } else if (mode < 2.5) {
-    // Mode 2: Caridean Shrimp / Crayfish segmented pleon — ZERO lateral fish tail-wag!
-    // Keeps abdomen straight laterally while swimming on pleopods, with authentic ventral
-    // pitch-axis downward abdominal curl during caridoid startle escape!
+    // Mode 2: Caridean Shrimp / Crayfish segmented pleon & 5-blade tail fan (ZERO lateral fish tail-wag)
+    // special > 0 = ventral caridoid startle curl; special < 0 = -swimBlend active pleopod flight pitch-trim
     float curl = clamp(special, 0.0, 1.0) * flex;
+    float swimBlend = clamp(-special, 0.0, 1.0);
     p.y -= curl * bodyLen * 0.27;
     p.z += curl * curl * bodyLen * 0.33;
-    p.y += sin(phase * 0.25 - axial * 2.2) * bodyLen * 0.006 * flex;
+    p.y += sin(phase * 0.21 - axial * 2.0) * bodyLen * mix(0.005, 0.018, swimBlend) * flex;
   } else if (mode < 3.5) {
-    // Mode 3: Crab / Crayfish / Shrimp articulated walking legs & delicate antennae
+    // Mode 3: Articulated Antennae (0.01..0.55), Shrimp Feeding Chelipeds (0.58..0.92), & Walking Legs (>= 0.95)
+    // When swimBlend = clamp(-special, 0.0, 1.0) > 0 (active pleopod flight on shrimp):
+    //   - Antennae trail gracefully backward with silky slow current undulation (zero 7 Hz jitter),
+    //   - Feeding chelipeds fold neatly up under the rostrum (and perform lively biofilm-picking dabs while perched),
+    //   - Walking legs tuck streamlined backward & upward beneath the thorax (zero mid-air bicycling).
     float side = appId >= 0.0 ? 1.0 : -1.0;
     float idx = abs(appId);
-    if (idx > 0.01 && idx < 0.6) {
-      p.x += sin(phase * 0.55 + side * 1.4) * flex * 0.18;
-      p.y += cos(phase * 0.42 + idx * 4.0) * flex * 0.12 + clamp(special, 0.0, 1.0) * flex * 0.18;
-    } else if (idx >= 0.6) {
+    float swimBlend = clamp(-special, 0.0, 1.0);
+    float posSpecial = clamp(special, 0.0, 1.0);
+    if (idx > 0.01 && idx < 0.56) {
+      float antFreq = mix(0.45, 0.16, swimBlend);
+      float antAmp = mix(1.0, 0.45, swimBlend);
+      p.x += sin(phase * antFreq + side * 1.4) * flex * 0.18 * antAmp;
+      p.y += cos(phase * (antFreq * 0.78) + idx * 4.0) * flex * 0.12 * antAmp + posSpecial * flex * 0.18 - swimBlend * flex * 0.06;
+      p.z -= swimBlend * flex * 0.42;
+    } else if (idx >= 0.56 && idx < 0.95) {
+      // Shrimp Front Feeding Chelipeds (Pairs 1-2) & 3rd Maxillipeds: lively alternating biofilm-picking dabs while grazing
+      float pickCycle = phase * 0.58 + idx * 9.0 + (side < 0.0 ? 2.2 : 0.0);
+      float grazeWeight = (1.0 - swimBlend) * (1.0 - posSpecial);
+      float liftToMouth = max(0.0, cos(pickCycle));
+      float reachFwd = sin(pickCycle);
+      p.y += liftToMouth * flex * 0.28 * grazeWeight + swimBlend * flex * 0.28;
+      p.z += reachFwd * flex * 0.24 * grazeWeight - swimBlend * flex * 0.22;
+      p.x -= side * liftToMouth * flex * 0.10 * grazeWeight;
+    } else if (idx >= 0.95) {
       float cycle = phase + idx * 2.356 + (side < 0.0 ? 3.14159 : 0.0);
-      float swing = sin(cycle) * amp * flex;
-      float lift = max(0.0, cos(cycle)) * amp * flex * 0.72;
-      p.z += swing * 0.52;
-      p.x += side * swing * 0.48;
-      p.y += lift;
+      float walkWeight = 1.0 - swimBlend;
+      float swing = sin(cycle) * amp * flex * walkWeight;
+      float lift = max(0.0, cos(cycle)) * amp * flex * 0.72 * walkWeight;
+      p.z += swing * 0.52 - swimBlend * flex * 0.48 + sin(phase * 0.18 + idx) * swimBlend * flex * 0.05;
+      p.x += side * swing * 0.48 - side * swimBlend * flex * 0.12;
+      p.y += lift + swimBlend * flex * 0.36;
     }
   } else if (mode < 4.5) {
     // Mode 4: Ornamental Snail soft muscular foot wave & sensory tentacles
@@ -3019,20 +3043,43 @@ vec3 applyFaunaDeformation(vec3 p) {
       p.y += sin(phase * 0.7) * flex * bodyLen * 0.02;
     }
   } else {
-    // Mode 6: Caridean Shrimp 5-pair ventral pleopods (腹足 / swimmerets) metachronal paddling wave!
-    // axial = somite index (0..4), flex = hinge-to-tip paddle span (0..1)
+    // Mode 6: Caridean Shrimp 5-Pair Ventral Pleopods (Swimmerets) Hinged Antiplectic Metachronal Rowing
+    //   - Postero-anterior wave (phase + axial * 0.92 - flex * 0.38): pair 5 sweeps back first, clearing space for 4->3->2->1
+    //     with flexible distal plumose setae lag (-flex * 0.38) and constant-length circular hinge kinematics (zero stretching).
+    //   - Perched/grazing (swimBlend = 0): calm, visible ~2.5 Hz rhythmic oxygenation fanning (+/-24 deg arc), independent of leg amp.
+    //   - Active flight (swimBlend = clamp(-special, 0.0, 1.0) > 0): paddles drop further into full view and row through a vigorous
+    //     ~110 deg elliptical power-and-recovery loop (+41 deg forward reach -> fast -69 deg backward thrust -> folded recovery lift).
     float side = appId >= 0.0 ? 1.0 : -1.0;
-    float metaWave = phase - axial * 1.15;
-    float stroke = sin(metaWave);
-    float recovery = cos(metaWave);
-    float paddleAmp = clamp(amp, 0.0, 1.35) * bodyLen * 0.16 * flex;
-    p.z -= stroke * paddleAmp;
-    p.y += max(0.0, recovery) * paddleAmp * 0.46;
-    p.x += side * (0.008 * bodyLen * flex + max(0.0, stroke) * paddleAmp * 0.18);
+    float swimBlend = clamp(-special, 0.0, 1.0);
+    float curl = clamp(special, 0.0, 1.0);
+    float activeDrive = max(swimBlend, curl * 0.65);
+
+    float metaWave = phase + axial * 0.92 - flex * 0.38;
+    float sW = sin(metaWave);
+    float cW = cos(metaWave);
+    float angAmp = mix(0.42, 0.96, activeDrive);
+    // Fast high-thrust backward power stroke (sW > 0) + smooth feathered forward recovery return (sW < 0)
+    float ang = angAmp * (cW + 0.16 * sin(2.0 * metaWave) - 0.08 * activeDrive);
+    float cosA = cos(ang);
+    float sinA = sin(ang);
+
+    float paddleLen = bodyLen * (0.104 - axial * 0.007) * flex;
+    float ry0 = -0.96 * paddleLen;
+    float rz0 = -0.25 * paddleLen;
+    p.y += ry0 * (cosA - 1.0) + rz0 * sinA;
+    p.z += -ry0 * sinA + rz0 * (cosA - 1.0);
+
+    float powerMask = max(0.0, sW);
+    float recoveryMask = max(0.0, -sW);
+    // Extend pleopods downward into clear silhouette during swimming power stroke, tuck slightly up on forward recovery!
+    p.y -= swimBlend * bodyLen * (0.014 + 0.016 * powerMask) * flex;
+    p.y += recoveryMask * paddleLen * mix(0.10, 0.24, activeDrive);
+    p.x += side * (mix(0.007, 0.016, swimBlend) * bodyLen * flex + powerMask * paddleLen * 0.18);
+
     // Tuck swimmerets smoothly with abdomen during caridoid startle curl
-    float curl = clamp(special, 0.0, 1.0) * (0.25 + axial * 0.14);
-    p.y -= curl * bodyLen * 0.22;
-    p.z += curl * curl * bodyLen * 0.26;
+    float curlTuck = curl * (0.25 + axial * 0.14);
+    p.y -= curlTuck * bodyLen * 0.22;
+    p.z += curlTuck * curlTuck * bodyLen * 0.26;
   }
   return p;
 }
@@ -3057,7 +3104,7 @@ function getSharedFaunaDepthMaterial(): THREE.MeshDepthMaterial {
     sharedDepthMaterial = new THREE.MeshDepthMaterial({
       depthPacking: THREE.RGBADepthPacking,
     });
-    injectFaunaVertexShader(sharedDepthMaterial, 'fauna_depth_v5_shared');
+    injectFaunaVertexShader(sharedDepthMaterial, 'fauna_depth_v7_pleopod_shared');
   }
   return sharedDepthMaterial;
 }
@@ -3171,7 +3218,7 @@ export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
       def.id === 'vampire_crab' || def.id === 'chili_crab' ? 0.78 : 0.62;
   }
 
-  injectFaunaVertexShader(material, 'fauna_std_v6_shared');
+  injectFaunaVertexShader(material, 'fauna_std_v7_pleopod_shared');
 
   const asset: SpeciesRenderAsset = {
     speciesId: def.id,
