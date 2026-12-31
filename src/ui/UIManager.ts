@@ -92,9 +92,14 @@ export interface AtmosphereSettings {
 }
 
 export interface UICallbacks {
-  // Language & Drawer Layout Sync
+  // Language, Drawer Layout & Universal Cancel Sync
   onLanguageChange?: (lang: LanguageId) => void;
-  onDrawerLayoutChange?: (isOpen: boolean, occupiedRightPx: number) => void;
+  onDrawerLayoutChange?: (
+    isOpen: boolean,
+    occupiedRightPx: number,
+    occupiedBottomPx?: number
+  ) => void;
+  onCancelAllOperations?: () => void;
 
   // Top Islands & Mode Bar
   onAppModeChange?: (mode: AppMode) => void;
@@ -343,6 +348,7 @@ export class UIManager implements IUIModule {
   private subbarSlotEl!: HTMLElement;
   private bottomDockEl!: HTMLElement;
   private rightDrawerEl!: HTMLElement;
+  private sheetHeaderEl!: HTMLElement;
   private tabsNavEl!: HTMLElement;
   private drawerBodyEl!: HTMLElement;
   private drawerFooterEl!: HTMLElement;
@@ -405,6 +411,14 @@ export class UIManager implements IUIModule {
       this.activeTab = 'tank';
     }
 
+    // Auto-collapse library drawer on mobile portrait & compact landscape startup
+    if (
+      typeof window !== 'undefined' &&
+      (window.innerWidth <= 768 || window.innerHeight <= 500)
+    ) {
+      this.drawerCollapsed = true;
+    }
+
     this.buildShell();
     this.renderTopIslands();
     this.renderBottomCluster();
@@ -435,6 +449,8 @@ export class UIManager implements IUIModule {
     window.addEventListener('pointerdown', this.boundOutsidePointerHandler, true);
     window.addEventListener('contextmenu', this.boundContextMenuHandler, true);
     window.addEventListener('resize', this.boundResizeHandler);
+    window.addEventListener('orientationchange', this.boundResizeHandler);
+    window.visualViewport?.addEventListener('resize', this.boundResizeHandler);
   }
 
   private get t() {
@@ -479,30 +495,57 @@ export class UIManager implements IUIModule {
       const targetTag = (e.target as HTMLElement | null)?.tagName;
       if (targetTag === 'INPUT' || targetTag === 'TEXTAREA') return;
       e.preventDefault();
-      let cancelled = false;
-      if (this.openPopover) {
-        this.openPopover = null;
-        this.renderRightIsland();
-        cancelled = true;
-      }
-      if (this.activeCatalogItem) {
-        this.setActiveCatalogItem(null);
-        this.cb.onSelectCatalogItem?.(null);
-        cancelled = true;
-      }
-      if (this.toolMode !== 'none') {
-        this.setToolMode('none');
-        this.cb.onToolModeChange?.('none');
-        cancelled = true;
-      }
-      if (cancelled && this.appMode !== 'view') {
-        this.setAppMode('view');
-        this.cb.onAppModeChange?.('view');
-      }
-      if (cancelled) {
-        this.showToast(this.t.toastCancelAction, 'info');
+      if (
+        this.openPopover ||
+        this.activeCatalogItem ||
+        this.toolMode !== 'none' ||
+        this.stats.selectedUid
+      ) {
+        this.triggerCancelAllOperations();
       }
     });
+  }
+
+  /**
+   * Unified Cancel action (shared by touch one-tap Cancel pill and UI panel right-click)
+   */
+  public triggerCancelAllOperations(): void {
+    const hadPopover = Boolean(this.openPopover);
+    if (this.openPopover) {
+      this.openPopover = null;
+      this.renderRightIsland();
+    }
+
+    if (this.cb.onCancelAllOperations) {
+      this.cb.onCancelAllOperations();
+      return;
+    }
+
+    let cancelled = hadPopover;
+    if (this.activeCatalogItem) {
+      this.setActiveCatalogItem(null);
+      this.cb.onSelectCatalogItem?.(null);
+      cancelled = true;
+    }
+    if (this.stats.selectedUid || this.stats.selectedLabel) {
+      this.stats.selectedUid = null;
+      this.stats.selectedKind = null;
+      this.stats.selectedLabel = null;
+      cancelled = true;
+    }
+    if (this.toolMode !== 'none') {
+      this.setToolMode('none');
+      this.cb.onToolModeChange?.('none');
+      cancelled = true;
+    }
+    if (cancelled && this.appMode !== 'view') {
+      this.setAppMode('view');
+      this.cb.onAppModeChange?.('view');
+    }
+    this.renderSubbar();
+    if (cancelled) {
+      this.showToast(this.t.toastCancelAction, 'info');
+    }
   }
 
   /** Attach graceful SVG fallback if a .webp thumbnail fails to load */
@@ -534,7 +577,8 @@ export class UIManager implements IUIModule {
 
   private buildShell(): void {
     this.rootEl.innerHTML = '';
-    this.rootEl.classList.remove('aq-drawer-collapsed', 'aq-ui-immersive', 'aq-mode-view');
+    this.rootEl.classList.remove('aq-ui-immersive', 'aq-mode-view', 'aq-sheet-open');
+    this.rootEl.classList.toggle('aq-drawer-collapsed', this.drawerCollapsed);
 
     // Hidden file upload inputs
     this.backdropFileInput = document.createElement('input');
@@ -602,10 +646,15 @@ export class UIManager implements IUIModule {
     this.bottomDockEl.className = 'aq-bottom-dock';
     this.bottomClusterEl.append(this.subbarSlotEl, this.bottomDockEl);
 
-    // 3. Slim Collapsible Right Panel
+    // 3. Slim Collapsible Right Panel (converts to iOS Bottom Sheet on <= 768px phones)
     this.rightDrawerEl = document.createElement('aside');
     this.rightDrawerEl.className = 'aq-right-drawer aq-interactive';
     this.isolatePanelEvents(this.rightDrawerEl);
+
+    this.sheetHeaderEl = document.createElement('div');
+    this.sheetHeaderEl.className = 'aq-sheet-header';
+    this.renderSheetHeader();
+    this.bindSheetSwipeToClose(this.sheetHeaderEl);
 
     this.tabsNavEl = document.createElement('nav');
     this.tabsNavEl.className = 'aq-tabs-nav';
@@ -616,7 +665,12 @@ export class UIManager implements IUIModule {
     this.drawerFooterEl = document.createElement('div');
     this.drawerFooterEl.className = 'aq-drawer-footer';
 
-    this.rightDrawerEl.append(this.tabsNavEl, this.drawerBodyEl, this.drawerFooterEl);
+    this.rightDrawerEl.append(
+      this.sheetHeaderEl,
+      this.tabsNavEl,
+      this.drawerBodyEl,
+      this.drawerFooterEl
+    );
 
     // 4. Immersive Restore Pill
     this.immersiveRestoreEl = document.createElement('div');
@@ -641,14 +695,77 @@ export class UIManager implements IUIModule {
     );
   }
 
+  private renderSheetHeader(): void {
+    if (!this.sheetHeaderEl) return;
+    this.sheetHeaderEl.innerHTML = `
+      <button type="button" class="aq-sheet-grabber-btn" id="aq-sheet-grabber-btn" aria-label="${escapeHtml(this.t.closeSheetTip)}">
+        <span class="aq-sheet-grabber"></span>
+      </button>
+      <button type="button" class="aq-sheet-close-btn" id="aq-sheet-close-btn" title="${escapeHtml(this.t.closeSheetTip)}" aria-label="${escapeHtml(this.t.closeSheetTip)}">
+        ${UI_ICONS.closeX}
+      </button>
+    `;
+    this.sheetHeaderEl
+      .querySelector('#aq-sheet-grabber-btn')
+      ?.addEventListener('click', () => this.setDrawerCollapsed(true));
+    this.sheetHeaderEl
+      .querySelector('#aq-sheet-close-btn')
+      ?.addEventListener('click', () => this.setDrawerCollapsed(true));
+  }
+
+  private bindSheetSwipeToClose(headerEl: HTMLElement): void {
+    let startY: number | null = null;
+    headerEl.addEventListener('pointerdown', (e: PointerEvent) => {
+      if ((e.target as HTMLElement).closest('#aq-sheet-close-btn')) return;
+      startY = e.clientY;
+    });
+    headerEl.addEventListener('pointermove', (e: PointerEvent) => {
+      if (startY === null) return;
+      if (e.clientY - startY > 38) {
+        startY = null;
+        this.setDrawerCollapsed(true);
+      }
+    });
+    const reset = () => {
+      startY = null;
+    };
+    headerEl.addEventListener('pointerup', reset);
+    headerEl.addEventListener('pointercancel', reset);
+  }
+
+  public isMobileBottomSheetMode(): boolean {
+    if (typeof window === 'undefined') return false;
+    return window.innerWidth <= 768 && window.innerHeight > 500;
+  }
+
+  public isCompactLandscapeMode(): boolean {
+    if (typeof window === 'undefined') return false;
+    return window.innerHeight <= 500;
+  }
+
   /**
-   * Occupied right pixel width of the open library drawer (0 when collapsed, immersive, or narrow viewport).
+   * Occupied right pixel width of the open library drawer (0 on mobile bottom-sheet, collapsed, or immersive).
    */
   public getOccupiedRightPx(): number {
     if (this.drawerCollapsed || this.immersive) return 0;
+    if (this.isMobileBottomSheetMode()) return 0;
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    if (vw <= 900) return 0;
+    if (this.isCompactLandscapeMode()) {
+      return vw > 480 ? 286 : 0;
+    }
     return DRAWER_OCCUPIED_RIGHT_PX;
+  }
+
+  /**
+   * Occupied bottom pixel height when mobile bottom-sheet library is open (0 on desktop or when collapsed).
+   */
+  public getOccupiedBottomPx(): number {
+    if (this.drawerCollapsed || this.immersive) return 0;
+    if (!this.isMobileBottomSheetMode()) return 0;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 844;
+    const measured = Math.round(this.rightDrawerEl?.getBoundingClientRect().height || 0);
+    if (measured > 60) return measured;
+    return Math.min(Math.round(vh * 0.56), 460);
   }
 
   public isDrawerOpen(): boolean {
@@ -656,15 +773,21 @@ export class UIManager implements IUIModule {
   }
 
   private syncStageLayoutOffset(notify = true): void {
-    const occupiedPx = this.getOccupiedRightPx();
-    const offsetX = -Math.round(occupiedPx * 0.5);
+    const isOpen = this.isDrawerOpen();
+    const sheetOpen = isOpen && this.isMobileBottomSheetMode();
+    this.rootEl.classList.toggle('aq-sheet-open', sheetOpen);
+
+    const occupiedRightPx = this.getOccupiedRightPx();
+    const occupiedBottomPx = this.getOccupiedBottomPx();
+    const offsetX = -Math.round(occupiedRightPx * 0.5);
+    this.rootEl.style.setProperty('--aq-occupied-right-px', `${occupiedRightPx}px`);
     this.rootEl.style.setProperty('--aq-stage-offset-x', `${offsetX}px`);
 
     const drawerBtn = this.islandRightEl?.querySelector<HTMLElement>('#aq-drawer-toggle-btn');
     drawerBtn?.classList.toggle('active', !this.drawerCollapsed);
 
     if (notify) {
-      this.cb.onDrawerLayoutChange?.(this.isDrawerOpen(), occupiedPx);
+      this.cb.onDrawerLayoutChange?.(isOpen, occupiedRightPx, occupiedBottomPx);
     }
   }
 
@@ -793,11 +916,20 @@ export class UIManager implements IUIModule {
     });
   }
 
+  private renderGrowthLabelHtml(): string {
+    if (this.timeSpeed <= 0) {
+      return escapeHtml(this.t.timeLabel);
+    }
+    const spd = Math.round(this.timeSpeed);
+    const word = this.lang === 'en' ? ' Growing' : ' 生长中';
+    return `<span class="aq-growth-short-spd">${spd}x</span><span class="aq-growth-running-word">${escapeHtml(word)}</span>`;
+  }
+
   private renderRightIsland(): void {
     const t = this.t;
     const isGrowing = this.timeSpeed > 0;
     const speedClass = isGrowing ? (this.timeSpeed >= 18 ? 'speed-20x' : 'speed-active') : '';
-    const growthText = isGrowing ? t.timeRunningLabel(this.timeSpeed) : t.timeLabel;
+    const growthLabelHtml = this.renderGrowthLabelHtml();
     const growthTip = isGrowing ? t.timeRunningTip : t.timeTip;
     const showDays = isGrowing || this.simulatedGrowthDays >= 0.1;
     const daysText =
@@ -845,7 +977,7 @@ export class UIManager implements IUIModule {
       <div class="aq-popover-wrap">
         <button type="button" class="aq-btn ghost aq-growth-btn ${speedClass} ${!isGrowing && this.openPopover === 'growth' ? 'active' : ''}" id="aq-growth-btn" title="${escapeHtml(growthTip)}">
           ${UI_ICONS.leafPulse}
-          <span id="aq-growth-btn-label">${escapeHtml(growthText)}</span>
+          <span id="aq-growth-btn-label">${growthLabelHtml}</span>
           <span class="aq-growth-day-tag ${showDays ? '' : 'aq-hidden'}" id="aq-growth-btn-days">${escapeHtml(daysText)}</span>
           ${!isGrowing ? `<span class="aq-chevron-mini">${UI_ICONS.chevronDown}</span>` : ''}
         </button>
@@ -1117,6 +1249,8 @@ export class UIManager implements IUIModule {
     this.subbarSlotEl.innerHTML = '';
     const t = this.t;
 
+    const cancelPillHtml = `<button type="button" class="aq-cancel-pill-btn" data-cancel-op="1" title="${escapeHtml(t.cancelOpTip)}">${UI_ICONS.closeX}<span>${escapeHtml(t.cancelOpLabel)}</span></button>`;
+
     // 1) Shovel Contextual Floating Sub-Bar
     if (this.toolMode === 'shovel') {
       const shovelBar = document.createElement('div');
@@ -1138,12 +1272,12 @@ export class UIManager implements IUIModule {
           <input type="range" class="aq-slider" id="aq-sub-strength" min="0.05" max="1.0" step="0.05" value="${this.shovelConfig.strength}" />
           <span id="aq-sub-strength-val">${Math.round(this.shovelConfig.strength * 100)}%</span>
         </label>
-        <div class="aq-divider-v"></div>
         <div class="aq-glue-quick-chips">
           <button type="button" class="aq-mini-chip" data-slope="front_low_back_high" title="${escapeHtml(t.slopeBackTip)}">${escapeHtml(t.slopeBackShort)}</button>
           <button type="button" class="aq-mini-chip" data-slope="island_center" title="${escapeHtml(t.slopeIslandTip)}">${escapeHtml(t.slopeIslandShort)}</button>
           <button type="button" class="aq-mini-chip" data-slope="flat" title="${escapeHtml(t.slopeFlatTip)}">${escapeHtml(t.slopeFlatShort)}</button>
         </div>
+        ${cancelPillHtml}
       `;
 
       shovelBar.querySelectorAll<HTMLButtonElement>('[data-shovel-act]').forEach((btn) => {
@@ -1202,6 +1336,7 @@ export class UIManager implements IUIModule {
           <input type="range" class="aq-slider" id="aq-scis-radius" min="0.3" max="2.0" step="0.05" value="${this.scissorsConfig.radius}" />
           <span id="aq-scis-radius-val">${Math.round(this.scissorsConfig.radius * 10)}cm</span>
         </label>
+        ${cancelPillHtml}
       `;
 
       scisBar.querySelectorAll<HTMLButtonElement>('[data-scis-preset]').forEach((btn) => {
@@ -1257,6 +1392,7 @@ export class UIManager implements IUIModule {
               </div>`
             : ''
         }
+        ${cancelPillHtml}
       `;
 
       glueBanner.querySelectorAll<HTMLButtonElement>('[data-quick-glue]').forEach((btn) => {
@@ -1290,12 +1426,8 @@ export class UIManager implements IUIModule {
       placeBar.innerHTML = `
         <span class="aq-subbar-label">${escapeHtml(t.placingPrefix)}${escapeHtml(itemLabel)}</span>
         <span style="font-size:11px; color:var(--aq-text-secondary)">${escapeHtml(modeDesc)}</span>
-        <button type="button" class="aq-mini-chip" id="aq-cancel-place-btn">${escapeHtml(t.cancelPlace)}</button>
+        <button type="button" class="aq-cancel-pill-btn" id="aq-cancel-place-btn" data-cancel-op="1" title="${escapeHtml(t.cancelOpTip)}">${UI_ICONS.closeX}<span>${escapeHtml(t.cancelOpLabel)}</span></button>
       `;
-      placeBar.querySelector('#aq-cancel-place-btn')?.addEventListener('click', () => {
-        this.setActiveCatalogItem(null);
-        this.cb.onSelectCatalogItem?.(null);
-      });
       this.subbarSlotEl.appendChild(placeBar);
     } else if (
       this.stats.selectedLabel &&
@@ -1314,12 +1446,36 @@ export class UIManager implements IUIModule {
       selBar.innerHTML = `
         <span style="font-size:11.5px; color:var(--aq-text-secondary)"><strong style="color:var(--aq-emerald-400)">${escapeHtml(localizedSel)}</strong></span>
         <button type="button" class="aq-mini-chip" id="aq-sub-del-sel" style="color:#fda4af; border-color:rgba(251,113,133,0.35)">${escapeHtml(t.toolDelete)}</button>
+        ${cancelPillHtml}
       `;
       selBar.querySelector('#aq-sub-del-sel')?.addEventListener('click', () => {
         this.cb.onDeleteSelected?.();
       });
       this.subbarSlotEl.appendChild(selBar);
+    } else if (this.toolMode !== 'none' && this.toolMode !== 'shovel' && this.toolMode !== 'scissors' && this.toolMode !== 'glue') {
+      // Active transform/delete tool with no object selected yet: provide one-tap Cancel pill for touch users
+      const toolBar = document.createElement('div');
+      toolBar.className = 'aq-subbar';
+      const activeToolLabel =
+        this.toolMode === 'rotate'
+          ? t.toolRotate
+          : this.toolMode === 'scale'
+            ? t.toolScale
+            : this.toolMode === 'delete'
+              ? t.toolDelete
+              : t.toolMove;
+      toolBar.innerHTML = `
+        <span class="aq-subbar-label">${escapeHtml(activeToolLabel)}</span>
+        ${cancelPillHtml}
+      `;
+      this.subbarSlotEl.appendChild(toolBar);
     }
+
+    this.subbarSlotEl.querySelectorAll<HTMLButtonElement>('[data-cancel-op]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.triggerCancelAllOperations();
+      });
+    });
   }
 
   private getQuickGlueCandidates(): CatalogItem[] {
@@ -1763,6 +1919,9 @@ export class UIManager implements IUIModule {
       this.setToolMode('shovel');
       this.cb.onToolModeChange?.('shovel');
       this.renderSubstrateTab();
+      if (this.isMobileBottomSheetMode()) {
+        this.setDrawerCollapsed(true);
+      }
     });
 
     this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-panel-shovel]').forEach((btn) => {
@@ -1983,6 +2142,9 @@ export class UIManager implements IUIModule {
           this.cb.onSelectCatalogItem?.(catItem, {
             useGlue: this.toolMode === 'glue' && Boolean(item.canGlue),
           });
+          if (this.isMobileBottomSheetMode()) {
+            this.setDrawerCollapsed(true);
+          }
         }
       });
     });
@@ -2238,6 +2400,9 @@ export class UIManager implements IUIModule {
             ...this.plantBrush,
             useGlue: this.toolMode === 'glue' && isEpiphyte,
           });
+          if (this.isMobileBottomSheetMode()) {
+            this.setDrawerCollapsed(true);
+          }
         }
       });
     });
@@ -2266,6 +2431,9 @@ export class UIManager implements IUIModule {
         this.cb.onSelectCatalogItem?.(catItem, { ...this.plantBrush, useGlue: true });
         this.refreshArmedCardsInDOM();
         this.showToast(this.t.toastGlueArmed(disp.name), 'info');
+        if (this.isMobileBottomSheetMode()) {
+          this.setDrawerCollapsed(true);
+        }
       });
     });
   }
@@ -2913,6 +3081,7 @@ export class UIManager implements IUIModule {
     this.applyDocumentLanguage();
 
     const prevScroll = this.drawerBodyEl ? this.drawerBodyEl.scrollTop : 0;
+    this.renderSheetHeader();
     this.renderImmersiveRestoreBtn();
     this.renderTopIslands();
     this.renderBottomCluster();
@@ -3128,7 +3297,7 @@ export class UIManager implements IUIModule {
       btn.title = nowRunning ? this.t.timeRunningTip : this.t.timeTip;
     }
     if (lbl) {
-      lbl.textContent = nowRunning ? this.t.timeRunningLabel(this.timeSpeed) : this.t.timeLabel;
+      lbl.innerHTML = this.renderGrowthLabelHtml();
     }
     this.updateGrowthDayTagDOM();
   }
@@ -3235,6 +3404,8 @@ export class UIManager implements IUIModule {
     window.removeEventListener('pointerdown', this.boundOutsidePointerHandler, true);
     window.removeEventListener('contextmenu', this.boundContextMenuHandler, true);
     window.removeEventListener('resize', this.boundResizeHandler);
+    window.removeEventListener('orientationchange', this.boundResizeHandler);
+    window.visualViewport?.removeEventListener('resize', this.boundResizeHandler);
     if (this.customBackdropThumbUrl) {
       URL.revokeObjectURL(this.customBackdropThumbUrl);
       this.customBackdropThumbUrl = null;

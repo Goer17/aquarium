@@ -596,6 +596,9 @@ export const UI_STRINGS = {
     placingSingle: '点击缸内位置摆放',
     placingHint: '右键或 Esc 退出放置',
     cancelPlace: '取消放置',
+    cancelOpLabel: '取消',
+    cancelOpTip: '取消当前工具或选中状态 (右键)',
+    closeSheetTip: '收起面板',
     selectedPrefix: '当前选中：',
 
     // Right Drawer & Tabs
@@ -873,6 +876,9 @@ export const UI_STRINGS = {
     placingSingle: 'Click inside tank to place',
     placingHint: 'Right-click or Esc to cancel',
     cancelPlace: 'Cancel',
+    cancelOpLabel: 'Cancel',
+    cancelOpTip: 'Cancel active tool or selection (Right-click)',
+    closeSheetTip: 'Close panel',
     selectedPrefix: 'Selected: ',
 
     // Right Drawer & Tabs

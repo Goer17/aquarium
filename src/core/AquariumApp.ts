@@ -208,6 +208,8 @@ export class AquariumApp {
     };
 
     window.addEventListener('resize', this.handleWindowResize);
+    window.addEventListener('orientationchange', this.handleOrientationChange);
+    window.visualViewport?.addEventListener('resize', this.handleWindowResize);
     window.addEventListener('dragover', this.handleWindowDragOver);
     window.addEventListener('drop', this.handleWindowDrop);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
@@ -250,10 +252,10 @@ export class AquariumApp {
       if (modules.ui.getLanguage) {
         this.language = modules.ui.getLanguage();
       }
-      if (modules.ui.getOccupiedRightPx) {
-        this.cameraController.setRightInsetPx(modules.ui.getOccupiedRightPx(), true);
-        this.cameraController.applyPreset('iso45', true);
-      }
+      const rightPx = modules.ui.getOccupiedRightPx ? modules.ui.getOccupiedRightPx() : 0;
+      const bottomPx = modules.ui.getOccupiedBottomPx ? modules.ui.getOccupiedBottomPx() : 0;
+      this.cameraController.setViewportInsets(rightPx, bottomPx, true);
+      this.cameraController.applyPreset('iso45', true);
     }
     this.pushRuntimeStats();
   }
@@ -391,11 +393,21 @@ export class AquariumApp {
       this.viewport.clearSelection();
       this.viewport.setActiveCatalogItem(null);
       this.uiModule?.setActiveCatalogItem?.(null);
-      this.cameraController.setRightInsetPx(0);
-    } else if (this.uiModule?.getOccupiedRightPx) {
-      this.cameraController.setRightInsetPx(this.uiModule.getOccupiedRightPx());
+      this.cameraController.setViewportInsets(0, 0);
+    } else if (this.uiModule) {
+      const rightPx = this.uiModule.getOccupiedRightPx ? this.uiModule.getOccupiedRightPx() : 0;
+      const bottomPx = this.uiModule.getOccupiedBottomPx ? this.uiModule.getOccupiedBottomPx() : 0;
+      this.cameraController.setViewportInsets(rightPx, bottomPx);
     }
     this.pushRuntimeStats();
+  }
+
+  public setViewportInsets(
+    occupiedRightPx: number,
+    occupiedBottomPx = 0,
+    immediate = false
+  ): void {
+    this.cameraController.setViewportInsets(occupiedRightPx, occupiedBottomPx, immediate);
   }
 
   public setDrawerRightInset(occupiedRightPx: number, immediate = false): void {
@@ -1140,6 +1152,13 @@ export class AquariumApp {
 
   private static computeMaxDpr(width: number, height: number): number {
     const raw = window.devicePixelRatio || 1;
+    const isMobileOrCoarse =
+      width <= 768 ||
+      height <= 500 ||
+      Boolean(window.matchMedia?.('(pointer: coarse)').matches);
+    if (isMobileOrCoarse) {
+      return Math.min(raw, 1.5);
+    }
     const cap = width * height > 1_100_000 ? 1.35 : 1.5;
     return Math.min(raw, cap);
   }
@@ -1153,16 +1172,30 @@ export class AquariumApp {
     this.uiModule?.syncStats?.(this.getRuntimeStats());
   }
 
+  private handleOrientationChange = (): void => {
+    this.handleWindowResize();
+    window.setTimeout(this.handleWindowResize, 120);
+  };
+
   private handleWindowResize = (): void => {
-    const w = Math.max(1, this.container.clientWidth || window.innerWidth);
-    const h = Math.max(1, this.container.clientHeight || window.innerHeight);
+    const w = Math.max(
+      1,
+      this.container.clientWidth || Math.round(window.visualViewport?.width || 0) || window.innerWidth
+    );
+    const h = Math.max(
+      1,
+      this.container.clientHeight || Math.round(window.visualViewport?.height || 0) || window.innerHeight
+    );
     this.maxDeviceDpr = AquariumApp.computeMaxDpr(w, h);
     this.currentDpr = Math.min(this.currentDpr, this.maxDeviceDpr);
     this.renderer.setPixelRatio(this.currentDpr);
     this.renderer.setSize(w, h);
-    if (this.uiModule?.getOccupiedRightPx) {
-      this.cameraController.setRightInsetPx(this.uiModule.getOccupiedRightPx(), true);
+    if (this.uiModule) {
+      const rightPx = this.uiModule.getOccupiedRightPx ? this.uiModule.getOccupiedRightPx() : 0;
+      const bottomPx = this.uiModule.getOccupiedBottomPx ? this.uiModule.getOccupiedBottomPx() : 0;
+      this.cameraController.setViewportInsets(rightPx, bottomPx, true);
     }
+    this.viewport.updateGizmoSizeForViewport();
     this.cameraController.onViewportResize(w, h);
     this.markShadowDirty();
   };
@@ -1310,6 +1343,8 @@ export class AquariumApp {
   public dispose(): void {
     this.stop();
     window.removeEventListener('resize', this.handleWindowResize);
+    window.removeEventListener('orientationchange', this.handleOrientationChange);
+    window.visualViewport?.removeEventListener('resize', this.handleWindowResize);
     window.removeEventListener('dragover', this.handleWindowDragOver);
     window.removeEventListener('drop', this.handleWindowDrop);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);

@@ -58,10 +58,13 @@ function bootstrap(): void {
       flowStrength: environment.getWaterState().flowStrength ?? 1.0,
     },
 
-    // System Language (中文 / English) & Drawer Camera Left-Shift
+    // System Language (中文 / English) & Responsive Desktop Right-Drawer / Mobile Bottom-Sheet Camera Shift
     onLanguageChange: (lang) => app.setLanguage(lang, false),
-    onDrawerLayoutChange: (_isOpen, occupiedRightPx) =>
-      app.setDrawerRightInset(occupiedRightPx),
+    onDrawerLayoutChange: (_isOpen, occupiedRightPx, occupiedBottomPx) =>
+      app.setViewportInsets(occupiedRightPx, occupiedBottomPx ?? 0),
+    onCancelAllOperations: () => {
+      app.cancelAllOperations(true);
+    },
 
     // Top Header & Mode Bar
     onAppModeChange: (mode) => app.setAppMode(mode),

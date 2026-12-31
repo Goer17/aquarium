@@ -689,6 +689,7 @@ export interface IUIModule {
   getLanguage?(): LanguageId;
   setLanguage?(lang: LanguageId): void;
   getOccupiedRightPx?(): number;
+  getOccupiedBottomPx?(): number;
   syncStats?(stats: AppRuntimeStats): void;
   setAppMode?(mode: AppMode): void;
   setToolMode?(tool: ToolMode): void;

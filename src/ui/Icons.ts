@@ -188,6 +188,10 @@ export const UI_ICONS = {
     <rect x="6.5" y="6.5" width="11" height="11" rx="2.2"/>
   </svg>`,
 
+  closeX: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M18 6L6 18M6 6l12 12"/>
+  </svg>`,
+
   plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
     <path d="M12 5v14M5 12h14"/>
   </svg>`,

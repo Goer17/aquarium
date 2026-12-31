@@ -108,6 +108,11 @@ export class ViewportController {
   // Pointer & drag state
   private isPointerDown = false;
   private pointerDownPos = new THREE.Vector2();
+  private pointerDownTimeMs = 0;
+  private lastPointerType = 'mouse';
+  private readonly activeTouchPointerIds = new Set<number>();
+  private multiTouchActive = false;
+  private pendingTouchTapAction: 'ripple' | 'place_hardscape' | 'place_fauna' | null = null;
   private isRightDown = false;
   private rightDownPos = new THREE.Vector2();
   private isShovelStroking = false;
@@ -152,7 +157,7 @@ export class ViewportController {
 
     // TransformControls (Three r170 attaches via getHelper())
     this.transformControls = new TransformControls(this.deps.camera, this.deps.domElement);
-    this.transformControls.setSize(0.75);
+    this.updateGizmoSizeForViewport();
     const tcHelper = this.transformControls.getHelper();
     tcHelper.renderOrder = 999;
     this.deps.scene.add(tcHelper);
@@ -565,6 +570,15 @@ export class ViewportController {
       this.isScissorsStroking ||
       this.isPlantPainting
     );
+  }
+
+  public updateGizmoSizeForViewport(): void {
+    const isCoarseOrNarrow =
+      typeof window !== 'undefined' &&
+      (window.innerWidth <= 820 ||
+        window.innerHeight <= 520 ||
+        Boolean(window.matchMedia?.('(pointer: coarse)').matches));
+    this.transformControls.setSize(isCoarseOrNarrow ? 1.15 : 0.82);
   }
 
   public setActiveCatalogItem(item: CatalogItem | null): void {
@@ -1012,8 +1026,9 @@ export class ViewportController {
     let bestRayDist = Infinity;
     const centerTmp = new THREE.Vector3();
 
+    const touchBoost = this.lastPointerType === 'touch' ? 1.35 : 1.0;
     for (const p of allPlants) {
-      const hitRadius = Math.max(0.18, 0.24 * (p.scale || 1));
+      const hitRadius = Math.max(0.18, 0.24 * (p.scale || 1)) * touchBoost;
       centerTmp.copy(p.position);
       centerTmp.y += hitRadius * 0.65;
       const distSq = ray.distanceSqToPoint(centerTmp);
@@ -1083,8 +1098,84 @@ export class ViewportController {
     el.addEventListener('contextmenu', this.handleContextMenu);
     window.addEventListener('pointermove', this.handlePointerMove);
     window.addEventListener('pointerup', this.handlePointerUp);
+    window.addEventListener('pointercancel', this.handlePointerCancel);
     window.addEventListener('keydown', this.handleKeyDown);
   }
+
+  private abortSingleTouchStrokeOnPinch(): void {
+    const hardscape = this.deps.getHardscape();
+    const plants = this.deps.getPlants();
+
+    if (this.isShovelStroking) {
+      if (this.shovelBeforeSnapshot && hardscape?.importHeightSnapshot) {
+        hardscape.importHeightSnapshot(new Float32Array(this.shovelBeforeSnapshot));
+        plants?.onSubstrateChanged?.();
+      }
+      this.isShovelStroking = false;
+      this.shovelBeforeSnapshot = null;
+      this.lastShovelPoint = null;
+      this.shovelRing.visible = false;
+      this.shovelDisc.visible = false;
+    }
+
+    if (this.isScissorsStroking) {
+      for (const [uid, rec] of this.scissorsStrokeRecords) {
+        plants?.trimPlant?.(uid, rec.prevRatio);
+      }
+      this.scissorsStrokeRecords.clear();
+      this.scissorsTouchedForegroundOnly = false;
+      this.isScissorsStroking = false;
+      this.scissorsRing.visible = false;
+      this.scissorsDisc.visible = false;
+    }
+
+    if (this.isPlantPainting) {
+      if (performance.now() - this.pointerDownTimeMs < 260) {
+        for (const item of this.strokePlantedItems) {
+          plants?.removePlant(item.uid);
+        }
+        this.strokePlantedItems = [];
+      } else {
+        this.commitPlantStrokeUndo();
+      }
+      this.isPlantPainting = false;
+    }
+
+    if (this.isDirectDragging && this.selection?.kind === 'hardscape') {
+      this.selectionProxy.position.copy(this.gizmoStartPos);
+      this.applyProxyToSelectedEntity();
+      this.syncSelectionHalo();
+      hardscape?.setDragging?.(this.selection.uid, false);
+      this.isDirectDragging = false;
+    }
+
+    this.pendingTouchTapAction = null;
+    this.isPointerDown = false;
+    this.placementCursor.visible = false;
+    hardscape?.setGluePreview?.(null);
+    this.deps.cameraController.setOrbitEnabled(true);
+  }
+
+  private handlePointerCancel = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') {
+      this.activeTouchPointerIds.delete(event.pointerId);
+      if (this.activeTouchPointerIds.size === 0) {
+        this.multiTouchActive = false;
+      }
+    }
+    if (
+      this.isShovelStroking ||
+      this.isScissorsStroking ||
+      this.isPlantPainting ||
+      this.isDirectDragging
+    ) {
+      this.abortSingleTouchStrokeOnPinch();
+    } else {
+      this.pendingTouchTapAction = null;
+      this.isPointerDown = false;
+      this.deps.cameraController.setOrbitEnabled(true);
+    }
+  };
 
   private handleContextMenu = (event: MouseEvent): void => {
     event.preventDefault();
@@ -1109,18 +1200,40 @@ export class ViewportController {
     }
 
     if (event.button !== 0) return;
+    this.lastPointerType = event.pointerType || 'mouse';
+
+    // Track multi-touch pointers: if 2+ fingers touch down (pinch-zoom / 2-finger pan),
+    // immediately abort any single-finger tool stroke and yield cleanly to OrbitControls!
+    if (event.pointerType === 'touch') {
+      this.activeTouchPointerIds.add(event.pointerId);
+      if (this.activeTouchPointerIds.size >= 2) {
+        this.multiTouchActive = true;
+        this.abortSingleTouchStrokeOnPinch();
+        return;
+      }
+      this.multiTouchActive = false;
+    }
+
     // Ignore if TransformControls gizmo axis is currently active
     if (this.transformControls.axis !== null) return;
 
     this.updatePointerNDC(event);
     this.isPointerDown = true;
     this.pointerDownPos.set(event.clientX, event.clientY);
+    this.pointerDownTimeMs = performance.now();
+    this.pendingTouchTapAction = null;
+    const isTouch = event.pointerType === 'touch';
 
     // 1. Default Viewing / No-Tool Mode: ripple water & trigger shrimp startle reflex without attaching gizmos!
     if (
       (this.appMode === 'view' || this.toolMode === 'none') &&
       !this.activeCatalogItem
     ) {
+      if (isTouch) {
+        // Defer ripple to clean tap on pointerup so 1-finger camera orbit drags don't splash water
+        this.pendingTouchTapAction = 'ripple';
+        return;
+      }
       const hit = this.raycastTankInterior({ includeHardscape: true });
       if (hit) {
         this.deps.getEnvironment()?.triggerSurfaceRipple?.(hit.point.x, hit.point.z, 0.75);
@@ -1175,6 +1288,11 @@ export class ViewportController {
       }
 
       if (item.type === 'hardscape') {
+        if (isTouch) {
+          // Defer single-item drop to clean tap (< 11px) so 1-finger orbit & 2-finger pinch never accidentally drop rocks!
+          this.pendingTouchTapAction = 'place_hardscape';
+          return;
+        }
         const hit = this.raycastTankInterior({ includeHardscape: true });
         if (hit) {
           this.placeHardscapeAtHit(item.id, hit, event.shiftKey);
@@ -1183,6 +1301,10 @@ export class ViewportController {
       }
 
       if (item.type === 'fauna') {
+        if (isTouch) {
+          this.pendingTouchTapAction = 'place_fauna';
+          return;
+        }
         const hit = this.raycastTankInterior({ includeHardscape: false });
         if (hit) {
           this.spawnFaunaAtHit(item.id, hit);
@@ -1296,6 +1418,12 @@ export class ViewportController {
   };
 
   private handlePointerMove = (event: PointerEvent): void => {
+    if (this.multiTouchActive || this.activeTouchPointerIds.size >= 2) {
+      return;
+    }
+    if (event.pointerType) {
+      this.lastPointerType = event.pointerType;
+    }
     this.updatePointerNDC(event);
 
     // 1. Active Shovel Dragging
@@ -1341,7 +1469,8 @@ export class ViewportController {
         event.clientX - this.pointerDownPos.x,
         event.clientY - this.pointerDownPos.y
       );
-      if (!this.isDirectDragging && movePx > 6) {
+      const dragThreshold = this.lastPointerType === 'touch' ? 10 : 6;
+      if (!this.isDirectDragging && movePx > dragThreshold) {
         // Only start direct drag if pointer originally started on that selected hardscape
         const hit = this.raycastTankInterior({ includeHardscape: true });
         if (hit?.hardscapeUid === this.selection.uid) {
@@ -1374,11 +1503,25 @@ export class ViewportController {
       }
     }
 
-    // 4. Hover visual cursors (Shovel ring, Placement cursor, Glue surface normal)
-    this.updateHoverIndicators();
+    // 4. Hover visual cursors (Shovel ring, Placement cursor, Glue surface normal — mouse/pen hover only)
+    if (event.pointerType !== 'touch') {
+      this.updateHoverIndicators();
+    }
   };
 
   private handlePointerUp = (event: PointerEvent): void => {
+    if (event.pointerType === 'touch') {
+      this.activeTouchPointerIds.delete(event.pointerId);
+      if (this.multiTouchActive) {
+        if (this.activeTouchPointerIds.size === 0) {
+          this.multiTouchActive = false;
+        }
+        this.pendingTouchTapAction = null;
+        this.isPointerDown = false;
+        return;
+      }
+    }
+
     if (event.button === 2) {
       if (this.isRightDown) {
         this.isRightDown = false;
@@ -1395,10 +1538,40 @@ export class ViewportController {
       return;
     }
 
+    const isTouch = event.pointerType === 'touch' || this.lastPointerType === 'touch';
+    const tapTolerance = isTouch ? 11 : 5;
     const clickDist = Math.hypot(
       event.clientX - this.pointerDownPos.x,
       event.clientY - this.pointerDownPos.y
     );
+
+    if (this.pendingTouchTapAction && this.isPointerDown) {
+      const action = this.pendingTouchTapAction;
+      this.pendingTouchTapAction = null;
+      if (clickDist <= tapTolerance) {
+        this.updatePointerNDC(event);
+        if (action === 'ripple') {
+          const hit = this.raycastTankInterior({ includeHardscape: true });
+          if (hit) {
+            this.deps.getEnvironment()?.triggerSurfaceRipple?.(hit.point.x, hit.point.z, 0.75);
+            this.deps.getFauna()?.triggerStartleNear(hit.point, 1.35);
+          }
+        } else if (action === 'place_hardscape' && this.activeCatalogItem?.type === 'hardscape') {
+          const hit = this.raycastTankInterior({ includeHardscape: true });
+          if (hit) {
+            this.placeHardscapeAtHit(this.activeCatalogItem.id, hit, false);
+          }
+        } else if (action === 'place_fauna' && this.activeCatalogItem?.type === 'fauna') {
+          const hit = this.raycastTankInterior({ includeHardscape: false });
+          if (hit) {
+            this.spawnFaunaAtHit(this.activeCatalogItem.id, hit);
+          }
+        }
+      }
+      this.isPointerDown = false;
+      return;
+    }
+    this.pendingTouchTapAction = null;
 
     if (this.isShovelStroking) {
       this.isShovelStroking = false;
@@ -1446,7 +1619,7 @@ export class ViewportController {
       this.commitGizmoTransformUndo();
     } else if (
       this.isPointerDown &&
-      clickDist < 4 &&
+      clickDist <= tapTolerance &&
       !this.activeCatalogItem &&
       this.toolMode !== 'shovel' &&
       this.toolMode !== 'scissors' &&
@@ -2382,6 +2555,7 @@ export class ViewportController {
     el.removeEventListener('contextmenu', this.handleContextMenu);
     window.removeEventListener('pointermove', this.handlePointerMove);
     window.removeEventListener('pointerup', this.handlePointerUp);
+    window.removeEventListener('pointercancel', this.handlePointerCancel);
     window.removeEventListener('keydown', this.handleKeyDown);
     this.leafClippingGeo.dispose();
     this.transformControls.dispose();

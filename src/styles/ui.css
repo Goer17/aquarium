@@ -32,6 +32,7 @@
   --aq-blur: blur(18px) saturate(140%);
 
   --aq-drawer-width: 316px;
+  --aq-occupied-right-px: 0px;
   --aq-stage-offset-x: 0px;
   --aq-transition: 0.28s cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -39,8 +40,9 @@
 #ui-root {
   position: fixed;
   inset: 0;
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
   pointer-events: none;
   z-index: 20;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
@@ -48,6 +50,7 @@
   font-size: 12px;
   line-height: 1.4;
   overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
 }
 
 #ui-root *,
@@ -87,7 +90,7 @@
 .aq-island-left,
 .aq-island-right {
   position: fixed;
-  top: 14px;
+  top: max(12px, env(safe-area-inset-top));
   min-height: 40px;
   display: flex;
   align-items: center;
@@ -104,12 +107,12 @@
 }
 
 .aq-island-left {
-  left: 14px;
+  left: max(12px, env(safe-area-inset-left));
   padding-left: 9px;
 }
 
 .aq-island-right {
-  right: 14px;
+  right: max(12px, env(safe-area-inset-right));
 }
 
 /* Immersive Hide Transitions */
@@ -409,6 +412,11 @@
   top: calc(100% + 8px);
   right: 0;
   min-width: 176px;
+  max-width: calc(100vw - 20px);
+  max-height: calc(100dvh - 76px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 6px;
   background: var(--aq-bg-glass-deep);
   backdrop-filter: var(--aq-blur);
@@ -548,8 +556,8 @@
 /* Immersive Restore Floating Pill */
 .aq-immersive-restore {
   position: fixed;
-  top: 14px;
-  right: 14px;
+  top: max(12px, env(safe-area-inset-top));
+  right: max(12px, env(safe-area-inset-right));
   z-index: 50;
   opacity: 0;
   pointer-events: none;
@@ -578,8 +586,8 @@
   align-items: center;
   gap: 7px;
   z-index: 28;
-  transition: left var(--aq-transition), opacity var(--aq-transition), transform var(--aq-transition);
-  max-width: calc(100vw - 28px);
+  transition: left var(--aq-transition), max-width var(--aq-transition), opacity var(--aq-transition), transform var(--aq-transition);
+  max-width: calc(100vw - var(--aq-occupied-right-px, 0px) - 24px);
 }
 
 /* Contextual Sub-bars (Shovel / Glue / Active Placement) */
@@ -588,6 +596,7 @@
   align-items: center;
   gap: 8px;
   padding: 6px 11px;
+  max-width: 100%;
   background: var(--aq-bg-glass-deep);
   backdrop-filter: var(--aq-blur);
   -webkit-backdrop-filter: var(--aq-blur);
@@ -681,18 +690,59 @@
   border-color: var(--aq-border-active);
 }
 
+/* Universal One-Tap Cancel Pill Button (Touch & Desktop) */
+.aq-cancel-pill-btn {
+  appearance: none;
+  border: 1px solid rgba(251, 113, 133, 0.4);
+  background: rgba(225, 29, 72, 0.16);
+  color: #fecdd3;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.aq-cancel-pill-btn svg {
+  width: 11.5px;
+  height: 11.5px;
+  flex-shrink: 0;
+}
+
+.aq-cancel-pill-btn:hover {
+  background: rgba(225, 29, 72, 0.34);
+  border-color: rgba(251, 113, 133, 0.65);
+  color: #ffffff;
+}
+
 /* Main Bottom Dock (Clean Icon + Short Label, No Keycap Clutter) */
 .aq-bottom-dock {
   display: flex;
   align-items: center;
   gap: 3px;
   padding: 5px 7px;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
   background: var(--aq-bg-glass);
   backdrop-filter: var(--aq-blur);
   -webkit-backdrop-filter: var(--aq-blur);
   border: 1px solid var(--aq-border-subtle);
   border-radius: 13px;
   box-shadow: var(--aq-shadow-lg);
+}
+
+.aq-bottom-dock::-webkit-scrollbar {
+  display: none;
 }
 
 .aq-tool-btn {
@@ -709,6 +759,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex-shrink: 0;
   transition: all 0.15s ease;
   white-space: nowrap;
 }
@@ -775,6 +826,66 @@
   pointer-events: none !important;
 }
 
+/* Mobile Bottom-Sheet Header (Hidden on Desktop, Shown on Mobile/Landscape) */
+.aq-sheet-header {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  padding: 8px 12px 3px;
+  flex-shrink: 0;
+  touch-action: none;
+  user-select: none;
+}
+
+.aq-sheet-grabber-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 6px 24px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.aq-sheet-grabber {
+  width: 38px;
+  height: 4.5px;
+  border-radius: 999px;
+  background: rgba(160, 220, 208, 0.34);
+  display: block;
+}
+
+.aq-sheet-close-btn {
+  position: absolute;
+  right: 8px;
+  top: 5px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  appearance: none;
+  border: 1px solid var(--aq-border-subtle);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--aq-text-secondary);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  transition: all 0.15s ease;
+}
+
+.aq-sheet-close-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.aq-sheet-close-btn:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
 /* 6 Clean Category Tabs (No Badge Clutter) */
 .aq-tabs-nav {
   display: grid;
@@ -832,12 +943,20 @@
 /* Drawer Scrollable Body & Muted 1-Line Footer */
 .aq-drawer-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
   padding: 10px 10px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.aq-drawer-body > * {
+  flex-shrink: 0;
 }
 
 .aq-drawer-footer {
@@ -857,6 +976,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .aq-section-header {
@@ -884,6 +1004,8 @@
   position: relative;
   display: flex;
   align-items: center;
+  flex-shrink: 0;
+  min-height: 30px;
 }
 
 .aq-search-icon {
@@ -940,9 +1062,15 @@
 .aq-chips-scroll {
   display: flex;
   flex-wrap: nowrap;
+  align-items: center;
+  flex-shrink: 0;
+  min-height: 30px;
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-x;
   gap: 5px;
-  padding-bottom: 2px;
+  padding: 2px 0;
   scrollbar-width: none;
 }
 .aq-chips-scroll::-webkit-scrollbar {
@@ -956,9 +1084,13 @@
   color: var(--aq-text-secondary);
   font-family: inherit;
   font-size: 11px;
-  padding: 4px 9px;
+  line-height: 1.3;
+  padding: 4.5px 10px;
   border-radius: 999px;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   white-space: nowrap;
   flex-shrink: 0;
   transition: all 0.14s ease;
@@ -982,6 +1114,7 @@
   grid-template-columns: repeat(3, 1fr);
   gap: 3px;
   padding: 3px;
+  flex-shrink: 0;
   background: rgba(5, 10, 15, 0.58);
   border: 1px solid var(--aq-border-subtle);
   border-radius: 9px;
@@ -1203,6 +1336,7 @@
   justify-content: center;
   gap: 7px;
   padding: 7px 10px;
+  flex-shrink: 0;
   background: rgba(6, 182, 212, 0.1);
   border: 1px dashed rgba(52, 211, 153, 0.42);
   border-radius: 9px;
@@ -1352,6 +1486,7 @@
   border: 1px solid var(--aq-border-subtle);
   border-radius: 9px;
   padding: 6px 9px;
+  flex-shrink: 0;
 }
 
 .aq-pop-summary {
@@ -1555,6 +1690,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .aq-control-label {
@@ -1624,6 +1760,7 @@ input[type="range"].aq-slider {
   background: rgba(255, 255, 255, 0.13);
   outline: none;
   cursor: pointer;
+  touch-action: none;
 }
 
 input[type="range"].aq-slider.kelvin-track {
@@ -1768,7 +1905,7 @@ input[type="range"].aq-slider::-webkit-slider-thumb {
 /* Toast Notifications (Centered Above Left-Shifted 3D Tank) */
 .aq-toast-stack {
   position: fixed;
-  top: 62px;
+  top: calc(max(12px, env(safe-area-inset-top)) + 50px);
   left: calc(50vw + var(--aq-stage-offset-x, 0px));
   transform: translateX(-50%);
   display: flex;
@@ -1777,7 +1914,8 @@ input[type="range"].aq-slider::-webkit-slider-thumb {
   gap: 6px;
   z-index: 65;
   pointer-events: none;
-  transition: left var(--aq-transition);
+  transition: left var(--aq-transition), max-width var(--aq-transition);
+  max-width: calc(100vw - var(--aq-occupied-right-px, 0px) - 24px);
 }
 
 .aq-toast {
@@ -1792,6 +1930,8 @@ input[type="range"].aq-slider::-webkit-slider-thumb {
   font-weight: 500;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
   animation: aqToastIn 0.2s ease-out;
+  max-width: 100%;
+  text-align: center;
 }
 
 .aq-toast.info {
@@ -1809,8 +1949,338 @@ input[type="range"].aq-slider::-webkit-slider-thumb {
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-@media (max-width: 680px) {
+/* ==========================================================================
+   6. MOBILE, TOUCH & COMPACT LANDSCAPE RESPONSIVE ADAPTATION
+   ========================================================================== */
+
+/* Touch / Coarse Pointers: Larger slider thumbs & always-accessible quick actions */
+@media (pointer: coarse) {
+  input[type="range"].aq-slider {
+    height: 6px;
+  }
+  input[type="range"].aq-slider::-webkit-slider-thumb {
+    width: 19px;
+    height: 19px;
+  }
+  .aq-quick-action-mini {
+    opacity: 0.94;
+    padding: 2.5px 7px;
+  }
+}
+
+/* Portrait & Narrow Mobile (<= 768px, height > 500px): Bottom Sheet + Scrollable Dock */
+@media (max-width: 768px) and (min-height: 501px) {
+  .aq-island-left,
+  .aq-island-right {
+    top: max(10px, env(safe-area-inset-top));
+    min-height: 38px;
+    border-radius: 11px;
+  }
+
+  .aq-island-left {
+    left: max(10px, env(safe-area-inset-left));
+    gap: 5px;
+    padding: 3px 5px 3px 6px;
+  }
+
+  .aq-island-right {
+    right: max(10px, env(safe-area-inset-right));
+    gap: 3px;
+    padding: 3px 5px;
+  }
+
   .aq-brand-name {
+    display: none;
+  }
+
+  .aq-brand-mini {
+    padding-right: 1px;
+  }
+
+  /* Icon-first right island buttons with 38px tap targets */
+  .aq-island-right .aq-divider-v,
+  .aq-island-right .aq-chevron-mini,
+  #aq-cam-menu-btn > span,
+  #aq-scene-menu-btn > span,
+  #aq-drawer-toggle-btn > span,
+  #aq-growth-btn:not(.speed-active):not(.speed-20x) #aq-growth-btn-label,
+  #aq-growth-btn #aq-growth-btn-days,
+  .aq-growth-running-word {
+    display: none;
+  }
+
+  .aq-island-right .aq-btn {
+    min-width: 36px;
+    min-height: 34px;
+    padding: 5px 8px;
+  }
+
+  /* iOS-Style Bottom Sheet Library Drawer */
+  .aq-right-drawer {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: 100%;
+    max-width: 100%;
+    height: min(56dvh, 460px);
+    border-radius: 20px 20px 0 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    padding-bottom: env(safe-area-inset-bottom);
+    z-index: 36;
+  }
+
+  .aq-drawer-collapsed .aq-right-drawer,
+  .aq-ui-immersive .aq-right-drawer {
+    transform: translateY(105%);
+    opacity: 0;
+    pointer-events: none !important;
+  }
+
+  .aq-sheet-header {
+    display: flex;
+  }
+
+  .aq-tabs-nav {
+    padding: 4px 8px 5px;
+  }
+
+  .aq-drawer-body {
+    padding: 9px 10px 12px;
+  }
+
+  .aq-chips-scroll {
+    min-height: 32px;
+    padding: 2px 0;
+  }
+
+  .aq-filter-pill {
+    min-height: 28px;
+    padding: 5px 11px;
+    font-size: 11.5px;
+  }
+
+  /* Responsive Fauna Rows on Mobile */
+  .aq-fauna-thumb {
+    width: 56px;
+    height: 42px;
+  }
+
+  .aq-spawn-pill {
+    min-width: 36px;
+    min-height: 34px;
+    padding: 4px 9px;
+    font-size: 11.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  /* Full-Width Horizontally Scrollable Touch Bottom Dock */
+  .aq-bottom-cluster {
+    left: 50%;
+    transform: translateX(-50%);
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+    bottom: max(10px, env(safe-area-inset-bottom));
+  }
+
+  /* Cleanly hide bottom dock while mobile bottom sheet is open so they never overlap */
+  .aq-sheet-open .aq-bottom-cluster {
+    opacity: 0;
+    pointer-events: none !important;
+    transform: translate(-50%, 16px);
+  }
+
+  .aq-bottom-dock {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x;
+    flex-wrap: nowrap;
+    padding: 5px 6px;
+    gap: 3px;
+  }
+
+  .aq-bottom-dock::-webkit-scrollbar {
+    display: none;
+  }
+
+  .aq-tool-btn {
+    flex-shrink: 0;
+    min-height: 38px;
+    padding: 6px 11px;
+  }
+
+  .aq-subbar {
+    max-width: 100%;
+    padding: 6px 9px;
+    gap: 6px;
+  }
+
+  .aq-cancel-pill-btn {
+    min-height: 30px;
+    padding: 4px 10px;
+  }
+
+  .aq-toast-stack {
+    left: 50vw;
+    top: calc(max(10px, env(safe-area-inset-top)) + 48px);
+  }
+}
+
+/* Narrow Phones (<= 480px): Icon-only water toggle & 3-col compact asset cards */
+@media (max-width: 480px) and (min-height: 501px) {
+  #aq-water-btn-label {
+    display: none;
+  }
+
+  .aq-water-btn {
+    min-width: 36px;
+    min-height: 32px;
+    padding: 5px 8px;
+  }
+
+  .aq-seg-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+
+  .aq-island-right .aq-btn {
+    min-width: 34px;
+    padding: 5px 7px;
+  }
+
+  .aq-asset-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .aq-asset-card {
+    padding: 5px;
+    gap: 4px;
+  }
+
+  .aq-asset-title {
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 359px) and (min-height: 501px) {
+  .aq-asset-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Compact Landscape Phones (max-height: 500px, e.g. 844x390 / 667x375) */
+@media (max-height: 500px) {
+  :root {
+    --aq-drawer-width: 272px;
+  }
+
+  .aq-island-left,
+  .aq-island-right {
+    top: max(6px, env(safe-area-inset-top));
+    min-height: 34px;
+    padding: 3px 5px;
+    border-radius: 10px;
+  }
+
+  .aq-island-left {
+    left: max(8px, env(safe-area-inset-left));
+  }
+
+  .aq-island-right {
+    right: max(8px, env(safe-area-inset-right));
+  }
+
+  .aq-brand-name,
+  .aq-island-right .aq-chevron-mini,
+  .aq-growth-running-word {
+    display: none;
+  }
+
+  .aq-right-drawer {
+    top: calc(max(6px, env(safe-area-inset-top)) + 40px);
+    right: max(8px, env(safe-area-inset-right));
+    bottom: max(6px, env(safe-area-inset-bottom));
+    width: 272px;
+    border-radius: 13px;
+  }
+
+  .aq-sheet-header {
+    display: flex;
+    padding: 5px 10px 2px;
+  }
+
+  .aq-sheet-grabber-btn {
+    visibility: hidden;
+    padding: 2px;
+  }
+
+  .aq-sheet-close-btn {
+    top: 3px;
+    right: 6px;
+    width: 24px;
+    height: 24px;
+  }
+
+  .aq-tabs-nav {
+    padding: 4px 5px;
+  }
+
+  .aq-drawer-body {
+    padding: 8px 8px 10px;
+    gap: 8px;
+  }
+
+  .aq-bottom-cluster {
+    bottom: max(6px, env(safe-area-inset-bottom));
+    max-width: calc(100vw - var(--aq-occupied-right-px, 0px) - 20px);
+  }
+
+  .aq-bottom-dock {
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x;
+    flex-wrap: nowrap;
+    padding: 3px 6px;
+  }
+
+  .aq-bottom-dock::-webkit-scrollbar {
+    display: none;
+  }
+
+  .aq-tool-btn {
+    flex-shrink: 0;
+    min-height: 32px;
+    padding: 4px 9px;
+    font-size: 11px;
+  }
+
+  .aq-popover-menu {
+    max-height: calc(100dvh - 52px);
+  }
+
+  .aq-toast-stack {
+    top: calc(max(6px, env(safe-area-inset-top)) + 40px);
+  }
+}
+
+@media (max-height: 500px) and (max-width: 820px) {
+  .aq-island-right .aq-divider-v,
+  #aq-cam-menu-btn > span,
+  #aq-scene-menu-btn > span,
+  #aq-drawer-toggle-btn > span,
+  #aq-growth-btn:not(.speed-active):not(.speed-20x) #aq-growth-btn-label,
+  #aq-growth-btn #aq-growth-btn-days {
     display: none;
   }
 }
