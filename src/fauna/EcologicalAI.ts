@@ -55,6 +55,8 @@ export interface FaunaAgent {
 
   /** True when water level is high enough for this creature to be active */
   activeInWater: boolean;
+  /** Cached squared camera distance for zero-allocation back-to-front transparent batch sorting */
+  camDistSq?: number;
 }
 
 const _tmpV1 = new THREE.Vector3();
@@ -721,6 +723,36 @@ export class EcologicalAISimulator {
     }
 
     agent.position.addScaledVector(agent.velocity, dt);
+
+    // Tangential stone-core slide so fast chasing/schooling fish glide around solid boulders (zero rock penetration, zero teleport!)
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      if (obs.category !== 'rock') continue;
+      const box = obs.boundingBox;
+      if (box.isEmpty()) continue;
+      const cx = (box.min.x + box.max.x) * 0.5;
+      const cy = (box.min.y + box.max.y) * 0.5;
+      const cz = (box.min.z + box.max.z) * 0.5;
+      const rx = Math.max(0.08, (box.max.x - box.min.x) * 0.36 + L * 0.2);
+      const ry = Math.max(0.08, (box.max.y - box.min.y) * 0.38 + L * 0.16);
+      const rz = Math.max(0.08, (box.max.z - box.min.z) * 0.36 + L * 0.2);
+      const nx = (agent.position.x - cx) / rx;
+      const ny = (agent.position.y - cy) / ry;
+      const nz = (agent.position.z - cz) / rz;
+      const uSq = nx * nx + ny * ny + nz * nz;
+      if (uSq < 1.0) {
+        const u = Math.sqrt(Math.max(1e-6, uSq));
+        _tmpV2.set(nx / (u * rx), ny / (u * ry), nz / (u * rz));
+        if (_tmpV2.lengthSq() < 1e-8) _tmpV2.set(0, 1, 0);
+        else _tmpV2.normalize();
+        const pushDist = Math.min(maxSpeed * dt, (1.0 - u) * Math.min(rx, ry, rz));
+        agent.position.addScaledVector(_tmpV2, pushDist);
+        const vn = agent.velocity.dot(_tmpV2);
+        if (vn < 0) {
+          agent.velocity.addScaledVector(_tmpV2, -vn * 1.12);
+        }
+      }
+    }
 
     // Hard physical safety containment inside tank glass & water column
     const hardX = Math.max(0.04, halfW - wallClear);

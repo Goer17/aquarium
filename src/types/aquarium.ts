@@ -612,6 +612,13 @@ export interface IHardscapeModule {
     }
   ): void;
   getHardscapeObstacles(): HardscapeObstacle[];
+  hasPlantClearance?(
+    worldPos: THREE.Vector3,
+    radius?: number,
+    height?: number,
+    ignoreUid?: string
+  ): boolean;
+  whenReady?(): Promise<void>;
   setGluePreview?(point: THREE.Vector3 | null, normal?: THREE.Vector3): void;
   clearAllHardscape(): void;
   onTankChange(spec: TankSpec): void;
@@ -663,6 +670,7 @@ export interface IPlantModule {
   ): void;
   onSubstrateChanged?(): void;
   onHardscapeRemoved?(hardscapeUid: string): void;
+  refreshHardscapeClearances?(): void;
   setTimeAcceleration(multiplier: number): void;
   getTimeAcceleration(): number;
   clearAllPlants(): void;

@@ -1,4 +1,8 @@
-export { HardscapeManager, type HardscapeManagerOptions } from './HardscapeManager';
+export {
+  HardscapeManager,
+  type HardscapeManagerOptions,
+  type WorldEpiphyteAnchor,
+} from './HardscapeManager';
 export {
   HARDSCAPE_CATALOG,
   HARDSCAPE_SPEC_MAP,
@@ -17,12 +21,18 @@ export {
 export { GlueSystem, type HardscapeGlueHit } from './GlueSystem';
 export { CustomModelImporter, type ImportedCustomPrototype } from './CustomModelImporter';
 export {
+  buildLocalOccupancyGrid,
   disposeCachedHardscapePrototypes,
   getHardscapeMaterial,
   getHardscapePrototype,
   instantiateHardscapeMesh,
+  onPhotogrammetryPrototypesUpdated,
+  preloadPhotogrammetryHardscapeModels,
+  queryLocalOccupancyClearance,
+  type EpiphyteSurfaceAnchor,
   type HardscapePrototype,
   type LocalColliderBox,
+  type LocalOccupancyGrid,
 } from './ProceduralHardscape';
 export {
   SHARED_WET_UNIFORMS,
@@ -32,6 +42,7 @@ export {
   getHardscapeTextureBundle,
   getSubstrateTextureBundle,
   updateWetSubmergedUniforms,
+  whenHardscapeTexturesSettled,
   type BuiltinSubstrateId,
   type HardscapeMaterialFamily,
   type PBRTextureBundle,

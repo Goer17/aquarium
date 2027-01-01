@@ -68,6 +68,8 @@ interface InternalPlantRecord extends PlacedPlant {
   leanDirX: number;
   leanDirZ: number;
   leanStrength: number;
+  /** Outward surface-normal clearance lift for glued epiphytes so rhizomes never clip neighboring rock ridges */
+  glueClearanceOffset: number;
 }
 
 interface InstancedLodSlot {
@@ -183,6 +185,12 @@ export class PlantManager implements IPlantModule {
   private readonly _tmpMat4 = new THREE.Matrix4();
   private readonly _tmpInvMat4 = new THREE.Matrix4();
   private readonly _tmpCandidate = new THREE.Vector3();
+  private readonly _tmpRaycaster = new THREE.Raycaster();
+  private readonly _tmpRayOrigin = new THREE.Vector3();
+  private readonly _tmpRayDir = new THREE.Vector3();
+  private readonly _tmpTangentA = new THREE.Vector3();
+  private readonly _tmpTangentB = new THREE.Vector3();
+  private readonly _tmpHits: THREE.Intersection[] = [];
 
   constructor(
     contextOrScene?: AquariumContext | THREE.Scene,
@@ -321,14 +329,42 @@ export class PlantManager implements IPlantModule {
       3.5
     );
     const rotationY = options?.rotationY ?? Math.random() * Math.PI * 2;
+    let glueClearanceOffset = 0.018 * baseScale;
 
-    if (!glueAnchor) {
+    if (glueAnchor) {
+      glueClearanceOffset = this.computeEpiphyteSurfaceClearance(
+        glueAnchor,
+        pos,
+        worldNormal,
+        spec,
+        baseScale
+      );
+    } else {
       const margin = this.getWallMargin(spec, baseScale);
       const halfW = Math.max(0.06, this.tankSpec.width * 0.5 - margin);
       const halfD = Math.max(0.06, this.tankSpec.depth * 0.5 - margin);
       pos.x = clamp(pos.x, -halfW, halfW);
       pos.z = clamp(pos.z, -halfD, halfD);
       pos.y = this.sampleSubstrateY(pos.x, pos.z);
+
+      const obstacles = this.ctx ? this.ctx.getHardscapeObstacles() : [];
+      if (obstacles.length > 0) {
+        const clearanceR = this.computeHardscapeClearanceRadius(spec, baseScale);
+        const crownH = this.computeHardscapeClearanceHeight(spec, baseScale);
+        if (this.isBlockedByHardscape(pos.x, pos.y, pos.z, clearanceR, crownH, obstacles)) {
+          if (options?.isRunnerChild) {
+            return null;
+          }
+          this.resolveNearestClearSubstrateSpot(
+            pos,
+            clearanceR,
+            crownH,
+            halfW,
+            halfD,
+            obstacles
+          );
+        }
+      }
       this.sampleSubstrateNormal(pos.x, pos.z, worldNormal);
     }
 
@@ -389,6 +425,7 @@ export class PlantManager implements IPlantModule {
           : spec.archetype === 'whorled_stem'
             ? 0.09 + 0.11 * fractHash(phase * 31.7 + 2.5)
             : 0.04 + 0.06 * fractHash(phase * 31.7 + 2.5),
+      glueClearanceOffset,
     };
 
     this.computeGrowthMultipliers(record);
@@ -461,7 +498,9 @@ export class PlantManager implements IPlantModule {
       }
 
       const py = this.sampleSubstrateY(px, pz);
-      if (i > 0 && this.isBlockedByHardscapeBase(px, py, pz, spec.clumpRadius * 0.35, obstacles)) {
+      const clearanceR = this.computeHardscapeClearanceRadius(spec, 1.0);
+      const crownH = this.computeHardscapeClearanceHeight(spec, 1.0);
+      if (i > 0 && this.isBlockedByHardscape(px, py, pz, clearanceR, crownH, obstacles)) {
         continue;
       }
 
@@ -661,6 +700,13 @@ export class PlantManager implements IPlantModule {
 
     if (rec.glueAnchor) {
       this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal);
+      rec.glueClearanceOffset = this.computeEpiphyteSurfaceClearance(
+        rec.glueAnchor,
+        rec.position,
+        rec.worldNormal,
+        rec.spec,
+        rec.scale
+      );
       rec.normal = rec.worldNormal.clone();
     } else if (wasSubstrate && transform.position) {
       this.insertIntoSpatialGrid(rec);
@@ -687,6 +733,33 @@ export class PlantManager implements IPlantModule {
       rec.position.x = clamp(rec.position.x, -halfW, halfW);
       rec.position.z = clamp(rec.position.z, -halfD, halfD);
       rec.position.y = this.sampleSubstrateY(rec.position.x, rec.position.z);
+
+      const obstacles = this.ctx ? this.ctx.getHardscapeObstacles() : [];
+      if (obstacles.length > 0) {
+        const clearanceR = this.computeHardscapeClearanceRadius(rec.spec, rec.scale);
+        const crownH = this.computeHardscapeClearanceHeight(rec.spec, rec.scale);
+        if (
+          this.isBlockedByHardscape(
+            rec.position.x,
+            rec.position.y,
+            rec.position.z,
+            clearanceR,
+            crownH,
+            obstacles
+          )
+        ) {
+          this.resolveNearestClearSubstrateSpot(
+            rec.position,
+            clearanceR,
+            crownH,
+            halfW,
+            halfD,
+            obstacles
+          );
+          this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
+          rec.normal = rec.worldNormal.clone();
+        }
+      }
       rec.normX = clamp(rec.position.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96);
       rec.normZ = clamp(rec.position.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96);
     }
@@ -803,6 +876,79 @@ export class PlantManager implements IPlantModule {
   }
 
   /**
+   * Re-evaluates glued epiphyte 3D surface clearance & substrate plant hardscape-obstacle avoidance/lean
+   * (e.g. after async CC0 photogrammetry .glb rock meshes finish swapping or hardscape transforms settle).
+   */
+  public refreshHardscapeClearances(): void {
+    const obstacles = this.ctx ? this.ctx.getHardscapeObstacles() : [];
+    this.hardscapeMatrixCache.clear();
+
+    for (let i = 0; i < this.orderedPlants.length; i++) {
+      const rec = this.orderedPlants[i];
+      if (rec.glueAnchor) {
+        this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal);
+        rec.glueClearanceOffset = this.computeEpiphyteSurfaceClearance(
+          rec.glueAnchor,
+          rec.position,
+          rec.worldNormal,
+          rec.spec,
+          rec.scale
+        );
+        if (rec.normal) rec.normal.copy(rec.worldNormal);
+      } else if (obstacles.length > 0) {
+        const margin = this.getWallMargin(rec.spec, rec.scale);
+        const halfW = Math.max(0.06, this.tankSpec.width * 0.5 - margin);
+        const halfD = Math.max(0.06, this.tankSpec.depth * 0.5 - margin);
+        const clearanceR = this.computeHardscapeClearanceRadius(rec.spec, rec.scale);
+        const crownH = this.computeHardscapeClearanceHeight(rec.spec, rec.scale);
+
+        if (
+          this.isBlockedByHardscape(
+            rec.position.x,
+            rec.position.y,
+            rec.position.z,
+            clearanceR,
+            crownH,
+            obstacles
+          )
+        ) {
+          this.removeFromSpatialGrid(rec);
+          this.resolveNearestClearSubstrateSpot(
+            rec.position,
+            clearanceR,
+            crownH,
+            halfW,
+            halfD,
+            obstacles
+          );
+          this.sampleSubstrateNormal(rec.position.x, rec.position.z, rec.worldNormal);
+          if (rec.normal) rec.normal.copy(rec.worldNormal);
+          rec.normX = clamp(rec.position.x / Math.max(0.5, this.tankSpec.width * 0.5), -0.96, 0.96);
+          rec.normZ = clamp(rec.position.z / Math.max(0.5, this.tankSpec.depth * 0.5), -0.96, 0.96);
+          this.insertIntoSpatialGrid(rec);
+        }
+
+        if (rec.category !== 'foreground') {
+          const lean = this.computeOutwardCanopyLean(
+            rec.position.x,
+            rec.position.z,
+            rec.normX,
+            rec.normZ,
+            rec.phase,
+            rec.uid
+          );
+          rec.leanDirX = lean.x;
+          rec.leanDirZ = lean.z;
+        }
+      }
+
+      this.computeGrowthMultipliers(rec);
+      const batch = this.batches.get(rec.speciesId);
+      if (batch) batch.dirty = true;
+    }
+  }
+
+  /**
    * Removes any epiphyte plants bonded onto a deleted rock or driftwood piece.
    */
   public onHardscapeRemoved(hardscapeUid: string): void {
@@ -873,6 +1019,13 @@ export class PlantManager implements IPlantModule {
 
       if (rec.glueAnchor) {
         this.syncGluedWorldPose(rec.glueAnchor, rec.position, rec.worldNormal);
+        rec.glueClearanceOffset = this.computeEpiphyteSurfaceClearance(
+          rec.glueAnchor,
+          rec.position,
+          rec.worldNormal,
+          rec.spec,
+          rec.scale
+        );
         if (rec.normal) rec.normal.copy(rec.worldNormal);
       } else {
         const margin = this.getWallMargin(rec.spec, rec.scale);
@@ -1225,11 +1378,16 @@ export class PlantManager implements IPlantModule {
         rec.spec.leafShape === 'moss_riccia' ||
         rec.spec.leafShape === 'moss_feather'
       ) {
-        upBlend = 0.24;
+        upBlend = 0.16;
       } else if (rec.spec.leafShape === 'moss_flame') {
-        upBlend = 0.82; // Flame moss twists vertically upward even when glued sideways!
+        upBlend = 0.76; // Flame moss spirals vertically upward from a compact cushion!
+      } else if (rec.spec.archetype === 'rhizome_epiphyte') {
+        // Keep rhizome base flush with steep rock cliffs so rhizomes never tilt into stone peaks;
+        // elevated petioles (+0.34..0.84 rad) naturally arch foliage upward toward the light!
+        const steepness = clamp(rec.worldNormal.y, 0, 1);
+        upBlend = 0.14 + 0.16 * steepness;
       } else {
-        upBlend = 0.52;
+        upBlend = 0.26;
       }
     } else {
       upBlend =
@@ -1263,9 +1421,11 @@ export class PlantManager implements IPlantModule {
     const sy = rec.scale * rec.heightGrowthMul * trimY;
     this._tmpScale.set(sxz, sy, sxz);
 
-    // Sub-soil root geometry (-0.075..-0.016) embeds directly into 3D granular aqua soil
+    // Seat glued epiphytes cleanly outward along surface normal; bury substrate plant roots (-0.075..-0.016) into soil
     this._tmpPos.copy(rec.position);
-    if (!rec.glueAnchor) {
+    if (rec.glueAnchor) {
+      this._tmpPos.addScaledVector(rec.worldNormal, rec.glueClearanceOffset);
+    } else {
       this._tmpPos.y -= 0.012;
     }
 
@@ -1307,6 +1467,33 @@ export class PlantManager implements IPlantModule {
             rx += ox * inv * 0.65;
             rz += oz * inv * 0.65;
           }
+        }
+      }
+    }
+
+    // Repel growing stem/rosette canopies gracefully away from nearby rock & driftwood faces
+    if (this.ctx) {
+      const obstacles = this.ctx.getHardscapeObstacles();
+      const subY = this.sampleSubstrateY(x, z);
+      for (let i = 0; i < obstacles.length; i++) {
+        const obs = obstacles[i];
+        const box = obs.boundingBox;
+        if (!box || box.isEmpty() || box.max.y < subY + 0.16) continue;
+
+        const nearX = clamp(x, box.min.x, box.max.x);
+        const nearZ = clamp(z, box.min.z, box.max.z);
+        let dx = x - nearX;
+        let dz = z - nearZ;
+        let dist = Math.hypot(dx, dz);
+        if (dist < 1e-4) {
+          dx = x - obs.position.x;
+          dz = z - obs.position.z;
+          dist = Math.hypot(dx, dz) || 1;
+        }
+        if (dist < 0.62) {
+          const push = ((0.62 - dist) / 0.62) * 1.45;
+          rx += (dx / dist) * push;
+          rz += (dz / dist) * push;
         }
       }
     }
@@ -1565,15 +1752,17 @@ export class PlantManager implements IPlantModule {
       if (this.hasNeighborWithin(nx, nz, minSpacingSq)) continue;
 
       const ny = this.sampleSubstrateY(nx, nz);
-      if (this.isBlockedByHardscapeBase(nx, ny, nz, spec.clumpRadius * 0.34, obstacles)) {
-        continue;
-      }
-
       const mound = this.computeSpatialMoundFactor(nx, nz, spec.category);
-      this._tmpCandidate.set(nx, ny, nz);
       const childScale = isBushSideShoot
         ? clamp(parent.scale * (0.68 + 0.24 * Math.random()), 0.32, 1.35)
         : clamp(mound.scaleMul * (0.86 + Math.random() * 0.26), 0.52, 1.48);
+      const clearanceR = this.computeHardscapeClearanceRadius(spec, childScale);
+      const crownH = this.computeHardscapeClearanceHeight(spec, childScale);
+      if (this.isBlockedByHardscape(nx, ny, nz, clearanceR, crownH, obstacles)) {
+        continue;
+      }
+
+      this._tmpCandidate.set(nx, ny, nz);
       const child = this.addPlant(spec.id, this._tmpCandidate, {
         scale: childScale,
         rotationY: Math.random() * Math.PI * 2,
@@ -1709,6 +1898,13 @@ export class PlantManager implements IPlantModule {
             rec.worldNormal
           )
         ) {
+          rec.glueClearanceOffset = this.computeEpiphyteSurfaceClearance(
+            rec.glueAnchor,
+            rec.position,
+            rec.worldNormal,
+            rec.spec,
+            rec.scale
+          );
           if (rec.normal) rec.normal.copy(rec.worldNormal);
           const batch = this.batches.get(rec.speciesId);
           if (batch) batch.dirty = true;
@@ -1823,33 +2019,237 @@ export class PlantManager implements IPlantModule {
     return clamp(reach, 0.1, Math.max(0.12, minHalfSpan * 0.82));
   }
 
-  private isBlockedByHardscapeBase(
+  private computeHardscapeClearanceRadius(spec: PlantBotanicalSpec, scale = 1): number {
+    if (spec.category === 'foreground') {
+      return Math.max(0.055, spec.clumpRadius * 0.36 * scale);
+    }
+    if (spec.archetype === 'rosette_crown' || spec.archetype === 'rhizome_epiphyte') {
+      return Math.max(0.085, spec.clumpRadius * 0.44 * scale);
+    }
+    return Math.max(0.075, spec.clumpRadius * 0.4 * scale);
+  }
+
+  private computeHardscapeClearanceHeight(spec: PlantBotanicalSpec, scale = 1): number {
+    if (spec.category === 'foreground') {
+      return Math.max(0.08, spec.maxHeight * 0.72 * scale);
+    }
+    return Math.max(0.16, spec.maxHeight * 0.58 * scale);
+  }
+
+  /**
+   * Samples local 3D surface relief around a glued epiphyte anchor on its parent rock/driftwood mesh
+   * (runs ONLY on placement or transform change — 0.000 ms/frame during viewing!) so the rhizome seats
+   * cleanly clear of sharp neighboring rock ridges and tilts slightly away from protruding spires.
+   */
+  private computeEpiphyteSurfaceClearance(
+    anchor: GlueAnchor,
+    worldPos: THREE.Vector3,
+    worldNormal: THREE.Vector3,
+    spec: PlantBotanicalSpec,
+    scale: number
+  ): number {
+    const baseLift = 0.018 * scale;
+    const parentObj = this.findHardscapeObject(anchor.parentHardscapeId);
+    if (!parentObj) return baseLift;
+
+    parentObj.updateWorldMatrix(true, true);
+
+    // Build orthonormal tangent basis (T1, T2) perpendicular to worldNormal
+    if (Math.abs(worldNormal.y) < 0.9) {
+      this._tmpTangentA.set(0, 1, 0).cross(worldNormal).normalize();
+    } else {
+      this._tmpTangentA.set(1, 0, 0).cross(worldNormal).normalize();
+    }
+    this._tmpTangentB.crossVectors(worldNormal, this._tmpTangentA).normalize();
+
+    const sampleR = Math.min(0.13, spec.clumpRadius * 0.26) * scale;
+    const probeBack = 0.36 * scale + 0.08;
+    this._tmpRayDir.copy(worldNormal).negate();
+    this._tmpRaycaster.near = 0.001;
+    this._tmpRaycaster.far = probeBack + 0.14 * scale;
+
+    let maxProtrusion = 0;
+    let tiltA = 0;
+    let tiltB = 0;
+
+    const offsets: Array<[number, number]> = [
+      [0, 0],
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+
+    for (let i = 0; i < offsets.length; i++) {
+      const [oa, ob] = offsets[i];
+      this._tmpRayOrigin
+        .copy(worldPos)
+        .addScaledVector(this._tmpTangentA, oa * sampleR)
+        .addScaledVector(this._tmpTangentB, ob * sampleR)
+        .addScaledVector(worldNormal, probeBack);
+
+      this._tmpRaycaster.set(this._tmpRayOrigin, this._tmpRayDir);
+      this._tmpHits.length = 0;
+      this._tmpRaycaster.intersectObject(parentObj, true, this._tmpHits);
+
+      if (this._tmpHits.length > 0) {
+        const protrusion = probeBack - this._tmpHits[0].distance;
+        if (protrusion > maxProtrusion) {
+          maxProtrusion = protrusion;
+        }
+        if (protrusion > 0.005 && (oa !== 0 || ob !== 0)) {
+          tiltA -= oa * protrusion;
+          tiltB -= ob * protrusion;
+        }
+      }
+    }
+
+    if (Math.abs(tiltA) > 1e-4 || Math.abs(tiltB) > 1e-4) {
+      const maxTilt = 0.38;
+      const tScale = Math.min(1, maxTilt / Math.max(1e-4, Math.hypot(tiltA, tiltB) * 3.2));
+      worldNormal
+        .addScaledVector(this._tmpTangentA, tiltA * 3.2 * tScale)
+        .addScaledVector(this._tmpTangentB, tiltB * 3.2 * tScale)
+        .normalize();
+    }
+
+    return clamp(baseLift + Math.max(0, maxProtrusion) * 0.72, baseLift, 0.11 * scale + 0.02);
+  }
+
+  /**
+   * Accurate 3D hardscape clearance check combining fast AABB broadphase with vertical top/bottom
+   * 3D mesh silhouette raycasts (distinguishing solid ground boulders from open elevated driftwood arches!).
+   */
+  private isBlockedByHardscape(
     x: number,
     y: number,
     z: number,
-    padding: number,
+    clearanceR: number,
+    plantCrownH: number,
     obstacles: HardscapeObstacle[]
   ): boolean {
+    const padR = Math.max(0.03, clearanceR * 0.84);
+    const plantTopY = y + plantCrownH;
+    const sampleOffsets: Array<[number, number]> = [
+      [0, 0],
+      [padR, 0],
+      [-padR, 0],
+      [0, padR],
+      [0, -padR],
+    ];
+
     for (let i = 0; i < obstacles.length; i++) {
       const obs = obstacles[i];
       const box = obs.boundingBox;
       if (!box || box.isEmpty()) continue;
 
-      // Only block substrate runners if the hardscape actually sits on/near substrate at this height
-      if (y < box.min.y - 0.15 || y > box.max.y + 0.05) continue;
-
+      if (y > box.max.y + 0.04 || plantTopY + 0.04 < box.min.y) continue;
       if (
-        x >= box.min.x - padding &&
-        x <= box.max.x + padding &&
-        z >= box.min.z - padding &&
-        z <= box.max.z + padding
+        x < box.min.x - clearanceR ||
+        x > box.max.x + clearanceR ||
+        z < box.min.z - clearanceR ||
+        z > box.max.z + clearanceR
       ) {
-        const dx = x - obs.position.x;
-        const dz = z - obs.position.z;
-        const effR = Math.max(0.08, obs.radius * 0.72 + padding);
-        if (dx * dx + dz * dz < effR * effR) {
-          return true;
+        continue;
+      }
+
+      if (obs.mesh) {
+        obs.mesh.updateWorldMatrix(true, true);
+        let hasGeometryHit = false;
+        let meshHasTriangles = false;
+        obs.mesh.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            meshHasTriangles = true;
+          }
+        });
+
+        if (meshHasTriangles) {
+          const raySpan = Math.max(1.0, box.max.y - Math.min(box.min.y, y) + 1.0);
+          this._tmpRaycaster.near = 0.001;
+          this._tmpRaycaster.far = raySpan;
+
+          for (let s = 0; s < sampleOffsets.length; s++) {
+            const sx = x + sampleOffsets[s][0];
+            const sz = z + sampleOffsets[s][1];
+            if (
+              sx < box.min.x - 0.015 ||
+              sx > box.max.x + 0.015 ||
+              sz < box.min.z - 0.015 ||
+              sz > box.max.z + 0.015
+            ) {
+              continue;
+            }
+
+            // Cast downward from above rock/wood AABB to test exact 2D silhouette coverage at (sx, sz)
+            this._tmpRayOrigin.set(sx, box.max.y + 0.45, sz);
+            this._tmpRayDir.set(0, -1, 0);
+            this._tmpRaycaster.set(this._tmpRayOrigin, this._tmpRayDir);
+            this._tmpHits.length = 0;
+            this._tmpRaycaster.intersectObject(obs.mesh, true, this._tmpHits);
+
+            if (this._tmpHits.length === 0) continue;
+            const topHitY = this._tmpHits[0].point.y;
+            if (topHitY < y - 0.015) continue;
+
+            // Cast upward from below floor/AABB to find lowest exterior underside at (sx, sz)
+            const upStartY = Math.min(box.min.y, y) - 0.45;
+            this._tmpRayOrigin.set(sx, upStartY, sz);
+            this._tmpRayDir.set(0, 1, 0);
+            this._tmpRaycaster.set(this._tmpRayOrigin, this._tmpRayDir);
+            this._tmpHits.length = 0;
+            this._tmpRaycaster.intersectObject(obs.mesh, true, this._tmpHits);
+
+            const bottomHitY =
+              this._tmpHits.length > 0 ? this._tmpHits[0].point.y : box.min.y;
+
+            // Ground-seated boulder/log OR low arch/roof overlapping plant's vertical foliage height
+            if (bottomHitY <= y + 0.14 || bottomHitY <= plantTopY + 0.05) {
+              hasGeometryHit = true;
+              break;
+            }
+          }
+
+          if (hasGeometryHit) return true;
+          continue;
         }
+      }
+
+      // Fallback when obstacle has no triangle mesh (e.g. headless unit mock)
+      const dx = x - obs.position.x;
+      const dz = z - obs.position.z;
+      const effR = Math.max(0.08, obs.radius * 0.78 + clearanceR);
+      if (dx * dx + dz * dz < effR * effR) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Slides a substrate-rooted plant that landed inside a rock/log footprint outward along a tight
+   * golden-angle spiral to the nearest clear aqua-soil pocket right beside the stone base.
+   */
+  private resolveNearestClearSubstrateSpot(
+    pos: THREE.Vector3,
+    clearanceR: number,
+    crownH: number,
+    halfW: number,
+    halfD: number,
+    obstacles: HardscapeObstacle[]
+  ): boolean {
+    const startX = pos.x;
+    const startZ = pos.z;
+    const goldenAngle = 2.39996323;
+
+    for (let step = 1; step <= 36; step++) {
+      const dist = 0.06 + step * 0.032;
+      const angle = step * goldenAngle;
+      const cx = clamp(startX + Math.cos(angle) * dist, -halfW, halfW);
+      const cz = clamp(startZ + Math.sin(angle) * dist, -halfD, halfD);
+      const cy = this.sampleSubstrateY(cx, cz);
+      if (!this.isBlockedByHardscape(cx, cy, cz, clearanceR, crownH, obstacles)) {
+        pos.set(cx, cy, cz);
+        return true;
       }
     }
     return false;

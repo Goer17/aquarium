@@ -25,9 +25,20 @@ import {
   disposeCachedHardscapePrototypes,
   getHardscapePrototype,
   instantiateHardscapeMesh,
+  onPhotogrammetryPrototypesUpdated,
+  preloadPhotogrammetryHardscapeModels,
+  queryLocalOccupancyClearance,
   type HardscapePrototype,
 } from './ProceduralHardscape';
-import { updateWetSubmergedUniforms } from './ProceduralTextures';
+import { updateWetSubmergedUniforms, whenHardscapeTexturesSettled } from './ProceduralTextures';
+
+export interface WorldEpiphyteAnchor {
+  hardscapeUid: string;
+  position: THREE.Vector3;
+  normal: THREE.Vector3;
+  supportRadius: number;
+  glueAnchor: GlueAnchor;
+}
 import { SubstrateSystem } from './SubstrateSystem';
 
 export interface HardscapeManagerOptions {
@@ -46,6 +57,10 @@ interface InternalHardscapeEntry {
 
 const _tmpVec3 = new THREE.Vector3();
 const _tmpQuat = new THREE.Quaternion();
+const _tmpInvMat = new THREE.Matrix4();
+const _tmpLocal = new THREE.Vector3();
+const _tmpWorldScale = new THREE.Vector3();
+const _tmpBox = new THREE.Box3();
 
 export class HardscapeManager implements IHardscapeModule {
   public readonly group: THREE.Group;
@@ -63,6 +78,7 @@ export class HardscapeManager implements IHardscapeModule {
   private tankSpec: TankSpec;
   private manualWaterState: Partial<WaterState> | null = null;
   private uidCounter = 1;
+  private readonly unsubscribePhotogrammetry: () => void;
 
   constructor(
     arg1?: AquariumContext | TankSpec | THREE.Scene | HardscapeManagerOptions,
@@ -116,6 +132,187 @@ export class HardscapeManager implements IHardscapeModule {
     if (targetScene) {
       targetScene.add(this.group);
     }
+
+    // Hot-swap physics colliders & obstacle data in place when real CC0 photogrammetry rock scans finish loading
+    this.unsubscribePhotogrammetry = onPhotogrammetryPrototypesUpdated(() =>
+      this.onPrototypeGeometryUpgraded()
+    );
+    void preloadPhotogrammetryHardscapeModels();
+  }
+
+  /**
+   * Resolves once all CC0 photogrammetry .glb rock scans have been loaded & swapped into prototypes
+   * (or skipped gracefully if unavailable) AND every requested hardscape PBR texture has decoded.
+   */
+  public async whenReady(): Promise<void> {
+    await preloadPhotogrammetryHardscapeModels();
+    await whenHardscapeTexturesSettled();
+  }
+
+  private onPrototypeGeometryUpgraded(): void {
+    for (const entry of this.entries.values()) {
+      const proto = entry.proto as HardscapePrototype;
+      if (!('spec' in proto) || !proto.isPhotogrammetryLoaded) continue;
+      const unscaled = proto.localBoundingBox.getSize(_tmpVec3);
+      this.physics.refreshBodyColliders(
+        entry.placed.uid,
+        proto.colliderBoxes,
+        Math.max(0.1, unscaled.y)
+      );
+      entry.obstacleDirty = true;
+    }
+    this.obstaclesListDirty = true;
+  }
+
+  /**
+   * Fast volumetric plant clearance query (O(placed hardscape) AABB rejection + O(1) 22x22 local
+   * occupancy-column lookups). Returns true when a vertical plant cylinder of `radius` and `height`
+   * standing at `worldPos` does NOT intersect any solid rock / driftwood silhouette.
+   * Correctly allows plants under open arch spans & inside hollow-log tunnels' open floor.
+   */
+  public hasPlantClearance(
+    worldPos: THREE.Vector3,
+    radius = 0.05,
+    height = 0.12,
+    ignoreUid?: string
+  ): boolean {
+    const r = Math.max(0.005, radius);
+    const h = Math.max(0.01, height);
+    for (const entry of this.entries.values()) {
+      if (entry.placed.uid === ignoreUid) continue;
+      if (entry.obstacleDirty) this.recomputeEntryObstacle(entry);
+
+      const bb = entry.obstacle.boundingBox;
+      if (
+        worldPos.x + r < bb.min.x ||
+        worldPos.x - r > bb.max.x ||
+        worldPos.z + r < bb.min.z ||
+        worldPos.z - r > bb.max.z ||
+        worldPos.y + h < bb.min.y ||
+        worldPos.y > bb.max.y
+      ) {
+        continue;
+      }
+
+      const proto = entry.proto as HardscapePrototype;
+      if (!('occupancyGrid' in proto) || !proto.occupancyGrid) {
+        // Custom imported .glb: conservative 82% inner bounding-box test
+        _tmpBox.copy(bb).expandByScalar(-0.09 * Math.min(bb.max.x - bb.min.x, bb.max.z - bb.min.z));
+        if (
+          worldPos.x + r > _tmpBox.min.x &&
+          worldPos.x - r < _tmpBox.max.x &&
+          worldPos.z + r > _tmpBox.min.z &&
+          worldPos.z - r < _tmpBox.max.z &&
+          worldPos.y < _tmpBox.max.y &&
+          worldPos.y + h > _tmpBox.min.y
+        ) {
+          return false;
+        }
+        continue;
+      }
+
+      const mesh = entry.placed.mesh;
+      mesh.updateMatrixWorld(true);
+      _tmpInvMat.copy(mesh.matrixWorld).invert();
+      mesh.getWorldScale(_tmpWorldScale);
+      const sXZ = Math.max(0.05, Math.min(Math.abs(_tmpWorldScale.x), Math.abs(_tmpWorldScale.z)));
+      const sY = Math.max(0.05, Math.abs(_tmpWorldScale.y));
+      const localR = r / sXZ;
+
+      // Sample the cylinder as 3 stacked slabs so tilted (physics-settled) rocks are handled correctly
+      const slabs = 3;
+      const slabH = h / slabs;
+      for (let k = 0; k < slabs; k++) {
+        _tmpLocal.set(worldPos.x, worldPos.y + slabH * k, worldPos.z).applyMatrix4(_tmpInvMat);
+        if (
+          !queryLocalOccupancyClearance(
+            proto.occupancyGrid,
+            _tmpLocal.x,
+            _tmpLocal.y,
+            _tmpLocal.z,
+            localR,
+            slabH / sY
+          )
+        ) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Finds the nearest clear substrate spot (expanding 12-direction ring search) for a rooted plant
+   * whose requested position lies inside a rock or driftwood. Returns null if none within `maxDistance`.
+   */
+  public pushOutOfHardscape(
+    worldPos: THREE.Vector3,
+    radius = 0.05,
+    height = 0.12,
+    ignoreUid?: string,
+    maxDistance = 1.2
+  ): THREE.Vector3 | null {
+    const probe = new THREE.Vector3(
+      worldPos.x,
+      this.substrate.getHeightAt(worldPos.x, worldPos.z),
+      worldPos.z
+    );
+    if (this.hasPlantClearance(probe, radius, height, ignoreUid)) return probe;
+
+    const halfW = this.tankSpec.width * 0.5 - Math.max(0.06, radius);
+    const halfD = this.tankSpec.depth * 0.5 - Math.max(0.06, radius);
+    const step = Math.max(0.03, radius * 0.8);
+    for (let dist = step; dist <= maxDistance; dist += step) {
+      const dirs = Math.max(12, Math.round((dist / step) * 6));
+      let best: THREE.Vector3 | null = null;
+      for (let k = 0; k < dirs; k++) {
+        const ang = (k / dirs) * Math.PI * 2;
+        const x = THREE.MathUtils.clamp(worldPos.x + Math.cos(ang) * dist, -halfW, halfW);
+        const z = THREE.MathUtils.clamp(worldPos.z + Math.sin(ang) * dist, -halfD, halfD);
+        probe.set(x, this.substrate.getHeightAt(x, z), z);
+        if (this.hasPlantClearance(probe, radius, height, ignoreUid)) {
+          // Prefer the candidate closest to the front (+Z, visible) on ties at this ring
+          if (!best || probe.z > best.z) best = probe.clone();
+        }
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  /**
+   * Returns curated rock-safe epiphyte attachment anchors (broad, gently sloped, exterior ledges only)
+   * for a placed hardscape in world space, each with a ready-to-use GlueAnchor.
+   */
+  public getEpiphyteAnchors(uid: string): WorldEpiphyteAnchor[] {
+    const entry = this.entries.get(uid);
+    if (!entry) return [];
+    const proto = entry.proto as HardscapePrototype;
+    if (!('localEpiphyteAnchors' in proto)) return [];
+
+    const mesh = entry.placed.mesh;
+    mesh.updateMatrixWorld(true);
+    const normalMat = new THREE.Matrix3().getNormalMatrix(mesh.matrixWorld);
+    const invQuat = mesh.getWorldQuaternion(new THREE.Quaternion()).invert();
+    mesh.getWorldScale(_tmpWorldScale);
+    const avgScale = (Math.abs(_tmpWorldScale.x) + Math.abs(_tmpWorldScale.z)) * 0.5;
+
+    return proto.localEpiphyteAnchors.map((a) => {
+      const position = a.position.clone().applyMatrix4(mesh.matrixWorld);
+      const normal = a.normal.clone().applyMatrix3(normalMat).normalize();
+      const localNormal = normal.clone().applyQuaternion(invQuat).normalize();
+      return {
+        hardscapeUid: uid,
+        position,
+        normal,
+        supportRadius: a.supportRadius * avgScale,
+        glueAnchor: {
+          parentHardscapeId: uid,
+          localPosition: a.position.clone(),
+          localNormal,
+        },
+      };
+    });
   }
 
   public setContext(ctx: AquariumContext): void {
@@ -807,6 +1004,7 @@ export class HardscapeManager implements IHardscapeModule {
   }
 
   public dispose(): void {
+    this.unsubscribePhotogrammetry();
     this.clearAllHardscape();
     this.substrate.dispose();
     this.physics.dispose();

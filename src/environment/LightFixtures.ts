@@ -69,6 +69,84 @@ function getSharedLensHaloTexture(): THREE.CanvasTexture {
 }
 
 /**
+ * Builds a closed watertight TubeGeometry with outward-facing end-cap discs at both
+ * `u = 0` and `u = 1` so bent suspension rods and spotlight goosenecks have ZERO
+ * open hollow pipe holes even when viewed through translucent acrylic brackets!
+ */
+function createCappedTubeGeometry(
+  curve: THREE.Curve<THREE.Vector3>,
+  tubularSegments: number,
+  radius: number,
+  radialSegments: number
+): THREE.BufferGeometry {
+  const base = new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, false);
+  const nonIndexed = base.index ? base.toNonIndexed() : base;
+  base.dispose();
+
+  const srcPos = nonIndexed.getAttribute('position') as THREE.BufferAttribute;
+  const srcNorm = nonIndexed.getAttribute('normal') as THREE.BufferAttribute;
+  const srcUv = nonIndexed.getAttribute('uv') as THREE.BufferAttribute;
+
+  // Generate start (t=0) and end (t=1) cap rings from Frenet frames
+  const frames = curve.computeFrenetFrames(tubularSegments, false);
+  const capPositions: number[] = [];
+  const capNormals: number[] = [];
+  const capUvs: number[] = [];
+
+  const appendCap = (segIdx: number, tVal: number, flipNormal: boolean) => {
+    const center = curve.getPointAt(tVal);
+    const N = frames.normals[segIdx];
+    const B = frames.binormals[segIdx];
+    const T = frames.tangents[segIdx].clone().multiplyScalar(flipNormal ? -1 : 1).normalize();
+
+    const ring: THREE.Vector3[] = [];
+    for (let j = 0; j <= radialSegments; j++) {
+      const v = (j / radialSegments) * Math.PI * 2;
+      const sin = Math.sin(v);
+      const cos = -Math.cos(v);
+      const pt = new THREE.Vector3(
+        center.x + radius * (cos * N.x + sin * B.x),
+        center.y + radius * (cos * N.y + sin * B.y),
+        center.z + radius * (cos * N.z + sin * B.z)
+      );
+      ring.push(pt);
+    }
+
+    for (let j = 0; j < radialSegments; j++) {
+      const pA = flipNormal ? ring[j] : ring[j + 1];
+      const pB = flipNormal ? ring[j + 1] : ring[j];
+      capPositions.push(center.x, center.y, center.z, pA.x, pA.y, pA.z, pB.x, pB.y, pB.z);
+      capNormals.push(T.x, T.y, T.z, T.x, T.y, T.z, T.x, T.y, T.z);
+      capUvs.push(0.5, 0.5, 1.0, 0.5, 0.5, 1.0);
+    }
+  };
+
+  appendCap(0, 0, true);
+  appendCap(tubularSegments, 1, false);
+
+  const totalFloats = srcPos.array.length + capPositions.length;
+  const mergedPos = new Float32Array(totalFloats);
+  mergedPos.set(srcPos.array as Float32Array, 0);
+  mergedPos.set(capPositions, srcPos.array.length);
+
+  const mergedNorm = new Float32Array(totalFloats);
+  mergedNorm.set(srcNorm.array as Float32Array, 0);
+  mergedNorm.set(capNormals, srcNorm.array.length);
+
+  const mergedUv = new Float32Array(srcUv.array.length + capUvs.length);
+  mergedUv.set(srcUv.array as Float32Array, 0);
+  mergedUv.set(capUvs, srcUv.array.length);
+
+  nonIndexed.dispose();
+
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.BufferAttribute(mergedPos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(mergedNorm, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(mergedUv, 2));
+  return out;
+}
+
+/**
  * Builds a gently bowed vertical sunbeam curtain ribbon (`width = 1, height = 1`)
  * so overhead WRGB sunbeam curtains remain smoothly curved & readable from both
  * front/45° views and grazing side views without hard flat-card edges.
@@ -358,11 +436,20 @@ export class MainWRGBFixture {
         }
 
         const legTube = new THREE.Mesh(
-          new THREE.TubeGeometry(path, 16, rodRadius, 10, false),
+          createCappedTubeGeometry(path, 16, rodRadius, 10),
           this.steelMat
         );
         legTube.raycast = () => {};
         this.hardwareGroup.add(legTube);
+
+        // Solid machined stainless base flange sealing rod foot on translucent acrylic saddle
+        const baseFlange = new THREE.Mesh(
+          new THREE.CylinderGeometry(rodRadius * 1.48, rodRadius * 1.55, 0.012, 12),
+          this.steelMat
+        );
+        baseFlange.position.set(centerGlassX, baseTopY + 0.005, zOff);
+        baseFlange.raycast = () => {};
+        this.hardwareGroup.add(baseFlange);
 
         const collar = new THREE.Mesh(
           new THREE.CylinderGeometry(rodRadius * 1.45, rodRadius * 1.45, 0.018, 12),
@@ -981,7 +1068,7 @@ export class SpotlightInstance3D {
     yoke.raycast = () => {};
     this.gimbalHeadGroup.add(yoke);
 
-    const pinSpan = BASE_YOKE_RADIUS * 2.04;
+    const pinSpan = BASE_YOKE_RADIUS * 2.02;
     const trunnionPin = new THREE.Mesh(
       new THREE.CylinderGeometry(0.015, 0.015, pinSpan, 10),
       this.metalAccentMat
@@ -989,6 +1076,17 @@ export class SpotlightInstance3D {
     trunnionPin.rotation.z = Math.PI * 0.5;
     trunnionPin.raycast = () => {};
     this.gimbalHeadGroup.add(trunnionPin);
+
+    // Watertight spherical knuckle caps sealing both ends of the half-torus yoke
+    for (const sx of [-1, 1]) {
+      const knuckle = new THREE.Mesh(
+        new THREE.SphereGeometry(0.0175, 10, 8),
+        this.metalAccentMat
+      );
+      knuckle.position.set(sx * BASE_YOKE_RADIUS, 0, 0);
+      knuckle.raycast = () => {};
+      this.gimbalHeadGroup.add(knuckle);
+    }
 
     const swivelStem = new THREE.Mesh(
       new THREE.CylinderGeometry(0.016, 0.02, 0.026, 10),
@@ -1006,8 +1104,13 @@ export class SpotlightInstance3D {
     swivelBall.raycast = () => {};
     this.gimbalHeadGroup.add(swivelBall);
 
-    const lens = new THREE.Mesh(new THREE.CircleGeometry(headRadius * 0.82, 18), this.lensMat);
-    lens.position.z = headLen * 0.5 + 0.003;
+    // Solid 3D embedded optical TIR lens cylinder seated cleanly inside front barrel bezel
+    const lens = new THREE.Mesh(
+      new THREE.CylinderGeometry(headRadius * 0.82, headRadius * 0.84, 0.012, 18),
+      this.lensMat
+    );
+    lens.rotation.x = Math.PI * 0.5;
+    lens.position.z = headLen * 0.5 - 0.002;
     lens.raycast = () => {};
     this.gimbalHeadGroup.add(lens);
   }
@@ -1096,7 +1199,7 @@ export class SpotlightInstance3D {
       THREE.MathUtils.lerp(rimPos.z, swivelPos.z, 0.65) + swivelUpDir.z * (0.045 * spotScale)
     );
     const curve = new THREE.CatmullRomCurve3([startPos, mid1, mid2, swivelPos]);
-    const tubeGeom = new THREE.TubeGeometry(curve, 16, tubeRadius, 9, false);
+    const tubeGeom = createCappedTubeGeometry(curve, 16, tubeRadius, 9);
     const gooseneckMesh = new THREE.Mesh(tubeGeom, this.bodyMat);
     gooseneckMesh.raycast = () => {};
     this.clampGroup.add(gooseneckMesh);

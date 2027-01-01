@@ -36,6 +36,7 @@ interface SpeciesInstancedBatch {
   animArray: Float32Array;
   animAttr: THREE.InstancedBufferAttribute;
   capacity: number;
+  activeAgents: FaunaAgent[];
 }
 
 const INITIAL_BATCH_CAPACITY = 64;
@@ -60,6 +61,7 @@ export class FaunaManager implements IFaunaModule {
   private readonly agents: FaunaAgent[] = [];
   private readonly agentByUid = new Map<string, FaunaAgent>();
   private readonly batches = new Map<string, SpeciesInstancedBatch>();
+  private readonly batchList: SpeciesInstancedBatch[] = [];
   private hadActiveInstances = false;
 
   constructor(ctx: AquariumContext) {
@@ -449,6 +451,7 @@ export class FaunaManager implements IFaunaModule {
       batch.mesh.dispose();
     }
     this.batches.clear();
+    this.batchList.length = 0;
     if (this.group.parent) {
       this.group.parent.remove(this.group);
     }
@@ -523,7 +526,18 @@ export class FaunaManager implements IFaunaModule {
       animArray,
       animAttr,
       capacity: newCapacity,
+      activeAgents: [],
     };
+    if (existing) {
+      const idxInList = this.batchList.indexOf(existing);
+      if (idxInList >= 0) {
+        this.batchList[idxInList] = batch;
+      } else {
+        this.batchList.push(batch);
+      }
+    } else {
+      this.batchList.push(batch);
+    }
     this.batches.set(speciesId, batch);
     return batch;
   }
@@ -540,7 +554,8 @@ export class FaunaManager implements IFaunaModule {
     // Fast idle skip when tank is dry / all creatures are dormant: zero matrix math & zero GPU buffer uploads!
     if (!anyActive) {
       if (this.hadActiveInstances) {
-        for (const batch of this.batches.values()) {
+        for (let b = 0; b < this.batchList.length; b++) {
+          const batch = this.batchList[b];
           batch.mesh.count = 0;
           batch.mesh.visible = false;
         }
@@ -550,9 +565,11 @@ export class FaunaManager implements IFaunaModule {
     }
     this.hadActiveInstances = true;
 
-    // Reset counts
-    for (const batch of this.batches.values()) {
+    // Reset counts & reusable per-batch staging lists (zero per-frame heap allocations!)
+    for (let b = 0; b < this.batchList.length; b++) {
+      const batch = this.batchList[b];
       batch.mesh.count = 0;
+      batch.activeAgents.length = 0;
     }
 
     let lastSpeciesId = '';
@@ -563,52 +580,90 @@ export class FaunaManager implements IFaunaModule {
       if (!a.activeInWater) continue;
 
       let batch = a.speciesId === lastSpeciesId ? lastBatch : this.batches.get(a.speciesId);
-      if (!batch || batch.mesh.count >= batch.capacity) {
+      if (!batch || batch.activeAgents.length >= batch.capacity) {
+        const staged = batch ? batch.activeAgents.slice() : null;
         batch = this.ensureBatchCapacity(a.speciesId, (batch ? batch.capacity : 16) * 2);
+        if (staged) {
+          for (let sIdx = 0; sIdx < staged.length; sIdx++) {
+            batch.activeAgents.push(staged[sIdx]);
+          }
+        }
       }
       lastSpeciesId = a.speciesId;
       lastBatch = batch;
-
-      const idx = batch.mesh.count;
-
-      // Build right-handed orthonormal basis [xAxis, yAxis, zAxis] with det = +s^3!
-      _zAxis.copy(a.forward);
-      if (_zAxis.lengthSq() < 1e-6) _zAxis.set(0, 0, 1);
-      else _zAxis.normalize();
-
-      _xAxis.crossVectors(a.up, _zAxis);
-      if (_xAxis.lengthSq() < 1e-6) {
-        _yAxis.set(Math.abs(_zAxis.y) < 0.9 ? 0 : 1, Math.abs(_zAxis.y) < 0.9 ? 1 : 0, 0);
-        _xAxis.crossVectors(_yAxis, _zAxis);
-      }
-      _xAxis.normalize();
-      _yAxis.crossVectors(_zAxis, _xAxis).normalize();
-
-      const s = a.scale;
-      _xAxis.multiplyScalar(s);
-      _yAxis.multiplyScalar(s);
-      _zAxis.multiplyScalar(s);
-
-      _mat4.makeBasis(_xAxis, _yAxis, _zAxis);
-      _mat4.setPosition(a.position);
-      batch.mesh.setMatrixAt(idx, _mat4);
-
-      const base4 = idx * 4;
-      batch.animArray[base4] = a.animPhase;
-      batch.animArray[base4 + 1] = a.animAmp;
-      batch.animArray[base4 + 2] = a.animSpecial;
-      batch.animArray[base4 + 3] = a.def.bodyLength;
-
-      batch.mesh.count = idx + 1;
+      batch.activeAgents.push(a);
     }
 
-    for (const batch of this.batches.values()) {
-      const active = batch.mesh.count > 0;
-      batch.mesh.visible = active;
-      if (active) {
-        batch.mesh.instanceMatrix.needsUpdate = true;
-        batch.animAttr.needsUpdate = true;
+    const camPos = this.ctx?.camera?.position;
+
+    for (let b = 0; b < this.batchList.length; b++) {
+      const batch = this.batchList[b];
+      const list = batch.activeAgents;
+      const count = list.length;
+      batch.mesh.visible = count > 0;
+      if (count === 0) {
+        batch.mesh.count = 0;
+        continue;
       }
+
+      // Sort transparent fish/shrimp instances farthest-to-nearest relative to camera AND order transparent
+      // species batches inside renderOrder [5.10..7.00] (strictly after caustics=4 and before waterWalls=8)
+      // so near translucent fins/pleopods blend over schoolmates behind them with ZERO X-ray cutout holes!
+      if (batch.asset.material.transparent && camPos) {
+        const cx = camPos.x;
+        const cy = camPos.y;
+        const cz = camPos.z;
+        let sumDistSq = 0;
+        for (let k = 0; k < count; k++) {
+          const ag = list[k];
+          const dx = ag.position.x - cx;
+          const dy = ag.position.y - cy;
+          const dz = ag.position.z - cz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          ag.camDistSq = d2;
+          sumDistSq += d2;
+        }
+        if (count > 1) {
+          list.sort((a, c) => (c.camDistSq ?? 0) - (a.camDistSq ?? 0));
+        }
+        batch.mesh.renderOrder = 7.0 - Math.min(1.9, (sumDistSq / count) * 0.0025);
+      }
+
+      for (let idx = 0; idx < count; idx++) {
+        const a = list[idx];
+
+        // Build right-handed orthonormal basis [xAxis, yAxis, zAxis] with det = +s^3!
+        _zAxis.copy(a.forward);
+        if (_zAxis.lengthSq() < 1e-6) _zAxis.set(0, 0, 1);
+        else _zAxis.normalize();
+
+        _xAxis.crossVectors(a.up, _zAxis);
+        if (_xAxis.lengthSq() < 1e-6) {
+          _yAxis.set(Math.abs(_zAxis.y) < 0.9 ? 0 : 1, Math.abs(_zAxis.y) < 0.9 ? 1 : 0, 0);
+          _xAxis.crossVectors(_yAxis, _zAxis);
+        }
+        _xAxis.normalize();
+        _yAxis.crossVectors(_zAxis, _xAxis).normalize();
+
+        const s = a.scale;
+        _xAxis.multiplyScalar(s);
+        _yAxis.multiplyScalar(s);
+        _zAxis.multiplyScalar(s);
+
+        _mat4.makeBasis(_xAxis, _yAxis, _zAxis);
+        _mat4.setPosition(a.position);
+        batch.mesh.setMatrixAt(idx, _mat4);
+
+        const base4 = idx * 4;
+        batch.animArray[base4] = a.animPhase;
+        batch.animArray[base4 + 1] = a.animAmp;
+        batch.animArray[base4 + 2] = a.animSpecial;
+        batch.animArray[base4 + 3] = a.def.bodyLength;
+      }
+
+      batch.mesh.count = count;
+      batch.mesh.instanceMatrix.needsUpdate = true;
+      batch.animAttr.needsUpdate = true;
     }
   }
 }

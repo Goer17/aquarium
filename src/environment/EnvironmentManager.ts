@@ -773,6 +773,7 @@ export class EnvironmentManager implements IEnvironmentModule {
       lightIntensityFactor: combinedLightFactor,
       lightColor: this.effectiveMainColor,
       getSubstrateHeightAt: this.ctx ? this.ctx.getSubstrateHeightAt : undefined,
+      getHardscapeObstacles: this.ctx ? this.ctx.getHardscapeObstacles : undefined,
     });
 
     // 6. Update Rising Micro-Bubbles / Plant Pearling Particles
@@ -894,15 +895,23 @@ export class EnvironmentManager implements IEnvironmentModule {
         camPos.y < waterSurfaceY + 0.12;
 
       if (camInsideWater) {
+        if (this.waterVolumeMesh.material instanceof THREE.Material) {
+          this.waterVolumeMesh.material.side = THREE.BackSide;
+        }
         this.underwaterFog.color
           .setHex(0x0c3542)
           .lerp(this.effectiveMainColor, 0.15);
         this.underwaterFog.density = 0.048 / Math.max(1.0, this.spec.depth * 0.35);
         this.sceneRef.fog = this.underwaterFog;
         this.ownsFog = true;
-      } else if (this.ownsFog && this.sceneRef.fog === this.underwaterFog) {
-        this.sceneRef.fog = null;
-        this.ownsFog = false;
+      } else {
+        if (this.waterVolumeMesh.material instanceof THREE.Material) {
+          this.waterVolumeMesh.material.side = THREE.FrontSide;
+        }
+        if (this.ownsFog && this.sceneRef.fog === this.underwaterFog) {
+          this.sceneRef.fog = null;
+          this.ownsFog = false;
+        }
       }
     }
   }

@@ -679,7 +679,10 @@ export class SubstrateSystem {
 
   private createSkirtGeometry(): THREE.BufferGeometry {
     const layerRows = SKIRT_LAYERS + 1;
-    const vertCount = this.perimeterCount * layerRows;
+    // +1 bottom-center vertex at (0, FLOOR_Y, 0) so the underside of the substrate block
+    // is 100% watertight when viewed upward through the ultra-clear bottom glass
+    const bottomCenterIdx = this.perimeterCount * layerRows;
+    const vertCount = bottomCenterIdx + 1;
     const positions = new Float32Array(vertCount * 3);
     const normals = new Float32Array(vertCount * 3);
     const uvs = new Float32Array(vertCount * 2);
@@ -693,6 +696,7 @@ export class SubstrateSystem {
     ];
 
     const indices: number[] = [];
+    const bottomLayerOffset = SKIRT_LAYERS * this.perimeterCount;
     for (const wall of wallSegments) {
       for (let layer = 0; layer < SKIRT_LAYERS; layer++) {
         for (let s = 0; s < wall.segs; s++) {
@@ -704,6 +708,12 @@ export class SubstrateSystem {
           const d = (layer + 1) * this.perimeterCount + c1;
           indices.push(a, c, b, b, c, d);
         }
+      }
+      // Seal underside perimeter edge (c -> d at layer = SKIRT_LAYERS) with outward -Y bottom fan
+      for (let s = 0; s < wall.segs; s++) {
+        const c = bottomLayerOffset + wall.startCol + s;
+        const d = c + 1;
+        indices.push(bottomCenterIdx, d, c);
       }
     }
 
@@ -1121,6 +1131,22 @@ export class SubstrateSystem {
       const topY = posArr[(j * COLS) * 3 + 1];
       writeSkirtColumn(leftBase + j, -halfX, wz, topY, -1, 0, j * dz);
     }
+
+    // 5) Watertight underside floor center vertex (-Y normal at y = FLOOR_Y)
+    const bottomCenterIdx = this.perimeterCount * (SKIRT_LAYERS + 1);
+    const bc3 = bottomCenterIdx * 3;
+    sPos[bc3] = 0;
+    sPos[bc3 + 1] = FLOOR_Y;
+    sPos[bc3 + 2] = 0;
+    sNorm[bc3] = 0;
+    sNorm[bc3 + 1] = -1;
+    sNorm[bc3 + 2] = 0;
+    const bc2 = bottomCenterIdx * 2;
+    sUv[bc2] = halfX * density;
+    sUv[bc2 + 1] = halfZ * density;
+    sCol[bc3] = 0.48;
+    sCol[bc3 + 1] = 0.468;
+    sCol[bc3 + 2] = 0.456;
 
     sPosAttr.needsUpdate = true;
     sNormAttr.needsUpdate = true;

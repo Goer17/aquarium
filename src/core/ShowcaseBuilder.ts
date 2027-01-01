@@ -90,13 +90,23 @@ function pickFauna(
 }
 
 /**
- *Ray-samples surface points on a placed hardscape mesh so epiphyte mosses,
- * Anubias, and Bucephalandra bond directly onto actual 3D branches and rock ledges!
+ * Ray-samples broad, supportive exterior ledges on a placed hardscape mesh
+ * (verifying 4-point tangent-plane support so rhizomes never cantilever into mid-air
+ * or stab sideways into adjacent steep rock spires, plus hemisphere canopy clearance
+ * against all sibling hardscape meshes!).
  */
 function sampleSurfaceGlueSpot(
   placed: PlacedHardscape,
-  dirOffset: THREE.Vector3
-): { worldPoint: THREE.Vector3; worldNormal: THREE.Vector3; anchor: GlueAnchor } | null {
+  dirOffset: THREE.Vector3,
+  allMeshes: THREE.Object3D[],
+  supportRadius = 0.11,
+  canopyRadius = 0.22
+): {
+  worldPoint: THREE.Vector3;
+  worldNormal: THREE.Vector3;
+  anchor: GlueAnchor;
+  bestRotY: number;
+} | null {
   placed.mesh.updateMatrixWorld(true);
   const box = new THREE.Box3().setFromObject(placed.mesh);
   const center = new THREE.Vector3();
@@ -104,54 +114,157 @@ function sampleSurfaceGlueSpot(
   box.getCenter(center);
   box.getSize(size);
 
-  const rayOrigin = center
-    .clone()
-    .add(
+  const otherMeshes = allMeshes.filter((m) => m !== placed.mesh);
+  const raycaster = new THREE.Raycaster();
+  const probeRay = new THREE.Raycaster();
+  const isRock = placed.category === 'rock';
+
+  // Candidate aim offsets: start with requested dirOffset (clamped below needle-sharp rock peaks),
+  // then try nearby supportive lower/mid shoulder angles if the first hit is a narrow ridge!
+  const candidateOffsets: THREE.Vector3[] = [
+    new THREE.Vector3(dirOffset.x, Math.min(dirOffset.y, isRock ? 0.42 : 0.78), dirOffset.z),
+    new THREE.Vector3(dirOffset.x * 1.15, isRock ? 0.22 : 0.52, Math.max(0.35, dirOffset.z)),
+    new THREE.Vector3(dirOffset.x * 0.75, isRock ? 0.12 : 0.38, Math.max(0.48, dirOffset.z * 1.2)),
+    new THREE.Vector3(-dirOffset.x * 0.65, isRock ? 0.18 : 0.45, 0.62),
+    new THREE.Vector3(0.08, isRock ? 0.16 : 0.48, 0.72),
+  ];
+
+  const tangentU = new THREE.Vector3();
+  const tangentV = new THREE.Vector3();
+  const tmpRef = new THREE.Vector3();
+  const probeOrigin = new THREE.Vector3();
+  const probeDir = new THREE.Vector3();
+
+  for (let cIdx = 0; cIdx < candidateOffsets.length; cIdx++) {
+    const off = candidateOffsets[cIdx];
+    const rayOrigin = center.clone().add(
       new THREE.Vector3(
-        dirOffset.x * Math.max(0.4, size.x * 1.15),
-        Math.max(0.5, size.y * 1.25) * Math.max(0.35, dirOffset.y),
-        dirOffset.z * Math.max(0.4, size.z * 1.15)
+        off.x * Math.max(0.45, size.x * 1.2),
+        Math.max(0.45, size.y * 1.15) * Math.max(0.28, off.y + 0.22),
+        off.z * Math.max(0.45, size.z * 1.2)
       )
     );
-  const target = center.clone().add(
-    new THREE.Vector3(
-      dirOffset.x * size.x * 0.18,
-      dirOffset.y * size.y * 0.12,
-      dirOffset.z * size.z * 0.18
-    )
-  );
-  const rayDir = target.sub(rayOrigin).normalize();
+    const target = center.clone().add(
+      new THREE.Vector3(
+        off.x * size.x * 0.16,
+        THREE.MathUtils.clamp(off.y - 0.18, -0.24, 0.22) * size.y,
+        off.z * size.z * 0.16
+      )
+    );
+    const rayDir = target.sub(rayOrigin).normalize();
 
-  const raycaster = new THREE.Raycaster(rayOrigin, rayDir, 0.01, size.length() * 2.5);
-  const hits = raycaster.intersectObject(placed.mesh, true);
-  if (hits.length === 0) return null;
+    raycaster.set(rayOrigin, rayDir);
+    raycaster.near = 0.01;
+    raycaster.far = size.length() * 2.6;
+    const hits = raycaster.intersectObject(placed.mesh, true);
+    if (hits.length === 0) continue;
 
-  const h = hits[0];
-  const worldNormal = new THREE.Vector3(0, 1, 0);
-  if (h.face) {
-    worldNormal
-      .copy(h.face.normal)
-      .transformDirection(h.object.matrixWorld)
+    const h = hits[0];
+    const worldNormal = new THREE.Vector3(0, 1, 0);
+    if (h.face) {
+      worldNormal
+        .copy(h.face.normal)
+        .transformDirection(h.object.matrixWorld)
+        .normalize();
+    }
+
+    // 1. Must be an upward-supportive exterior face, and on rocks avoid the razor-thin top 24% spire tip
+    const minNormalY = isRock ? 0.34 : 0.22;
+    if (worldNormal.y < minNormalY) continue;
+    if (isRock && h.point.y > box.min.y + size.y * 0.76) continue;
+
+    // Build orthonormal tangent basis on the attachment surface
+    tmpRef.set(Math.abs(worldNormal.y) < 0.9 ? 0 : 1, Math.abs(worldNormal.y) < 0.9 ? 1 : 0, 0);
+    tangentU.crossVectors(tmpRef, worldNormal).normalize();
+    tangentV.crossVectors(worldNormal, tangentU).normalize();
+
+    // 2. 4-Point Tangent Ledge & Wall-Intrusion Check:
+    // Ensures rocks don't have an adjacent spire wall rising into the rhizome AND don't drop off into thin air
+    const checkR = isRock ? supportRadius : supportRadius * 0.45;
+    const liftProbe = 0.12;
+    probeDir.copy(worldNormal).negate();
+    let wallBlocked = false;
+    let supportedSides = 0;
+    const tangentDirs = [
+      tangentU,
+      tangentU.clone().negate(),
+      tangentV,
+      tangentV.clone().negate(),
+    ];
+
+    for (const tDir of tangentDirs) {
+      probeOrigin
+        .copy(h.point)
+        .addScaledVector(worldNormal, liftProbe)
+        .addScaledVector(tDir, checkR);
+      probeRay.set(probeOrigin, probeDir);
+      probeRay.near = 0.005;
+      probeRay.far = liftProbe + (isRock ? 0.16 : 0.24);
+      const pHits = probeRay.intersectObject(placed.mesh, true);
+      if (pHits.length > 0) {
+        // If hit distance < liftProbe - 0.028, an adjacent rock wall rises >2.8cm ABOVE the attachment plane!
+        if (pHits[0].distance < liftProbe - 0.028) {
+          wallBlocked = true;
+          break;
+        }
+        supportedSides++;
+      }
+    }
+
+    if (wallBlocked) continue;
+    // Require solid ledge backing under at least 3 of 4 sides on rocks (unless last fallback candidate)
+    if (isRock && cIdx < candidateOffsets.length - 1 && supportedSides < 3) {
+      continue;
+    }
+
+    // 3. Hemisphere Canopy Clearance Against ALL Sibling Hardscape Meshes
+    // Prevents an epiphyte glued on driftwood from poking its leaves through an adjacent Seiryu stone!
+    if (otherMeshes.length > 0) {
+      let siblingCollision = false;
+      probeOrigin.copy(h.point).addScaledVector(worldNormal, 0.025);
+      const coneDirs = [
+        worldNormal,
+        worldNormal.clone().addScaledVector(tangentU, 0.85).normalize(),
+        worldNormal.clone().addScaledVector(tangentU, -0.85).normalize(),
+        worldNormal.clone().addScaledVector(tangentV, 0.85).normalize(),
+        worldNormal.clone().addScaledVector(tangentV, -0.85).normalize(),
+      ];
+      for (const cDir of coneDirs) {
+        probeRay.set(probeOrigin, cDir);
+        probeRay.near = 0.005;
+        probeRay.far = canopyRadius;
+        if (probeRay.intersectObjects(otherMeshes, true).length > 0) {
+          siblingCollision = true;
+          break;
+        }
+      }
+      if (siblingCollision) continue;
+    }
+
+    const worldPoint = h.point.clone().addScaledVector(worldNormal, 0.008);
+    const localPosition = placed.mesh.worldToLocal(worldPoint.clone());
+    const worldQuat = new THREE.Quaternion();
+    placed.mesh.getWorldQuaternion(worldQuat);
+    const localNormal = worldNormal
+      .clone()
+      .applyQuaternion(worldQuat.invert())
       .normalize();
-  }
-  const worldPoint = h.point.clone();
-  const localPosition = placed.mesh.worldToLocal(worldPoint.clone());
-  const worldQuat = new THREE.Quaternion();
-  placed.mesh.getWorldQuaternion(worldQuat);
-  const localNormal = worldNormal
-    .clone()
-    .applyQuaternion(worldQuat.invert())
-    .normalize();
 
-  return {
-    worldPoint,
-    worldNormal,
-    anchor: {
-      parentHardscapeId: placed.uid,
-      localPosition,
-      localNormal,
-    },
-  };
+    const bestRotY = Math.atan2(tangentU.x, tangentU.z);
+
+    return {
+      worldPoint,
+      worldNormal,
+      anchor: {
+        parentHardscapeId: placed.uid,
+        localPosition,
+        localNormal,
+      },
+      bestRotY,
+    };
+  }
+
+  return null;
 }
 
 /**
@@ -336,15 +449,23 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     },
   ];
 
+  const hardscapeMeshes = placedRocksAndWoods.map((h) => {
+    h.mesh.updateMatrixWorld(true);
+    return h.mesh;
+  });
+
   for (const gt of glueTargets) {
     if (!gt.host || !gt.species) continue;
+    const isMoss = gt.species.category === 'foreground';
+    const supR = isMoss ? 0.055 : 0.095;
+    const canR = (isMoss ? 0.14 : 0.24) * THREE.MathUtils.clamp(sizeRatio, 0.6, 1.25);
     for (const dir of gt.dirs) {
-      const spot = sampleSurfaceGlueSpot(gt.host, dir);
+      const spot = sampleSurfaceGlueSpot(gt.host, dir, hardscapeMeshes, supR, canR);
       if (spot) {
         plants.addPlant(gt.species.id, spot.worldPoint, {
           glueAnchor: spot.anchor,
           normal: spot.worldNormal,
-          rotationY: Math.random() * Math.PI * 2,
+          rotationY: spot.bestRotY + (Math.random() - 0.5) * 0.45,
           scale: gt.scale * THREE.MathUtils.clamp(sizeRatio, 0.6, 1.25),
           maturity: 0.76 + Math.random() * 0.2,
         });
@@ -372,30 +493,32 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
   const limnophila = pickPlant(pCatalog, ['宝塔草', 'limnophila'], 'background', false, 4);
 
   if (heroRock && anubiasPinto) {
-    const pintoSpot = sampleSurfaceGlueSpot(heroRock, new THREE.Vector3(0.25, 0.65, 0.72));
+    const pintoSpot = sampleSurfaceGlueSpot(
+      heroRock,
+      new THREE.Vector3(0.28, 0.34, 0.74),
+      hardscapeMeshes,
+      0.1,
+      0.24 * THREE.MathUtils.clamp(sizeRatio, 0.6, 1.25)
+    );
     if (pintoSpot) {
       plants.addPlant(anubiasPinto.id, pintoSpot.worldPoint, {
         glueAnchor: pintoSpot.anchor,
         normal: pintoSpot.worldNormal,
-        rotationY: Math.random() * Math.PI * 2,
-        scale: 0.96 * THREE.MathUtils.clamp(sizeRatio, 0.6, 1.25),
+        rotationY: pintoSpot.bestRotY,
+        scale: 0.94 * THREE.MathUtils.clamp(sizeRatio, 0.6, 1.25),
         maturity: 0.88,
       });
     }
   }
 
-  const hardscapeMeshes = placedRocksAndWoods.map((h) => {
-    h.mesh.updateMatrixWorld(true);
-    return h.mesh;
-  });
   const hardscapeBoxes = hardscapeMeshes.map((m) => new THREE.Box3().setFromObject(m));
   const clearanceRay = new THREE.Raycaster();
   const upVec = new THREE.Vector3(0, 1, 0);
 
   /**
-   * Verifies 3D mesh & overhanging-branch clearance so no plant stem, rosette,
-   * or broad Tiger Lotus leaf ever spawns inside a rock or gets pierced by an
-   * overhanging driftwood branch!
+   * Verifies 3D mesh, hollow-log tunnel & overhanging-branch clearance across ALL
+   * plant categories (foreground, midground & background) so no leaf, stem, or rosette
+   * ever spawns inside a hollow shelter log or clips through rock/driftwood walls!
    */
   const has3DHardscapeClearance = (
     wx: number,
@@ -404,64 +527,82 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     canopyRadius: number,
     canopyHeight: number
   ): boolean => {
-    // 1. Fast XZ AABB reject for solid rock bases
+    if (
+      hardscape.hasPlantClearance &&
+      !hardscape.hasPlantClearance(new THREE.Vector3(wx, wy, wz), canopyRadius, canopyHeight)
+    ) {
+      return false;
+    }
+    const checkColHeight = Math.max(canopyHeight + 0.55, 1.15);
+
+    // 1. Fast XZ AABB check + vertical column reject against BOTH rocks and low-lying/hollow driftwood
     for (let idx = 0; idx < placedRocksAndWoods.length; idx++) {
       const h = placedRocksAndWoods[idx];
       const box = hardscapeBoxes[idx];
-      const pad = h.category === 'rock' ? canopyRadius * 0.85 : canopyRadius * 0.45;
+      const isHollowOrLowWood =
+        h.assetId.includes('hollow') ||
+        h.assetId.includes('stump') ||
+        h.assetId.includes('arch');
+      const pad =
+        h.category === 'rock' || isHollowOrLowWood
+          ? canopyRadius * 0.95 + 0.04
+          : canopyRadius * 0.55;
       if (
         wx >= box.min.x - pad &&
         wx <= box.max.x + pad &&
         wz >= box.min.z - pad &&
         wz <= box.max.z + pad &&
-        wy + canopyHeight >= box.min.y - 0.04 &&
-        wy - 0.08 <= box.max.y
+        wy + canopyHeight >= box.min.y - 0.05 &&
+        wy - 0.1 <= box.max.y
       ) {
+        // Reject immediately inside hollow shelter log / stump footprints so stems never poke out through tunnel walls
+        if (isHollowOrLowWood) {
+          return false;
+        }
         if (h.category === 'rock') {
-          // Raycast vertical center + 4 cardinal offsets against this rock mesh
           clearanceRay.set(new THREE.Vector3(wx, wy - 0.25, wz), upVec);
           clearanceRay.near = 0.01;
-          clearanceRay.far = canopyHeight + 0.45;
+          clearanceRay.far = checkColHeight;
           if (clearanceRay.intersectObject(h.mesh, true).length > 0) return false;
         }
       }
     }
 
     // 2. Vertical column raycast against ALL rocks & overhanging driftwood branches
-    clearanceRay.set(new THREE.Vector3(wx, wy - 0.2, wz), upVec);
+    clearanceRay.set(new THREE.Vector3(wx, wy - 0.25, wz), upVec);
     clearanceRay.near = 0.01;
-    clearanceRay.far = canopyHeight + 0.35;
+    clearanceRay.far = checkColHeight;
     if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
       return false;
     }
 
-    // 3. Perimeter cylinder & horizontal canopy radial check for broad-leaved species (Lotus, Crypts, Swords)
-    if (canopyRadius >= 0.16) {
-      const samples = canopyRadius >= 0.3 ? 8 : 4;
-      const rayOrigin = new THREE.Vector3();
-      const radialDir = new THREE.Vector3();
-      for (let s = 0; s < samples; s++) {
-        const ang = (s / samples) * Math.PI * 2;
-        const ca = Math.cos(ang);
-        const sa = Math.sin(ang);
-        rayOrigin.set(wx + ca * canopyRadius, wy - 0.15, wz + sa * canopyRadius);
-        clearanceRay.set(rayOrigin, upVec);
-        clearanceRay.near = 0.01;
-        clearanceRay.far = canopyHeight + 0.3;
+    // 3. Perimeter cylinder & horizontal radial leaf-reach check for ALL plants (including foreground bushes like Staurogyne!)
+    const samples = canopyRadius >= 0.28 ? 8 : 6;
+    const rayOrigin = new THREE.Vector3();
+    const radialDir = new THREE.Vector3();
+    const heightFracs = canopyHeight >= 0.35 ? [0.18, 0.5, 0.82] : [0.25, 0.72];
+
+    for (let s = 0; s < samples; s++) {
+      const ang = (s / samples) * Math.PI * 2;
+      const ca = Math.cos(ang);
+      const sa = Math.sin(ang);
+      rayOrigin.set(wx + ca * canopyRadius, wy - 0.2, wz + sa * canopyRadius);
+      clearanceRay.set(rayOrigin, upVec);
+      clearanceRay.near = 0.01;
+      clearanceRay.far = Math.max(canopyHeight + 0.38, 0.85);
+      if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
+        return false;
+      }
+
+      // Horizontal radial check from stem base outward so spreading leaves never pierce adjacent bark or stone walls
+      for (const hFrac of heightFracs) {
+        rayOrigin.set(wx, wy + Math.max(0.035, canopyHeight * hFrac), wz);
+        radialDir.set(ca, 0, sa);
+        clearanceRay.set(rayOrigin, radialDir);
+        clearanceRay.near = 0.008;
+        clearanceRay.far = canopyRadius + 0.055;
         if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
           return false;
-        }
-
-        // Horizontal radial check at mid & upper leaf-pad height
-        for (const hFrac of [0.45, 0.8]) {
-          rayOrigin.set(wx, wy + canopyHeight * hFrac, wz);
-          radialDir.set(ca, 0, sa);
-          clearanceRay.set(rayOrigin, radialDir);
-          clearanceRay.near = 0.01;
-          clearanceRay.far = canopyRadius + 0.08;
-          if (clearanceRay.intersectObjects(hardscapeMeshes, true).length > 0) {
-            return false;
-          }
         }
       }
     }
@@ -503,14 +644,16 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     const scaleBoost = opts?.scaleBoost ?? 1.0;
 
     const isBroadLotus = species.id.includes('lotus') || species.name.includes('睡莲');
+    const minCatRadius = isBroadLotus
+      ? 0.48
+      : species.category === 'midground'
+        ? 0.23
+        : species.category === 'background'
+          ? 0.17
+          : 0.145;
     const baseCanopyR =
-      (isBroadLotus
-        ? 0.46
-        : species.category === 'midground'
-          ? 0.2
-          : species.category === 'background'
-            ? 0.14
-            : 0.09) * THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
+      Math.max(species.spreadRadius ? species.spreadRadius * 0.85 : 0, minCatRadius) *
+      THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
     const baseCanopyH =
       Math.max(0.25, species.maxHeight || 0.8) *
       THREE.MathUtils.clamp(sizeRatio, 0.55, 1.25);
@@ -596,9 +739,9 @@ export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
     domePeakNx: -0.35,
     domePeakNz: 0.18,
   });
-  scatterDomedZone(staurogyne, 0.18, 0.58, 0.08, 0.36, 9, {
-    domePeakNx: 0.36,
-    domePeakNz: 0.18,
+  scatterDomedZone(staurogyne, 0.16, 0.62, 0.1, 0.42, 9, {
+    domePeakNx: 0.44,
+    domePeakNz: 0.25,
   });
 
   // Midground sculpted rosettes & shrubs around rock bases

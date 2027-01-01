@@ -509,6 +509,32 @@ export class PhysicsManager {
   }
 
   /**
+   * Hot-swaps a body's compound collider boxes in place (e.g. once the real CC0 photogrammetry
+   * .glb rock geometry replaces the procedural fallback) without moving or re-dropping the body.
+   */
+  public refreshBodyColliders(
+    uid: string,
+    colliderBoxes: LocalColliderBox[],
+    unscaledHeight: number
+  ): void {
+    const rec = this.records.get(uid);
+    if (!rec) return;
+    rec.baseColliderBoxes = colliderBoxes;
+    rec.unscaledHeight = unscaledHeight;
+    const comRatio = rec.uprightInSoil ? 0.06 : 0.36;
+    const prevComY = rec.localComOffset.y;
+    rec.localComOffset.set(0, Math.max(0.025, unscaledHeight * comRatio * rec.scale.y), 0);
+    this.populateCompoundShapes(rec.body, colliderBoxes, rec.scale, rec.localComOffset);
+    // Keep visual base pivot fixed: shift body origin by COM offset delta along body-up axis
+    const dy = rec.localComOffset.y - prevComY;
+    if (Math.abs(dy) > 1e-6) {
+      const up = rec.body.quaternion.vmult(new CANNON.Vec3(0, dy, 0));
+      rec.body.position.vadd(up, rec.body.position);
+    }
+    rec.body.aabbNeedsUpdate = true;
+  }
+
+  /**
    * Switches body to temporary kinematic mode while user is dragging/rotating/scaling with gizmos,
    * and restores natural gravity settle (if elevated above substrate) or stable lock on release.
    */

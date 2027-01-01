@@ -296,7 +296,7 @@ export function createWaterVolumeMaterial(): {
     `,
     transparent: true,
     depthWrite: false,
-    side: THREE.DoubleSide,
+    side: THREE.FrontSide,
   });
 
   return { material, uniforms };

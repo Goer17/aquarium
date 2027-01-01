@@ -120,10 +120,11 @@ export class CameraController {
   public updateBoundsForTank(spec: TankSpec): void {
     this.currentSpec = spec;
     const maxDim = Math.max(spec.width, spec.height, spec.depth);
-    this.controls.minDistance = Math.max(0.6, maxDim * 0.32);
+    this.controls.minDistance = Math.max(0.55, maxDim * 0.28);
     this.controls.maxDistance = Math.max(16, maxDim * 5.4);
-    this.camera.near = Math.max(0.02, maxDim * 0.004);
-    this.camera.far = Math.max(140, maxDim * 25);
+    // Keep near plane tight (1.2–1.8 mm) so close-up macro inspection never slices open glass, wood, or stones
+    this.camera.near = THREE.MathUtils.clamp(maxDim * 0.002, 0.012, 0.022);
+    this.camera.far = Math.max(90, maxDim * 14);
     this.applyViewOffset();
   }
 

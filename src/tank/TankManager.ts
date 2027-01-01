@@ -75,6 +75,7 @@ export class TankManager implements ITankModule {
   // Sub-groups rebuilt on tank spec change
   private structureGroup: THREE.Group;
   private backGlassMesh: THREE.Mesh | null = null;
+  private backGlazeMesh: THREE.Mesh | null = null;
   private backdropBoardGroup: THREE.Group | null = null;
   private backdropFrontMat: THREE.MeshStandardMaterial;
   private backdropBackMat: THREE.MeshStandardMaterial;
@@ -339,6 +340,16 @@ export class TankManager implements ITankModule {
     rightGlaze.raycast = () => {};
     glazeGroup.add(rightGlaze);
 
+    this.backGlazeMesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(outerW, H),
+      this.outerFresnelMaterial
+    );
+    this.backGlazeMesh.rotation.y = Math.PI;
+    this.backGlazeMesh.position.set(0, H * 0.5, -D * 0.5 - t - eps * 2);
+    this.backGlazeMesh.renderOrder = 48;
+    this.backGlazeMesh.raycast = () => {};
+    glazeGroup.add(this.backGlazeMesh);
+
     this.structureGroup.add(glazeGroup);
 
     // 7. Translucent Silicone Corner & Floor Seams
@@ -349,32 +360,32 @@ export class TankManager implements ITankModule {
     this.bevelRimGroup = createGreenBevelRimGroup(dims, this.greenBevelMaterial, true, eps);
     this.structureGroup.add(this.bevelRimGroup);
 
-    // 9. Opaque Backdrop Sheet Group on -Z (for 'black' & 'custom' modes)
-    // Placed right behind the back glass outer face (-D/2 - t - eps - 0.004) with generous
-    // clearance between frontSheet and backCasing so zero far-distance Z-fighting can occur.
+    // 9. Single Watertight 6-Face Opaque Backdrop Board on -Z (for 'black' & 'custom' modes)
+    // Eliminates perimeter air-slit gaps and any plane-vs-box Z-fighting when orbiting 360°!
     this.backdropBoardGroup = new THREE.Group();
     this.backdropBoardGroup.name = 'BackdropBoard';
 
-    const boardZ = -D * 0.5 - t - eps - 0.005;
+    const boardThick = 0.02;
+    const boardCenterZ = -D * 0.5 - t - eps - boardThick * 0.5 - 0.002;
     const sheetH = H + t + eps;
     const sheetCenterY = (H - t - eps) * 0.5;
-    const frontSheet = new THREE.Mesh(
-      new THREE.PlaneGeometry(outerW, sheetH),
-      this.backdropFrontMat
+    const boardMaterials: THREE.Material[] = [
+      this.backdropBackMat, // +X
+      this.backdropBackMat, // -X
+      this.backdropBackMat, // +Y
+      this.backdropBackMat, // -Y
+      this.backdropFrontMat, // +Z (faces into tank through back glass)
+      this.backdropBackMat, // -Z (rear studio casing)
+    ];
+    const backdropBox = new THREE.Mesh(
+      new THREE.BoxGeometry(outerW, sheetH, boardThick),
+      boardMaterials
     );
-    frontSheet.position.set(0, sheetCenterY, boardZ);
-    frontSheet.receiveShadow = true;
-    frontSheet.raycast = () => {};
-    this.backdropBoardGroup.add(frontSheet);
-
-    const backCasing = new THREE.Mesh(
-      new THREE.BoxGeometry(outerW, sheetH, 0.018),
-      this.backdropBackMat
-    );
-    backCasing.position.set(0, sheetCenterY, boardZ - 0.015);
-    backCasing.castShadow = false;
-    backCasing.raycast = () => {};
-    this.backdropBoardGroup.add(backCasing);
+    backdropBox.position.set(0, sheetCenterY, boardCenterZ);
+    backdropBox.receiveShadow = true;
+    backdropBox.castShadow = false;
+    backdropBox.raycast = () => {};
+    this.backdropBoardGroup.add(backdropBox);
 
     this.structureGroup.add(this.backdropBoardGroup);
     this.applyBackdropMaterialState();
@@ -385,16 +396,14 @@ export class TankManager implements ITankModule {
 
     if (this.backdropMode === 'transparent') {
       this.backdropBoardGroup.visible = false;
-      if (this.backGlassMesh) {
-        this.backGlassMesh.visible = true;
-      }
+      if (this.backGlassMesh) this.backGlassMesh.visible = true;
+      if (this.backGlazeMesh) this.backGlazeMesh.visible = true;
       return;
     }
 
     this.backdropBoardGroup.visible = true;
-    if (this.backGlassMesh) {
-      this.backGlassMesh.visible = true;
-    }
+    if (this.backGlassMesh) this.backGlassMesh.visible = true;
+    if (this.backGlazeMesh) this.backGlazeMesh.visible = false;
 
     if (this.backdropMode === 'black') {
       this.backdropFrontMat.map = null;
@@ -513,6 +522,7 @@ export class TankManager implements ITankModule {
     });
     this.structureGroup.clear();
     this.backGlassMesh = null;
+    this.backGlazeMesh = null;
     this.backdropBoardGroup = null;
     this.bevelRimGroup = null;
   }

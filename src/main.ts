@@ -5,7 +5,7 @@ import { FaunaManager } from './fauna';
 import { HardscapeManager } from './hardscape';
 import { PlantManager } from './plants';
 import { TankManager } from './tank';
-import { DEFAULT_TANK_PRESET_ID } from './types/aquarium';
+import { DEFAULT_TANK_PRESET_ID, type IHardscapeModule } from './types/aquarium';
 import { getInitialStoredLanguage, resolveLocalizedItemName, UIManager } from './ui';
 
 function bootstrap(): void {
@@ -142,8 +142,17 @@ function bootstrap(): void {
     ui,
   });
 
-  app.loadShowcaseAquascape();
+  // Wait (briefly) for CC0 photogrammetry .glb rock prototypes so showcase epiphytes & rooted
+  // plants seat against the final rock meshes; AquariumApp re-seats on late resolution.
   app.start();
+  const hsModule: IHardscapeModule = hardscape;
+  const ready = hsModule.whenReady
+    ? Promise.race([
+        hsModule.whenReady().catch(() => undefined),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
+      ])
+    : Promise.resolve();
+  void ready.then(() => app.loadShowcaseAquascape());
 
   // Expose app handle on window for diagnostics & QA verification
   (window as unknown as { __AQUARIUM_APP__?: AquariumApp }).__AQUARIUM_APP__ = app;

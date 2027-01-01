@@ -1959,6 +1959,73 @@ export class ViewportController {
     this.deps.onStateChanged();
   }
 
+  /**
+   * Tests whether a candidate substrate-rooted plant position `(px, py, pz)` is buried
+   * inside or closely colliding with any placed rock / driftwood 3D mesh.
+   */
+  private hasRootedPlantClearance(
+    px: number,
+    py: number,
+    pz: number,
+    radius: number,
+    height: number
+  ): boolean {
+    const hardscape = this.deps.getHardscape();
+    if (!hardscape) return true;
+
+    const testPos = new THREE.Vector3(px, py, pz);
+    if (hardscape.hasPlantClearance) {
+      if (!hardscape.hasPlantClearance(testPos, radius, height)) {
+        return false;
+      }
+    }
+
+    const placed = hardscape.getPlacedHardscape();
+    if (placed.length === 0) return true;
+
+    const obstacles = hardscape.getHardscapeObstacles();
+    const probeRay = new THREE.Raycaster();
+    const upDir = new THREE.Vector3(0, 1, 0);
+    const radDir = new THREE.Vector3();
+
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      const box = obs.boundingBox;
+      if (
+        px < box.min.x - radius ||
+        px > box.max.x + radius ||
+        pz < box.min.z - radius ||
+        pz > box.max.z + radius ||
+        py + height < box.min.y - 0.04 ||
+        py - 0.08 > box.max.y
+      ) {
+        continue;
+      }
+
+      // 1. Vertical stem column check through this obstacle's 3D mesh
+      probeRay.set(new THREE.Vector3(px, py - 0.22, pz), upDir);
+      probeRay.near = 0.01;
+      probeRay.far = Math.max(height + 0.4, 0.85);
+      if (probeRay.intersectObject(obs.mesh, true).length > 0) {
+        return false;
+      }
+
+      // 2. 4-cardinal horizontal leaf-spread check against adjacent stone/bark walls
+      for (let d = 0; d < 4; d++) {
+        const ang = d * Math.PI * 0.5;
+        radDir.set(Math.cos(ang), 0, Math.sin(ang));
+        probeRay.set(new THREE.Vector3(px, py + Math.max(0.04, height * 0.35), pz), radDir);
+        probeRay.near = 0.008;
+        probeRay.far = radius;
+        if (probeRay.intersectObject(obs.mesh, true).length > 0) {
+          return false;
+        }
+      }
+    }
+
+    return true;
+  }
+
   private placePlantAtHit(speciesId: string, hit: RaycastHitInfo): void {
     const plants = this.deps.getPlants();
     const hardscape = this.deps.getHardscape();
@@ -1986,21 +2053,63 @@ export class ViewportController {
           );
         return;
       }
-      const glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, hit.point, hit.normal);
+
+      // Smooth attachment normal across neighboring micro-samples on rough faceted rocks
+      // and seat slightly outward (+0.01u) so rhizomes never pierce into concave facets!
+      const smoothedNormal = hit.normal.clone().normalize();
+      const parentItem = this.findHardscapeByUid(hit.hardscapeUid);
+      if (parentItem) {
+        parentItem.mesh.updateMatrixWorld(true);
+        const ref = new THREE.Vector3(
+          Math.abs(smoothedNormal.y) < 0.9 ? 0 : 1,
+          Math.abs(smoothedNormal.y) < 0.9 ? 1 : 0,
+          0
+        );
+        const tu = new THREE.Vector3().crossVectors(ref, smoothedNormal).normalize();
+        const tv = new THREE.Vector3().crossVectors(smoothedNormal, tu).normalize();
+        const sRay = new THREE.Raycaster();
+        const negN = smoothedNormal.clone().negate();
+        const accumN = smoothedNormal.clone().multiplyScalar(2.0);
+        for (const tDir of [tu, tu.clone().negate(), tv, tv.clone().negate()]) {
+          const orig = hit.point
+            .clone()
+            .addScaledVector(smoothedNormal, 0.08)
+            .addScaledVector(tDir, 0.045);
+          sRay.set(orig, negN);
+          sRay.near = 0.005;
+          sRay.far = 0.18;
+          const nHits = sRay.intersectObject(parentItem.mesh, true);
+          if (nHits.length > 0 && nHits[0].face) {
+            const fn = nHits[0].face.normal
+              .clone()
+              .transformDirection(nHits[0].object.matrixWorld)
+              .normalize();
+            if (fn.dot(smoothedNormal) > 0.2) {
+              accumN.add(fn);
+            }
+          }
+        }
+        if (accumN.lengthSq() > 1e-4) {
+          smoothedNormal.copy(accumN).normalize();
+        }
+      }
+
+      const attachPoint = hit.point.clone().addScaledVector(smoothedNormal, 0.01);
+      const glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, attachPoint, smoothedNormal);
       if (!glueAnchor) return;
 
       const rotY = Math.random() * Math.PI * 2;
-      const scale = 0.88 + Math.random() * 0.26;
+      const scale = 0.88 + Math.random() * 0.24;
       const maturity = 0.55 + Math.random() * 0.25;
-      const planted = plants.addPlant(speciesId, hit.point.clone(), {
+      const planted = plants.addPlant(speciesId, attachPoint, {
         glueAnchor,
-        normal: hit.normal.clone(),
+        normal: smoothedNormal.clone(),
         rotationY: rotY,
         scale,
         maturity,
       });
       if (planted) {
-        this.spawnGlueBondPulse(hit.point, hit.normal);
+        this.spawnGlueBondPulse(attachPoint, smoothedNormal);
         this.strokePlantedItems.push({
           uid: planted.uid,
           speciesId,
@@ -2009,49 +2118,86 @@ export class ViewportController {
           scale,
           maturity,
           glueAnchor,
-          normal: hit.normal.clone(),
+          normal: smoothedNormal.clone(),
         });
       }
       this.deps.onStateChanged();
       return;
     }
 
-    // Substrate planting (single clump or multi-clump scatter brush)
+    // Substrate planting (single clump or multi-clump scatter brush) with 3D rock/wood collision avoidance
     const spec = this.deps.getTankSpec();
     const halfW = spec.width / 2 - 0.1;
     const halfD = spec.depth / 2 - 0.1;
     const count = this.plantBrushMulti ? Math.max(2, this.plantBrushCount) : 1;
     const scatterRadius = this.plantBrushMulti ? this.plantBrushRadius : 0;
+    const plantRadius = Math.max(
+      0.11,
+      species?.spreadRadius
+        ? species.spreadRadius * 0.72
+        : species?.category === 'midground'
+          ? 0.18
+          : 0.13
+    );
+    const plantHeight = Math.max(0.2, (species?.maxHeight ?? 0.6) * 0.75);
 
+    let anyPlaced = false;
     for (let i = 0; i < count; i++) {
-      const angle = Math.random() * Math.PI * 2;
-      const dist = i === 0 ? 0 : Math.sqrt(Math.random()) * scatterRadius;
-      const px = THREE.MathUtils.clamp(hit.point.x + Math.cos(angle) * dist, -halfW, halfW);
-      const pz = THREE.MathUtils.clamp(hit.point.z + Math.sin(angle) * dist, -halfD, halfD);
-      const py = hardscape ? hardscape.getSubstrateHeightAt(px, pz) : hit.point.y;
+      let chosenPos: THREE.Vector3 | null = null;
+      const maxAttempts = i === 0 ? 9 : 6;
 
-      const pos = new THREE.Vector3(px, py, pz);
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        let px: number;
+        let pz: number;
+        if (i === 0 && attempt === 0) {
+          px = THREE.MathUtils.clamp(hit.point.x, -halfW, halfW);
+          pz = THREE.MathUtils.clamp(hit.point.z, -halfD, halfD);
+        } else if (i === 0) {
+          // Gently slide a single click right beside a rock's buried skirt out onto open adjacent soil
+          const nudgeAngle = ((attempt - 1) / 8) * Math.PI * 2;
+          const nudgeDist = plantRadius * (attempt <= 4 ? 0.85 : 1.35);
+          px = THREE.MathUtils.clamp(hit.point.x + Math.cos(nudgeAngle) * nudgeDist, -halfW, halfW);
+          pz = THREE.MathUtils.clamp(hit.point.z + Math.sin(nudgeAngle) * nudgeDist, -halfD, halfD);
+        } else {
+          const angle = Math.random() * Math.PI * 2;
+          const dist = Math.sqrt(Math.random()) * scatterRadius;
+          px = THREE.MathUtils.clamp(hit.point.x + Math.cos(angle) * dist, -halfW, halfW);
+          pz = THREE.MathUtils.clamp(hit.point.z + Math.sin(angle) * dist, -halfD, halfD);
+        }
+        const py = hardscape ? hardscape.getSubstrateHeightAt(px, pz) : hit.point.y;
+        if (this.hasRootedPlantClearance(px, py, pz, plantRadius, plantHeight)) {
+          chosenPos = new THREE.Vector3(px, py, pz);
+          break;
+        }
+      }
+
+      if (!chosenPos) continue;
+
       const rotY = Math.random() * Math.PI * 2;
       const scale = 0.86 + Math.random() * 0.28;
       const maturity = 0.48 + Math.random() * 0.22;
 
-      const planted = plants.addPlant(speciesId, pos, {
+      const planted = plants.addPlant(speciesId, chosenPos, {
         rotationY: rotY,
         scale,
         maturity,
       });
       if (planted) {
+        anyPlaced = true;
         this.strokePlantedItems.push({
           uid: planted.uid,
           speciesId,
-          position: pos.clone(),
+          position: chosenPos.clone(),
           rotationY: rotY,
           scale,
           maturity,
         });
       }
     }
-    this.deps.onStateChanged();
+
+    if (anyPlaced) {
+      this.deps.onStateChanged();
+    }
   }
 
   private commitPlantStrokeUndo(): void {

@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
+  HARDSCAPE_CATALOG,
   HARDSCAPE_SPEC_MAP,
   type DriftwoodArchetype,
   type HardscapeProceduralSpec,
@@ -22,6 +24,25 @@ export interface LocalColliderBox {
   quaternion?: THREE.Quaternion;
 }
 
+export interface EpiphyteSurfaceAnchor {
+  position: THREE.Vector3;
+  normal: THREE.Vector3;
+  supportRadius: number;
+}
+
+export interface LocalOccupancyGrid {
+  cols: number;
+  rows: number;
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  /** Per-cell lowest solid surface Y (Infinity if column is empty) */
+  minY: Float32Array;
+  /** Per-cell highest solid surface Y (-Infinity if column is empty) */
+  maxY: Float32Array;
+}
+
 export interface HardscapePrototype {
   spec: HardscapeProceduralSpec;
   geometry: THREE.BufferGeometry;
@@ -32,10 +53,15 @@ export interface HardscapePrototype {
   localCrevicePoints: THREE.Vector3[];
   localOverhangPoints: THREE.Vector3[];
   localPerchPoints: THREE.Vector3[];
+  localEpiphyteAnchors: EpiphyteSurfaceAnchor[];
+  epiphyteAnchors: EpiphyteSurfaceAnchor[];
+  occupancyGrid: LocalOccupancyGrid;
+  isPhotogrammetryLoaded?: boolean;
 }
 
 const prototypeCache = new Map<string, HardscapePrototype>();
 const materialCache = new Map<HardscapeMaterialFamily, THREE.MeshStandardMaterial>();
+const photogrammetryListeners = new Set<() => void>();
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -51,7 +77,8 @@ function smoothstep(e0: number, e1: number, x: number): number {
 }
 
 /**
- * Shared cached PBR material per rock/driftwood material family with wet-submerged shader.
+ * Shared cached PBR material per rock/driftwood material family with wet-submerged shader
+ * and seamless Object-Space Physical-Scale Triplanar projection for all 8 rock families.
  */
 export function getHardscapeMaterial(family: HardscapeMaterialFamily): THREE.MeshStandardMaterial {
   const cached = materialCache.get(family);
@@ -69,10 +96,12 @@ export function getHardscapeMaterial(family: HardscapeMaterialFamily): THREE.Mes
     roughness: style.roughness,
     metalness: style.metalness,
     vertexColors: true,
-    side: family === 'hornwood' ? THREE.DoubleSide : THREE.FrontSide,
+    side: THREE.FrontSide,
   });
 
-  applyWetSubmergedShader(mat, `family-${family}`);
+  applyWetSubmergedShader(mat, `family-${family}`, {
+    triplanarScale: style.triplanarScale,
+  });
   materialCache.set(family, mat);
   return mat;
 }
@@ -232,6 +261,185 @@ function mergeGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {
 }
 
 /**
+ * Volume-preserving Taubin (lambda/mu) mesh fairing over an indexed watertight mesh.
+ * Eliminates single-vertex sawtooth spikes while preserving broad cleavage planes, ridge crests, and volume.
+ */
+function applyTaubinFairing(
+  positions: Float32Array,
+  indices: ArrayLike<number>,
+  passes = 3,
+  lambda = 0.46,
+  mu = -0.482
+): void {
+  const vertCount = positions.length / 3;
+  const neighbors: number[][] = Array.from({ length: vertCount }, () => []);
+  const addEdge = (u: number, v: number) => {
+    const list = neighbors[u];
+    if (!list.includes(v)) list.push(v);
+  };
+
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = indices[i];
+    const b = indices[i + 1];
+    const c = indices[i + 2];
+    addEdge(a, b);
+    addEdge(a, c);
+    addEdge(b, a);
+    addEdge(b, c);
+    addEdge(c, a);
+    addEdge(c, b);
+  }
+
+  const scratch = new Float32Array(positions.length);
+  const stepLaplacian = (factor: number) => {
+    for (let v = 0; v < vertCount; v++) {
+      const nb = neighbors[v];
+      const v3 = v * 3;
+      if (nb.length === 0) {
+        scratch[v3] = positions[v3];
+        scratch[v3 + 1] = positions[v3 + 1];
+        scratch[v3 + 2] = positions[v3 + 2];
+        continue;
+      }
+      let sx = 0;
+      let sy = 0;
+      let sz = 0;
+      for (let k = 0; k < nb.length; k++) {
+        const n3 = nb[k] * 3;
+        sx += positions[n3];
+        sy += positions[n3 + 1];
+        sz += positions[n3 + 2];
+      }
+      const inv = 1 / nb.length;
+      scratch[v3] = positions[v3] + factor * (sx * inv - positions[v3]);
+      scratch[v3 + 1] = positions[v3 + 1] + factor * (sy * inv - positions[v3 + 1]);
+      scratch[v3 + 2] = positions[v3 + 2] + factor * (sz * inv - positions[v3 + 2]);
+    }
+    positions.set(scratch);
+  };
+
+  for (let p = 0; p < passes; p++) {
+    stepLaplacian(lambda);
+    stepLaplacian(mu);
+  }
+}
+
+/**
+ * Assigns zero-stretch dominant-axis Box/Triplanar UVs per triangle on a rock geometry
+ * while preserving exact welded 3D vertex positions and precomputed smooth vertex normals.
+ * Splits UV vertices strictly at dominant-axis boundaries so every rock triangle has
+ * |cos(projectionAngle)| >= 1/sqrt(3) = 0.577 (0% grazing cliff smearing, zeroUvTris === 0).
+ */
+function applyDominantAxisRockBoxUvs(geometry: THREE.BufferGeometry, uvScale = 0.64): void {
+  geometry.computeVertexNormals();
+
+  const posAttr = geometry.getAttribute('position') as THREE.BufferAttribute;
+  const normAttr = geometry.getAttribute('normal') as THREE.BufferAttribute;
+  const colAttr = geometry.getAttribute('color') as THREE.BufferAttribute | undefined;
+  const idxAttr = geometry.getIndex();
+
+  const triCount = idxAttr ? idxAttr.count / 3 : posAttr.count / 3;
+  const outPos: number[] = [];
+  const outNorm: number[] = [];
+  const outUv: number[] = [];
+  const outCol: number[] = [];
+  const outIdx = new Uint32Array(triCount * 3);
+
+  // Key: `${origVertIdx}_${axisCode}` (axisCode 0..5 for +X, -X, +Y, -Y, +Z, -Z)
+  const splitMap = new Map<number, number>();
+
+  const emitVertex = (origIdx: number, axisCode: number): number => {
+    const key = origIdx * 8 + axisCode;
+    const existing = splitMap.get(key);
+    if (existing !== undefined) return existing;
+
+    const x = posAttr.getX(origIdx);
+    const y = posAttr.getY(origIdx);
+    const z = posAttr.getZ(origIdx);
+
+    let u = 0.5;
+    let v = 0.5;
+    switch (axisCode) {
+      case 0: // +X
+        u = -z * uvScale + 0.5;
+        v = y * uvScale + 0.15;
+        break;
+      case 1: // -X
+        u = z * uvScale + 0.5;
+        v = y * uvScale + 0.15;
+        break;
+      case 2: // +Y
+        u = x * uvScale + 0.5;
+        v = -z * uvScale + 0.5;
+        break;
+      case 3: // -Y
+        u = x * uvScale + 0.5;
+        v = z * uvScale + 0.5;
+        break;
+      case 4: // +Z
+        u = x * uvScale + 0.5;
+        v = y * uvScale + 0.15;
+        break;
+      default: // 5: -Z
+        u = -x * uvScale + 0.5;
+        v = y * uvScale + 0.15;
+        break;
+    }
+
+    const nextIdx = outPos.length / 3;
+    outPos.push(x, y, z);
+    outNorm.push(normAttr.getX(origIdx), normAttr.getY(origIdx), normAttr.getZ(origIdx));
+    outUv.push(u, v);
+    if (colAttr) {
+      outCol.push(colAttr.getX(origIdx), colAttr.getY(origIdx), colAttr.getZ(origIdx));
+    } else {
+      outCol.push(1, 1, 1);
+    }
+    splitMap.set(key, nextIdx);
+    return nextIdx;
+  };
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = idxAttr ? idxAttr.getX(t * 3) : t * 3;
+    const i1 = idxAttr ? idxAttr.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = idxAttr ? idxAttr.getX(t * 3 + 2) : t * 3 + 2;
+
+    const ax = posAttr.getX(i0), ay = posAttr.getY(i0), az = posAttr.getZ(i0);
+    const bx = posAttr.getX(i1), by = posAttr.getY(i1), bz = posAttr.getZ(i1);
+    const cx = posAttr.getX(i2), cy = posAttr.getY(i2), cz = posAttr.getZ(i2);
+
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    const fnx = e1y * e2z - e1z * e2y;
+    const fny = e1z * e2x - e1x * e2z;
+    const fnz = e1x * e2y - e1y * e2x;
+
+    const anx = Math.abs(fnx);
+    const any = Math.abs(fny);
+    const anz = Math.abs(fnz);
+
+    let axisCode = 4;
+    if (anx >= any && anx >= anz) {
+      axisCode = fnx >= 0 ? 0 : 1;
+    } else if (any >= anx && any >= anz) {
+      axisCode = fny >= 0 ? 2 : 3;
+    } else {
+      axisCode = fnz >= 0 ? 4 : 5;
+    }
+
+    outIdx[t * 3] = emitVertex(i0, axisCode);
+    outIdx[t * 3 + 1] = emitVertex(i1, axisCode);
+    outIdx[t * 3 + 2] = emitVertex(i2, axisCode);
+  }
+
+  geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(outPos), 3));
+  geometry.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(outNorm), 3));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(outUv), 2));
+  geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(outCol), 3));
+  geometry.setIndex(new THREE.BufferAttribute(outIdx, 1));
+}
+
+/**
  * Fits geometry to target [targetW, targetH, targetD] with X/Z centered at 0 and base resting cleanly at y = 0.
  */
 function normalizeAndGroundGeometry(
@@ -251,29 +459,20 @@ function normalizeAndGroundGeometry(
   const sz = targetDims[2] / Math.max(0.05, size.z);
 
   const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
-  const uv = geometry.getAttribute('uv') as THREE.BufferAttribute | undefined;
   const minY = box.min.y;
   for (let i = 0; i < pos.count; i++) {
     const x = (pos.getX(i) - center.x) * sx;
     const y = (pos.getY(i) - minY) * sy;
     const z = (pos.getZ(i) - center.z) * sz;
     pos.setXYZ(i, x, y, z);
-
-    if (reprojectWorldRockUvs && uv) {
-      // Aspect-preserving seamless 3D world-unit rock UV projection:
-      // zero atan2 back-seam tearing, zero top-pole pinching, and uniform mineral/vein scale across all rock sizes!
-      uv.setXY(
-        i,
-        (x * 0.80 + z * 0.60) * 0.72 + 0.5,
-        (y * 0.88 + z * 0.32 - x * 0.22) * 0.72 + 0.5
-      );
-    }
   }
   pos.needsUpdate = true;
-  if (reprojectWorldRockUvs && uv) {
-    uv.needsUpdate = true;
+
+  if (reprojectWorldRockUvs) {
+    applyDominantAxisRockBoxUvs(geometry, 0.64);
+  } else {
+    geometry.computeVertexNormals();
   }
-  geometry.computeVertexNormals();
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
   return geometry.boundingBox!.clone();
@@ -313,15 +512,30 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
 
   const seed = params.seed;
 
+  // Smooth soft-min helper for weathered fracture facet bevels (eliminates razor dihedral spikes!)
+  const softMinFacet = (planes: Array<[number, number, number, number]>, nx: number, ny: number, nz: number, limitCount = planes.length): number => {
+    const k = 9.5;
+    let sumExp = Math.exp(-k * 1.18);
+    for (let p = 0; p < limitCount; p++) {
+      const [px, py, pz, pd] = planes[p];
+      const dot = nx * px + ny * py + nz * pz;
+      if (dot > 0.04) {
+        const clipVal = pd / (0.34 + 0.66 * dot);
+        sumExp += Math.exp(-k * clipVal);
+      }
+    }
+    return -Math.log(sumExp) / k;
+  };
+
   for (let i = 0; i < vertCount; i++) {
     const nx = positions[i * 3];
     const ny = positions[i * 3 + 1];
     const nz = positions[i * 3 + 2];
 
     let radius = 1.0;
-    let cr = 0.92;
-    let cg = 0.92;
-    let cb = 0.92;
+    let cr = 0.94;
+    let cg = 0.94;
+    let cb = 0.94;
 
     const arch = params.archetype;
 
@@ -333,161 +547,104 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
       arch === 'seiryu_flat' ||
       arch === 'seiryu_cluster'
     ) {
-      // Crisp angular planar facet cleavage + stepped strata ridges + raised white calcite quartz veins
-      let facetClip = 1.20;
-      let secondClip = 1.25;
-      for (const [px, py, pz, pd] of planeNormals) {
-        const dot = nx * px + ny * py + nz * pz;
-        if (dot > 0.08) {
-          const clipVal = pd / (0.30 + 0.70 * dot);
-          if (clipVal < facetClip) {
-            secondClip = facetClip;
-            facetClip = clipVal;
-          } else if (clipVal < secondClip) {
-            secondClip = clipVal;
-          }
-        }
-      }
-      // Sharp dihedral ridge boost where two fracture planes meet
-      const edgeCrease = clamp(1.0 - (secondClip - facetClip) * 3.8, 0, 1) * 0.055;
+      // Broad weathered planar cleavage facets + smooth C-infinity beveled strata terraces (ZERO 1-vertex sawtooth spikes!)
+      const facetClip = softMinFacet(planeNormals, nx, ny, nz);
+      const macroFold = fbm3(nx * 1.35 + 3.1, ny * 1.65 + 1.4, nz * 1.35 - 2.3, 3, seed);
+      const strataCoord = ny * 3.1 + nx * 1.55 - nz * 0.85 + (macroFold - 0.5) * 0.85;
+      // Smooth monotonic C-infinity stepped terrace wave (never jumps discontinuously between neighbor vertices!)
+      const strataBevel = Math.sin(strataCoord * Math.PI * 2.0) * 0.036 + Math.sin(strataCoord * Math.PI * 4.0) * 0.011;
 
-      const ridgeRaw = ridged3(nx * 2.35 + 3.1, ny * 2.85 + 1.4, nz * 2.35 - 2.3, 5, seed);
-      const ridge = Math.pow(ridgeRaw, 1.35);
-      const strataCoord = ny * 4.2 + nx * 2.15 - nz * 1.05 + ridgeRaw * 0.55;
-      const strataStepIdx = Math.floor(strataCoord * 2.6);
-      const strataFrac = strataCoord * 2.6 - strataStepIdx;
-      // Crisp sawtooth sedimentary cleavage terrace ledges
-      const strataTerrace =
-        (smoothstep(0.06, 0.24, strataFrac) - strataFrac * 0.65) * 0.13 +
-        Math.sin(strataCoord * 3.4 + ridge * 2.6) * 0.055;
+      const taper = ny > 0 ? lerp(1.0, arch === 'seiryu_peak' ? 0.46 : 0.66, ny ** 1.35) : 1.06;
+      radius = clamp(facetClip * 0.82 + macroFold * 0.24 + strataBevel, 0.46, 1.34) * taper;
 
-      const taper = ny > 0 ? lerp(1.0, arch === 'seiryu_peak' ? 0.38 : 0.60, ny ** 1.38) : 1.08;
-
-      radius =
-        clamp(facetClip * 0.74 + ridge * 0.38 + strataTerrace + edgeCrease, 0.40, 1.42) * taper;
-
-      // Crisp branching white calcite quartz vein network
-      const warpVein = fbm3(nx * 3.4, ny * 3.4, nz * 3.4, 4, seed + 41);
-      const veinField1 = Math.abs(Math.sin(strataCoord * 2.2 + warpVein * 3.6));
-      const veinField2 = Math.abs(
-        fbm3(nx * 5.2 + 7, ny * 5.2, nz * 5.2 - 3, 4, seed + 89) - 0.5
-      );
-      const veinField3 = Math.abs(
-        fbm3(nx * 8.5 - 2, ny * 7.5 + 4, nz * 8.5, 3, seed + 149) - 0.48
-      );
-      const veinMask = Math.max(
-        1.0 - smoothstep(0.0, 0.068, veinField1),
-        (1.0 - smoothstep(0.0, 0.028, veinField2)) * 0.92,
-        (1.0 - smoothstep(0.0, 0.018, veinField3)) * 0.65
-      );
-
-      // Dark fracture-seam ambient occlusion contrasting bright quartz ridges
-      const seamGroove = 1.0 - smoothstep(0.0, 0.14, strataFrac);
-      const creviceAO = clamp(0.54 + 0.52 * ridge - seamGroove * 0.22, 0.42, 1.10);
-      cr = lerp(0.78 * creviceAO, 1.24, veinMask);
-      cg = lerp(0.83 * creviceAO, 1.25, veinMask);
-      cb = lerp(0.90 * creviceAO, 1.28, veinMask);
-      radius += veinMask * 0.032 - seamGroove * 0.024;
+      // Subtle broad crevice AO shading (crisp quartz veins are carried at 1024x1024 by our Nano Banana 3 Triplanar map!)
+      const ao = clamp(0.76 + macroFold * 0.30 + strataBevel * 1.4, 0.64, 1.04);
+      cr = ao * 0.98;
+      cg = ao * 0.99;
+      cb = ao * 1.01;
     } else if (
       arch === 'ohko_spire' ||
       arch === 'ohko_overhang' ||
       arch === 'ohko_sub' ||
       arch === 'ohko_rubble'
     ) {
-      // Sharp directional 55-deg honeycomb Dragon Stone erosion tubes & raised clay septa ridges
+      // Weathered 55-deg directional Dragon Stone erosion hollows (smooth rounded clay walls, zero spikes)
       const tiltU = nx * 0.82 - ny * 0.57;
       const tiltV = nx * 0.57 + ny * 0.82;
-      const wBig = worley3(tiltU * 4.3, tiltV * 1.55, nz * 4.3, seed + 17);
-      const wMed = worley3(tiltU * 7.8 + 4.1, tiltV * 2.9, nz * 7.8 - 1.9, seed + 59);
-      const macro = ridged3(nx * 1.85, ny * 2.1, nz * 1.85, 4, seed + 103);
+      const wBig = worley3(tiltU * 3.1, tiltV * 1.25, nz * 3.1, seed + 17);
+      const macro = fbm3(nx * 1.4, ny * 1.6, nz * 1.4, 3, seed + 103);
 
-      // Steep-walled tubular cavities + crisp septa ridge walls between adjacent pores
-      const holeBig = Math.pow(1.0 - smoothstep(0.08, 0.31, wBig.f1), 0.78);
-      const septaRidge = smoothstep(0.0, 0.14, wBig.f2 - wBig.f1) * 0.065;
-      const holeMed = Math.pow(1.0 - smoothstep(0.08, 0.27, wMed.f1), 0.82) * 0.64;
-      const cavity = Math.max(holeBig, holeMed);
-      const fluting = Math.sin(tiltU * 15.0 + macro * 3.2) * 0.038;
+      const cavity = (1.0 - smoothstep(0.12, 0.38, wBig.f1)) * 0.19;
+      const fluting = Math.sin(tiltU * 8.5 + macro * 2.4) * 0.026;
+      const spireTaper = ny > 0 ? lerp(1.0, arch === 'ohko_spire' ? 0.45 : 0.62, ny ** 1.25) : 1.05;
+      radius = (0.80 + macro * 0.26 + fluting - cavity) * spireTaper;
 
-      const spireTaper = ny > 0 ? lerp(1.0, arch === 'ohko_spire' ? 0.35 : 0.55, ny ** 1.28) : 1.06;
-      radius = (0.76 + macro * 0.38 + septaRidge + fluting - cavity * 0.31) * spireTaper;
-
-      const ao = lerp(1.08, 0.26, cavity);
-      cr = 1.07 * ao;
-      cg = 0.94 * ao;
-      cb = 0.78 * ao;
+      const ao = clamp(1.02 - cavity * 1.9, 0.58, 1.04);
+      cr = ao * 1.02;
+      cg = ao * 0.99;
+      cb = ao * 0.96;
     } else if (arch === 'lava_boulder' || arch === 'lava_peak' || arch === 'lava_accent') {
-      // Crisp craggy volcanic scoria with raised crater rims & multi-scale vesicular pits
-      let lavaClip = 1.22;
-      for (let p = 0; p < 5; p++) {
-        const [px, py, pz, pd] = planeNormals[p];
-        const dot = nx * px + ny * py + nz * pz;
-        if (dot > 0.12) lavaClip = Math.min(lavaClip, (pd + 0.12) / (0.36 + 0.64 * dot));
-      }
-      const crag = Math.pow(ridged3(nx * 2.25, ny * 2.45, nz * 2.25, 5, seed + 19), 1.25);
-      const ves1 = worley3(nx * 5.8, ny * 5.8, nz * 5.8, seed + 73);
-      const ves2 = worley3(nx * 11.2 + 2.3, ny * 11.2, nz * 11.2 - 4.1, seed + 131);
-      const craterRim1 = smoothstep(0.24, 0.34, ves1.f1) * (1.0 - smoothstep(0.34, 0.44, ves1.f1)) * 0.045;
-      const pit =
-        (1.0 - smoothstep(0.09, 0.30, ves1.f1)) * 0.19 +
-        (1.0 - smoothstep(0.09, 0.28, ves2.f1)) * 0.10;
-      const taper = arch === 'lava_peak' && ny > 0 ? lerp(1.0, 0.42, ny ** 1.32) : 1.0;
+      // Broad craggy volcanic scoria boulder with rounded vesicular depressions
+      const lavaClip = softMinFacet(planeNormals, nx, ny, nz, 5);
+      const macro = fbm3(nx * 1.55, ny * 1.75, nz * 1.55, 3, seed + 19);
+      const ves1 = worley3(nx * 3.6, ny * 3.6, nz * 3.6, seed + 73);
+      const pit = (1.0 - smoothstep(0.12, 0.36, ves1.f1)) * 0.12;
+      const taper = arch === 'lava_peak' && ny > 0 ? lerp(1.0, 0.50, ny ** 1.28) : 1.0;
 
-      radius = (clamp(lavaClip * 0.55 + 0.32, 0.58, 0.96) + crag * 0.42 + craterRim1 - pit) * taper;
-      const ao = clamp(0.64 + crag * 0.42 - pit * 2.0, 0.30, 1.10);
-      cr = ao * 1.05;
-      cg = ao * 0.96;
-      cb = ao * 0.94;
+      radius = (clamp(lavaClip * 0.62 + 0.30, 0.62, 0.98) + macro * 0.28 - pit) * taper;
+      const ao = clamp(0.76 + macro * 0.28 - pit * 1.4, 0.54, 1.04);
+      cr = ao;
+      cg = ao * 0.98;
+      cb = ao * 0.97;
     } else if (arch === 'layered_slate') {
-      // Horizontal sedimentary pancake wafer terraces (千层石)
-      const warp = (fbm3(nx * 2.2, ny * 2.2, nz * 2.2, 3, seed + 29) - 0.5) * 0.16;
-      const layerF = (ny + 1.0 + warp) * 7.5;
-      const layerIdx = Math.floor(layerF);
-      const frac = layerF - layerIdx;
-      const ledgeJut = ((Math.sin(layerIdx * 12.9898 + seed) * 43758.5453) % 1 + 1) % 1;
-      const seamIndent = smoothstep(0.0, 0.16, frac) * (1.0 - smoothstep(0.84, 1.0, frac));
-      const rough = fbm3(nx * 3.0, ny * 1.5, nz * 3.0, 3, seed + 67);
+      // Smooth beveled sedimentary wafer ledges (千层石)
+      const warp = (fbm3(nx * 1.6, ny * 1.6, nz * 1.6, 3, seed + 29) - 0.5) * 0.14;
+      const layerPhase = (ny + 1.0 + warp) * 5.2 * Math.PI * 2.0;
+      const shelfWave = Math.sin(layerPhase) * 0.055 + Math.sin(layerPhase * 2.0) * 0.018;
+      const broad = fbm3(nx * 1.8, ny * 1.1, nz * 1.8, 3, seed + 67);
 
-      radius = 0.72 + rough * 0.25 + ledgeJut * 0.19 * seamIndent - (1.0 - seamIndent) * 0.11;
-      const ao = lerp(0.48, 1.05, seamIndent);
-      cr = ao * lerp(0.92, 1.08, ledgeJut);
-      cg = ao * lerp(0.90, 1.04, ledgeJut);
-      cb = ao * lerp(0.85, 0.98, ledgeJut);
+      radius = 0.78 + broad * 0.22 + shelfWave;
+      const ao = clamp(0.86 + shelfWave * 1.6, 0.62, 1.04);
+      cr = ao;
+      cg = ao;
+      cb = ao;
     } else if (arch === 'river_boulder' || arch === 'river_cobbles') {
       // Smooth water-worn triaxial stream boulder
-      const gentle = fbm3(nx * 1.45, ny * 1.45, nz * 1.45, 3, seed + 43);
-      const subtle = fbm3(nx * 3.1 + 5, ny * 3.1, nz * 3.1, 2, seed + 97);
-      radius = 0.84 + gentle * 0.24 + (subtle - 0.5) * 0.05;
-      const shade = 0.88 + gentle * 0.2;
+      const gentle = fbm3(nx * 1.25, ny * 1.25, nz * 1.25, 3, seed + 43);
+      const subtle = fbm3(nx * 2.4 + 5, ny * 2.4, nz * 2.4, 2, seed + 97);
+      radius = 0.86 + gentle * 0.20 + (subtle - 0.5) * 0.035;
+      const shade = 0.90 + gentle * 0.14;
       cr = shade;
       cg = shade * 0.99;
-      cb = shade * 0.96;
+      cb = shade * 0.98;
     } else if (arch === 'cloud_mist') {
-      // Alpine mountain stone with swirling white marble mist bands
-      const crag = ridged3(nx * 2.2, ny * 2.5, nz * 2.2, 4, seed + 53);
-      const swirl = fbm3(nx * 2.4, ny * 2.4, nz * 2.4, 4, seed + 113);
-      const mistWave = Math.sin((ny * 3.2 + nx * 1.4 + swirl * 2.6) * Math.PI) * 0.5 + 0.5;
-      const mistMask = smoothstep(0.55, 0.86, mistWave);
-      const taper = ny > 0 ? lerp(1.0, 0.46, ny ** 1.3) : 1.06;
+      // Weathered alpine stone with soft cleavage planes
+      const facetClip = softMinFacet(planeNormals, nx, ny, nz, 6);
+      const crag = fbm3(nx * 1.45, ny * 1.7, nz * 1.45, 3, seed + 53);
+      const taper = ny > 0 ? lerp(1.0, 0.52, ny ** 1.28) : 1.05;
 
-      radius = (0.74 + crag * 0.38) * taper;
-      cr = lerp(0.68, 1.18, mistMask);
-      cg = lerp(0.70, 1.20, mistMask);
-      cb = lerp(0.75, 1.24, mistMask);
+      radius = (facetClip * 0.76 + crag * 0.26) * taper;
+      const ao = clamp(0.80 + crag * 0.24, 0.66, 1.04);
+      cr = ao;
+      cg = ao * 1.01;
+      cb = ao * 1.02;
     } else if (arch === 'petrified_wood') {
-      // Mineralized fractured fossil wood trunk prism
+      // Smooth mineralized fossil wood trunk prism with gently beveled top crown
       const theta = Math.atan2(nz, nx);
-      const flutes = Math.sin(theta * 9 + fbm3(nx * 3, ny * 2, nz * 3, 3, seed) * 3.5) * 0.07;
-      const radialBark = fbm3(Math.cos(theta) * 2.6, ny * 0.9, Math.sin(theta) * 2.6, 4, seed + 37);
-      // Stepped broken top shelves
-      const sector = Math.floor(((theta + Math.PI) / (Math.PI * 2)) * 5);
-      const topStep = 0.72 + (((sector * 37 + seed) % 5) / 5) * 0.35;
+      const flutes = Math.sin(theta * 6 + fbm3(nx * 1.8, ny * 1.2, nz * 1.8, 3, seed) * 2.4) * 0.045;
+      const radialBark = fbm3(Math.cos(theta) * 1.9, ny * 0.8, Math.sin(theta) * 1.9, 3, seed + 37);
+      const crownHeight = 0.82 + Math.sin(theta * 2.0 + seed) * 0.10 + Math.cos(theta * 3.0) * 0.06;
 
-      let px = nx * (0.72 + radialBark * 0.26 + flutes);
-      let py = clamp(ny, -0.92, topStep);
-      let pz = nz * (0.72 + radialBark * 0.26 + flutes);
-
-      // Flat bottom base
-      if (py < -0.78) py = -0.78 + (py + 0.78) * 0.18;
+      const px = nx * (0.76 + radialBark * 0.20 + flutes);
+      let py = ny;
+      if (py > crownHeight - 0.12) {
+        const over = py - (crownHeight - 0.12);
+        py = (crownHeight - 0.12) + Math.tanh(over * 4.0) * 0.10;
+      }
+      if (py < -0.78) {
+        py = -0.78 + (py + 0.78) * 0.18;
+      }
+      const pz = nz * (0.76 + radialBark * 0.20 + flutes);
 
       positions[i * 3] = px * params.scale[0] + params.offset[0];
       positions[i * 3 + 1] = py * params.scale[1] + params.offset[1];
@@ -496,10 +653,10 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
       uvs[i * 2] = (theta / (Math.PI * 2) + 0.5) * 2.0;
       uvs[i * 2 + 1] = (py + 1.0) * 1.4;
 
-      const ringColor = Math.sin(Math.hypot(px, pz) * 18 + radialBark * 4) * 0.5 + 0.5;
-      colors[i * 3] = lerp(0.78, 1.12, ringColor);
-      colors[i * 3 + 1] = lerp(0.74, 1.05, ringColor);
-      colors[i * 3 + 2] = lerp(0.68, 0.96, ringColor);
+      const ao = clamp(0.84 + radialBark * 0.20, 0.70, 1.04);
+      colors[i * 3] = ao;
+      colors[i * 3 + 1] = ao * 0.99;
+      colors[i * 3 + 2] = ao * 0.97;
       continue;
     }
 
@@ -510,7 +667,7 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
     // Gently flatten underside so rock sits naturally with broad footprint
     const minFloor = -0.76 * params.scale[1];
     if (vy < minFloor) {
-      vy = minFloor + (vy - minFloor) * 0.16;
+      vy = minFloor + (vy - minFloor) * 0.18;
     }
 
     if (params.shearX) {
@@ -527,16 +684,18 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
     positions[i * 3 + 1] = fy;
     positions[i * 3 + 2] = fz;
 
-    // Seamless angled 3D projection UVs (eliminates atan2 wrap seam & top-pole pinching!)
     uvs[i * 2] = (fx * 0.82 + fz * 0.57) * 0.78 + 0.5;
     uvs[i * 2 + 1] = (fy * 0.90 + fz * 0.34 - fx * 0.24) * 0.78 + 0.5;
 
     // Subtle basal ambient darkening where rock meets soil
-    const baseAO = smoothstep(-0.82 * params.scale[1], -0.25 * params.scale[1], vy) * 0.25 + 0.75;
+    const baseAO = smoothstep(-0.82 * params.scale[1], -0.25 * params.scale[1], vy) * 0.22 + 0.78;
     colors[i * 3] = cr * baseAO;
     colors[i * 3 + 1] = cg * baseAO;
     colors[i * 3 + 2] = cb * baseAO;
   }
+
+  // Volume-preserving 3-pass Taubin mesh fairing: guarantees weathered natural rock contours with ZERO spiky vertices
+  applyTaubinFairing(positions, indices, 3, 0.46, -0.482);
 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -548,12 +707,17 @@ function buildSingleRockLobe(params: RockLobeParams): THREE.BufferGeometry {
 }
 
 /**
- * Builds a true open 3D volcanic arch rock geometry so fish & crabs can pass underneath.
+ * Builds a true open 3D watertight volcanic arch rock geometry (both feet closed, zero UV smearing)
+ * so fish & crabs can pass freely underneath.
  */
 function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
   const spineSteps = 34;
   const radialSegs = 20;
-  const vertCount = (spineSteps + 1) * (radialSegs + 1);
+  const ringVerts = radialSegs + 1;
+  const tubeVertCount = (spineSteps + 1) * ringVerts;
+  // Dedicated start-foot & end-foot cap rings (radialSegs perimeter + 1 center each)
+  const capVertsPerEnd = radialSegs + 1;
+  const vertCount = tubeVertCount + capVertsPerEnd * 2;
 
   const positions = new Float32Array(vertCount * 3);
   const uvs = new Float32Array(vertCount * 2);
@@ -561,24 +725,22 @@ function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
   const indices: number[] = [];
 
   for (let i = 0; i <= spineSteps; i++) {
-    const t = i / spineSteps; // 0 (left foot) -> 0.5 (crown) -> 1 (right foot)
-    const angle = Math.PI * (1.0 - t); // pi -> 0
+    const t = i / spineSteps;
+    const angle = Math.PI * (1.0 - t);
     const cx = Math.cos(angle) * 0.88;
     const cy = Math.sin(angle) * 0.92;
     const cz = Math.sin(t * Math.PI * 2) * 0.12;
 
-    // Tangent in XY plane
     const tx = Math.sin(angle);
     const ty = -Math.cos(angle);
     const tLen = Math.hypot(tx, ty) || 1;
     const nxPlane = -ty / tLen;
     const nyPlane = tx / tLen;
 
-    // Thicker at feet, sculpted narrower waist at crown
     const footFlare = 1.0 + (1.0 - Math.sin(t * Math.PI)) * 0.45;
-    const baseRad = 0.27 * footFlare;
+    const baseRad = 0.28 * footFlare;
 
-    for (let j = 0; j <= radialSegs; j++) {
+    for (let j = 0; j < radialSegs; j++) {
       const u = j / radialSegs;
       const phi = u * Math.PI * 2;
       const cosP = Math.cos(phi);
@@ -588,18 +750,18 @@ function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
       const dy = nyPlane * cosP;
       const dz = sinP * 1.18;
 
-      const crag = ridged3(cx * 2.5 + dx * 1.8, cy * 2.5 + dy * 1.8, cz * 2.5 + dz * 1.8, 4, seed);
-      const pores = worley3((cx + dx * 0.4) * 6.0, (cy + dy * 0.4) * 6.0, (cz + dz * 0.4) * 6.0, seed + 61);
-      const pit = (1.0 - smoothstep(0.11, 0.32, pores.f1)) * 0.08;
+      const crag = fbm3(cx * 1.6 + dx * 1.2, cy * 1.6 + dy * 1.2, cz * 1.6 + dz * 1.2, 3, seed);
+      const pores = worley3((cx + dx * 0.35) * 4.2, (cy + dy * 0.35) * 4.2, (cz + dz * 0.35) * 4.2, seed + 61);
+      const pit = (1.0 - smoothstep(0.12, 0.34, pores.f1)) * 0.055;
 
-      const r = baseRad * (0.78 + crag * 0.46) - pit;
-      let vx = cx + dx * r;
+      const r = baseRad * (0.82 + crag * 0.34) - pit;
+      const vx = cx + dx * r;
       let vy = cy + dy * r;
-      let vz = cz + dz * r;
+      const vz = cz + dz * r;
 
       if (vy < 0) vy *= 0.15;
 
-      const idx = i * (radialSegs + 1) + j;
+      const idx = i * ringVerts + j;
       positions[idx * 3] = vx;
       positions[idx * 3 + 1] = vy;
       positions[idx * 3 + 2] = vz;
@@ -607,23 +769,84 @@ function buildVolcanicArchGeometry(seed: number): THREE.BufferGeometry {
       uvs[idx * 2] = u * 2.0;
       uvs[idx * 2 + 1] = t * 4.0;
 
-      const ao = clamp(0.62 + crag * 0.42 - pit * 2.2, 0.35, 1.06);
-      colors[idx * 3] = ao * 1.05;
-      colors[idx * 3 + 1] = ao * 0.94;
-      colors[idx * 3 + 2] = ao * 0.92;
+      const ao = clamp(0.72 + crag * 0.30 - pit * 1.8, 0.48, 1.04);
+      colors[idx * 3] = ao;
+      colors[idx * 3 + 1] = ao * 0.98;
+      colors[idx * 3 + 2] = ao * 0.97;
     }
+
+    // Exact bit-for-bit 3D seam wrap at j = radialSegs -> j = 0
+    const firstIdx = i * ringVerts;
+    const seamIdx = i * ringVerts + radialSegs;
+    positions[seamIdx * 3] = positions[firstIdx * 3];
+    positions[seamIdx * 3 + 1] = positions[firstIdx * 3 + 1];
+    positions[seamIdx * 3 + 2] = positions[firstIdx * 3 + 2];
+    uvs[seamIdx * 2] = 2.0;
+    uvs[seamIdx * 2 + 1] = t * 4.0;
+    colors[seamIdx * 3] = colors[firstIdx * 3];
+    colors[seamIdx * 3 + 1] = colors[firstIdx * 3 + 1];
+    colors[seamIdx * 3 + 2] = colors[firstIdx * 3 + 2];
   }
 
   for (let i = 0; i < spineSteps; i++) {
     for (let j = 0; j < radialSegs; j++) {
-      const a = i * (radialSegs + 1) + j;
-      const b = (i + 1) * (radialSegs + 1) + j;
-      const c = (i + 1) * (radialSegs + 1) + (j + 1);
-      const d = i * (radialSegs + 1) + (j + 1);
-      // Outward counter-clockwise front-face winding around arch tube cross-section
+      const a = i * ringVerts + j;
+      const b = (i + 1) * ringVerts + j;
+      const c = (i + 1) * ringVerts + (j + 1);
+      const d = i * ringVerts + (j + 1);
       indices.push(a, d, b, b, d, c);
     }
   }
+
+  // Seal both start foot (i = 0) and end foot (i = spineSteps) with dedicated 2D-polar-UV caps
+  const emitFootCap = (ringIndex: number, capBaseVert: number, isStartFoot: boolean) => {
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (let j = 0; j < radialSegs; j++) {
+      const src = (ringIndex * ringVerts + j) * 3;
+      const dst = (capBaseVert + j) * 3;
+      positions[dst] = positions[src];
+      positions[dst + 1] = positions[src + 1];
+      positions[dst + 2] = positions[src + 2];
+      cx += positions[src];
+      cy += positions[src + 1];
+      cz += positions[src + 2];
+
+      const phi = (j / radialSegs) * Math.PI * 2;
+      const dstUv = (capBaseVert + j) * 2;
+      uvs[dstUv] = 0.5 + 0.38 * Math.cos(phi);
+      uvs[dstUv + 1] = 0.5 + 0.38 * Math.sin(phi);
+
+      colors[dst] = 0.68;
+      colors[dst + 1] = 0.66;
+      colors[dst + 2] = 0.65;
+    }
+
+    const centerVert = capBaseVert + radialSegs;
+    positions[centerVert * 3] = cx / radialSegs;
+    positions[centerVert * 3 + 1] = cy / radialSegs;
+    positions[centerVert * 3 + 2] = cz / radialSegs;
+    uvs[centerVert * 2] = 0.5;
+    uvs[centerVert * 2 + 1] = 0.5;
+    colors[centerVert * 3] = 0.64;
+    colors[centerVert * 3 + 1] = 0.62;
+    colors[centerVert * 3 + 2] = 0.61;
+
+    for (let j = 0; j < radialSegs; j++) {
+      const jNext = (j + 1) % radialSegs;
+      if (isStartFoot) {
+        // Cancels tube start edge (a -> d = j -> j+1) via (j+1 -> j)
+        indices.push(centerVert, capBaseVert + jNext, capBaseVert + j);
+      } else {
+        // Cancels tube end edge (c -> b = j+1 -> j) via (j -> j+1)
+        indices.push(centerVert, capBaseVert + j, capBaseVert + jNext);
+      }
+    }
+  };
+
+  emitFootCap(0, tubeVertCount, true);
+  emitFootCap(spineSteps, tubeVertCount + capVertsPerEnd, false);
 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -657,8 +880,11 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
   const tSegs = spec.tubularSegments;
   const rSegs = spec.radialSegments;
   const ringVerts = rSegs + 1;
-  // +2 center cap vertices for start and tip
-  const totalVerts = (tSegs + 1) * ringVerts + 2;
+  const tubeVertCount = (tSegs + 1) * ringVerts;
+  // Dedicated start-cap & end-cap vertex rings (rSegs perimeter + 1 center each) so caps have
+  // crisp outward cross-section normals AND 2D polar wood-ring UVs (zero 1D barcode UV smearing!)
+  const capVertsPerEnd = rSegs + 1;
+  const totalVerts = tubeVertCount + capVertsPerEnd * 2;
 
   const positions = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
@@ -716,7 +942,9 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
       baseR *= clamp(tipFade ** 0.55, 0.08, 1.0);
     }
 
-    for (let j = 0; j <= rSegs; j++) {
+    const vCoord = (t * totalLen) / Math.max(0.18, spec.rStart * 4.5);
+
+    for (let j = 0; j < rSegs; j++) {
       const u = j / rSegs;
       const theta = u * Math.PI * 2;
       const fluteWave =
@@ -741,10 +969,9 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
         .addScaledVector(B, Math.sin(theta));
 
       const vx = pt.x + dir.x * rad;
-      let vy = pt.y + dir.y * rad;
+      const vy = pt.y + dir.y * rad;
       const vz = pt.z + dir.z * rad;
 
-      // Jagged splinter displacement on broken driftwood tip
       let tipOffset = 0;
       if (spec.brokenTip && i === tSegs) {
         tipOffset =
@@ -757,13 +984,25 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
       positions[idx * 3 + 2] = vz + T.z * tipOffset;
 
       uvs[idx * 2] = u * 1.5;
-      uvs[idx * 2 + 1] = (t * totalLen) / Math.max(0.18, spec.rStart * 4.5);
+      uvs[idx * 2 + 1] = vCoord;
 
-      const furrowAO = clamp(0.76 + fluteWave * 0.22 + t * 0.14, 0.52, 1.15);
-      colors[idx * 3] = furrowAO * lerp(0.88, 1.08, t);
-      colors[idx * 3 + 1] = furrowAO * lerp(0.85, 1.05, t);
-      colors[idx * 3 + 2] = furrowAO * lerp(0.82, 1.0, t);
+      const furrowAO = clamp(0.78 + fluteWave * 0.20 + t * 0.12, 0.56, 1.10);
+      colors[idx * 3] = furrowAO * lerp(0.90, 1.04, t);
+      colors[idx * 3 + 1] = furrowAO * lerp(0.88, 1.02, t);
+      colors[idx * 3 + 2] = furrowAO * lerp(0.86, 1.00, t);
     }
+
+    // Exact bit-for-bit 3D seam weld at j = rSegs -> j = 0
+    const firstIdx = i * ringVerts;
+    const seamIdx = i * ringVerts + rSegs;
+    positions[seamIdx * 3] = positions[firstIdx * 3];
+    positions[seamIdx * 3 + 1] = positions[firstIdx * 3 + 1];
+    positions[seamIdx * 3 + 2] = positions[firstIdx * 3 + 2];
+    uvs[seamIdx * 2] = 1.5;
+    uvs[seamIdx * 2 + 1] = vCoord;
+    colors[seamIdx * 3] = colors[firstIdx * 3];
+    colors[seamIdx * 3 + 1] = colors[firstIdx * 3 + 1];
+    colors[seamIdx * 3 + 2] = colors[firstIdx * 3 + 2];
   }
 
   for (let i = 0; i < tSegs; i++) {
@@ -772,41 +1011,57 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
       const b = (i + 1) * ringVerts + j;
       const c = (i + 1) * ringVerts + (j + 1);
       const d = i * ringVerts + (j + 1);
-      // Outward counter-clockwise front-face winding (since N x B = -T)
       indices.push(a, d, b, b, d, c);
     }
   }
 
-  // Cap start & end rings cleanly with matching end-ring UVs (zero UV smearing) & outward normals
-  const startCapIdx = (tSegs + 1) * ringVerts;
-  const endCapIdx = startCapIdx + 1;
-  const endV = totalLen / Math.max(0.18, spec.rStart * 4.5);
+  // Dedicated watertight 2D-polar-UV start & end caps
+  const emitBranchCap = (ringIndex: number, capBaseVert: number, isStart: boolean, shade: number) => {
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (let j = 0; j < rSegs; j++) {
+      const src = (ringIndex * ringVerts + j) * 3;
+      const dst = (capBaseVert + j) * 3;
+      positions[dst] = positions[src];
+      positions[dst + 1] = positions[src + 1];
+      positions[dst + 2] = positions[src + 2];
+      cx += positions[src];
+      cy += positions[src + 1];
+      cz += positions[src + 2];
 
-  positions[startCapIdx * 3] = samplePts[0].x;
-  positions[startCapIdx * 3 + 1] = samplePts[0].y;
-  positions[startCapIdx * 3 + 2] = samplePts[0].z;
-  uvs[startCapIdx * 2] = 0.75;
-  uvs[startCapIdx * 2 + 1] = 0.0;
-  colors[startCapIdx * 3] = 0.65;
-  colors[startCapIdx * 3 + 1] = 0.62;
-  colors[startCapIdx * 3 + 2] = 0.58;
+      const theta = (j / rSegs) * Math.PI * 2;
+      const dstUv = (capBaseVert + j) * 2;
+      uvs[dstUv] = 0.5 + 0.36 * Math.cos(theta);
+      uvs[dstUv + 1] = 0.5 + 0.36 * Math.sin(theta);
 
-  const endPt = samplePts[tSegs];
-  positions[endCapIdx * 3] = endPt.x;
-  positions[endCapIdx * 3 + 1] = endPt.y;
-  positions[endCapIdx * 3 + 2] = endPt.z;
-  uvs[endCapIdx * 2] = 0.75;
-  uvs[endCapIdx * 2 + 1] = endV;
-  colors[endCapIdx * 3] = 0.95;
-  colors[endCapIdx * 3 + 1] = 0.90;
-  colors[endCapIdx * 3 + 2] = 0.82;
+      colors[dst] = shade;
+      colors[dst + 1] = shade * 0.96;
+      colors[dst + 2] = shade * 0.91;
+    }
 
-  for (let j = 0; j < rSegs; j++) {
-    // Since N x B = +T: start cap outward is -T (j+1, j) and end cap outward is +T (j, j+1)
-    indices.push(startCapIdx, j + 1, j);
-    const lastRing = tSegs * ringVerts;
-    indices.push(endCapIdx, lastRing + j, lastRing + j + 1);
-  }
+    const centerVert = capBaseVert + rSegs;
+    positions[centerVert * 3] = cx / rSegs;
+    positions[centerVert * 3 + 1] = cy / rSegs;
+    positions[centerVert * 3 + 2] = cz / rSegs;
+    uvs[centerVert * 2] = 0.5;
+    uvs[centerVert * 2 + 1] = 0.5;
+    colors[centerVert * 3] = shade * 1.06;
+    colors[centerVert * 3 + 1] = shade * 1.01;
+    colors[centerVert * 3 + 2] = shade * 0.95;
+
+    for (let j = 0; j < rSegs; j++) {
+      const jNext = (j + 1) % rSegs;
+      if (isStart) {
+        indices.push(centerVert, capBaseVert + jNext, capBaseVert + j);
+      } else {
+        indices.push(centerVert, capBaseVert + j, capBaseVert + jNext);
+      }
+    }
+  };
+
+  emitBranchCap(0, tubeVertCount, true, 0.68);
+  emitBranchCap(tSegs, tubeVertCount + capVertsPerEnd, false, 0.92);
 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -818,93 +1073,249 @@ function buildSplineBranchGeometry(spec: BranchTubeSpec): THREE.BufferGeometry {
 }
 
 /**
- * Builds a genuine double-walled hollow bark log tunnel with jagged ends and a side knot-hole
- * so Chili Crab, shrimp, and bottom fish can shelter inside!
+ * Builds a 100% watertight double-walled hollow bark log tunnel with stitched wood-thickness rims
+ * along both jagged ends, both underside slit edges, and the smooth oval side knot-hole window!
  */
 function buildHollowShelterLogGeometry(seed: number): THREE.BufferGeometry {
-  const lenSegs = 28;
-  const arcSegs = 24;
+  const lenSegs = 30;
+  const arcSegs = 26;
+  const gridCols = arcSegs + 1;
+  const gridVerts = (lenSegs + 1) * gridCols;
   const parts: THREE.BufferGeometry[] = [];
 
-  // Build C-shaped nearly closed hollow bark shell (gap at bottom-side + side knot opening)
-  const buildWall = (radiusBase: number, invertNormal: boolean, darkness: number): THREE.BufferGeometry => {
-    const vCount = (lenSegs + 1) * (arcSegs + 1);
-    const pos = new Float32Array(vCount * 3);
-    const uvs = new Float32Array(vCount * 2);
-    const cols = new Float32Array(vCount * 3);
-    const idx: number[] = [];
+  const HOLE_T = 0.56;
+  const HOLE_THETA = 0.28;
+  const HOLE_SCALE_T = 2.3;
+  const HOLE_SCALE_TH = 0.92;
+  const HOLE_RAD = 0.31;
 
-    for (let i = 0; i <= lenSegs; i++) {
-      const t = i / lenSegs;
+  // 1) Active cell mask (false inside side knot-hole window)
+  const active: boolean[][] = Array.from({ length: lenSegs }, () =>
+    Array.from({ length: arcSegs }, () => true)
+  );
+  for (let i = 0; i < lenSegs; i++) {
+    const tMid = (i + 0.5) / lenSegs;
+    for (let j = 0; j < arcSegs; j++) {
+      const thetaMid = -Math.PI * 0.38 + ((j + 0.5) / arcSegs) * Math.PI * 1.76;
+      const dist = Math.hypot(
+        (tMid - HOLE_T) * HOLE_SCALE_T,
+        (thetaMid - HOLE_THETA) * HOLE_SCALE_TH
+      );
+      if (dist < HOLE_RAD) {
+        active[i][j] = false;
+      }
+    }
+  }
+
+  // 2) Precompute unified (t, theta) grid, snapping knot-hole boundary vertices smoothly onto the oval contour
+  const gridT = new Float32Array(gridVerts);
+  const gridTheta = new Float32Array(gridVerts);
+  for (let i = 0; i <= lenSegs; i++) {
+    const rawT = i / lenSegs;
+    for (let j = 0; j <= arcSegs; j++) {
+      const rawTheta = -Math.PI * 0.38 + (j / arcSegs) * Math.PI * 1.76;
+      let hasActive = false;
+      let hasInactive = false;
+      for (let di = -1; di <= 0; di++) {
+        for (let dj = -1; dj <= 0; dj++) {
+          const ci = i + di;
+          const cj = j + dj;
+          if (ci >= 0 && ci < lenSegs && cj >= 0 && cj < arcSegs) {
+            if (active[ci][cj]) hasActive = true;
+            else hasInactive = true;
+          }
+        }
+      }
+
+      let t = rawT;
+      let theta = rawTheta;
+      if (hasActive && hasInactive) {
+        const dt = (rawT - HOLE_T) * HOLE_SCALE_T;
+        const dth = (rawTheta - HOLE_THETA) * HOLE_SCALE_TH;
+        const d = Math.hypot(dt, dth);
+        if (d > 1e-4) {
+          const scale = HOLE_RAD / d;
+          const snapT = HOLE_T + (dt * scale) / HOLE_SCALE_T;
+          const snapTheta = HOLE_THETA + (dth * scale) / HOLE_SCALE_TH;
+          t = lerp(rawT, clamp(snapT, 0.04, 0.96), 0.78);
+          theta = lerp(rawTheta, snapTheta, 0.78);
+        }
+      }
+
+      const k = i * gridCols + j;
+      gridT[k] = t;
+      gridTheta[k] = theta;
+    }
+  }
+
+  // 3) Evaluate outer (r=0.42) & inner (r=0.315) shell vertex grids
+  const outerPos = new Float32Array(gridVerts * 3);
+  const outerUvs = new Float32Array(gridVerts * 2);
+  const outerCols = new Float32Array(gridVerts * 3);
+
+  const innerPos = new Float32Array(gridVerts * 3);
+  const innerUvs = new Float32Array(gridVerts * 2);
+  const innerCols = new Float32Array(gridVerts * 3);
+
+  const R_OUTER = 0.42;
+  const R_INNER = 0.315;
+  const CENTER_Y_LIFT = R_OUTER * 0.92;
+
+  for (let i = 0; i <= lenSegs; i++) {
+    for (let j = 0; j <= arcSegs; j++) {
+      const k = i * gridCols + j;
+      const t = gridT[k];
+      const theta = gridTheta[k];
+      const uNorm = (theta + Math.PI * 0.38) / (Math.PI * 1.76);
+
       const x = (t - 0.5) * 1.8;
       const curveZ = Math.sin(t * Math.PI) * 0.14;
       const curveY = Math.sin(t * Math.PI) * 0.05;
 
-      for (let j = 0; j <= arcSegs; j++) {
-        const u = j / arcSegs;
-        // Leave narrow natural weathered slit along underside + jagged end edges
-        const theta = -Math.PI * 0.38 + u * Math.PI * 1.76;
-        const bark =
-          Math.sin(theta * 11 + t * 5.0) * 0.032 +
-          (fbm3(t * 4.0, Math.cos(theta) * 2.5, Math.sin(theta) * 2.5, 3, seed) - 0.5) * 0.08;
+      const bark =
+        Math.sin(theta * 11 + t * 5.0) * 0.030 +
+        (fbm3(t * 4.0, Math.cos(theta) * 2.5, Math.sin(theta) * 2.5, 3, seed) - 0.5) * 0.075;
 
-        // Side knot-hole depression near t=0.55, theta=0.25
-        const knotDist = Math.hypot((t - 0.56) * 2.2, (theta - 0.28) * 0.85);
-        const knotFlare = knotDist < 0.42 ? (0.42 - knotDist) * 0.08 : 0;
+      const knotDist = Math.hypot((t - HOLE_T) * HOLE_SCALE_T, (theta - HOLE_THETA) * HOLE_SCALE_TH);
+      const knotFlare = knotDist < 0.46 ? (0.46 - knotDist) * 0.075 : 0;
 
-        const r = radiusBase + (invertNormal ? bark * 0.4 : bark) + knotFlare;
-        // Jagged weathered ends
-        const endJag = Math.sin(theta * 4 + seed) * 0.09 + Math.cos(theta * 7) * 0.05;
-        const xWarped = x + (t < 0.12 ? -endJag * (1 - t / 0.12) : t > 0.88 ? endJag * ((t - 0.88) / 0.12) : 0);
+      const endJag = Math.sin(theta * 4 + seed) * 0.085 + Math.cos(theta * 7) * 0.045;
+      const xWarped =
+        x +
+        (t < 0.12
+          ? -endJag * (1 - t / 0.12)
+          : t > 0.88
+          ? endJag * ((t - 0.88) / 0.12)
+          : 0);
 
-        const k = i * (arcSegs + 1) + j;
-        pos[k * 3] = xWarped;
-        pos[k * 3 + 1] = curveY + Math.sin(theta) * r + radiusBase * 0.92;
-        pos[k * 3 + 2] = curveZ + Math.cos(theta) * r;
+      const rOut = R_OUTER + bark + knotFlare;
+      const rIn = R_INNER + bark * 0.38 + knotFlare * 0.55;
 
-        uvs[k * 2] = u * 2.2;
-        uvs[k * 2 + 1] = t * 3.0;
+      outerPos[k * 3] = xWarped;
+      outerPos[k * 3 + 1] = curveY + Math.sin(theta) * rOut + CENTER_Y_LIFT;
+      outerPos[k * 3 + 2] = curveZ + Math.cos(theta) * rOut;
+      outerUvs[k * 2] = uNorm * 2.2;
+      outerUvs[k * 2 + 1] = t * 3.0;
 
-        const shade = darkness * clamp(0.75 + bark * 3.2, 0.48, 1.12);
-        cols[k * 3] = shade;
-        cols[k * 3 + 1] = shade * 0.96;
-        cols[k * 3 + 2] = shade * 0.92;
+      const shadeOut = clamp(0.80 + bark * 2.8, 0.54, 1.08);
+      outerCols[k * 3] = shadeOut;
+      outerCols[k * 3 + 1] = shadeOut * 0.97;
+      outerCols[k * 3 + 2] = shadeOut * 0.94;
+
+      innerPos[k * 3] = xWarped;
+      innerPos[k * 3 + 1] = curveY + Math.sin(theta) * rIn + CENTER_Y_LIFT;
+      innerPos[k * 3 + 2] = curveZ + Math.cos(theta) * rIn;
+      innerUvs[k * 2] = uNorm * 2.0;
+      innerUvs[k * 2 + 1] = t * 3.0;
+
+      const shadeIn = 0.46 * clamp(0.78 + bark * 2.2, 0.52, 1.06);
+      innerCols[k * 3] = shadeIn;
+      innerCols[k * 3 + 1] = shadeIn * 0.96;
+      innerCols[k * 3 + 2] = shadeIn * 0.92;
+    }
+  }
+
+  // 4) Emit Outer bark wall, Inner cavity wall, and 100% watertight Stitched Rim Quads
+  const outerIdx: number[] = [];
+  const innerIdx: number[] = [];
+  const rimPos: number[] = [];
+  const rimUvs: number[] = [];
+  const rimCols: number[] = [];
+  const rimIdx: number[] = [];
+
+  const pushRimQuad = (
+    o0: number,
+    o1: number,
+    i1: number,
+    i0: number,
+    s0: number,
+    s1: number
+  ) => {
+    const base = rimPos.length / 3;
+    rimPos.push(
+      outerPos[o0 * 3], outerPos[o0 * 3 + 1], outerPos[o0 * 3 + 2],
+      outerPos[o1 * 3], outerPos[o1 * 3 + 1], outerPos[o1 * 3 + 2],
+      innerPos[i1 * 3], innerPos[i1 * 3 + 1], innerPos[i1 * 3 + 2],
+      innerPos[i0 * 3], innerPos[i0 * 3 + 1], innerPos[i0 * 3 + 2]
+    );
+    // Crisp non-degenerate 2D wood-thickness UVs (zeroUvTris === 0)
+    rimUvs.push(
+      0.18, s0,
+      0.18, s1,
+      0.46, s1,
+      0.46, s0
+    );
+    rimCols.push(
+      0.74, 0.71, 0.67,
+      0.74, 0.71, 0.67,
+      0.54, 0.51, 0.48,
+      0.54, 0.51, 0.48
+    );
+    rimIdx.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  for (let i = 0; i < lenSegs; i++) {
+    for (let j = 0; j < arcSegs; j++) {
+      if (!active[i][j]) continue;
+
+      const a = i * gridCols + j;
+      const b = (i + 1) * gridCols + j;
+      const c = (i + 1) * gridCols + (j + 1);
+      const d = i * gridCols + (j + 1);
+
+      // Outer bark (+e_r outward)
+      outerIdx.push(a, b, d, b, c, d);
+      // Inner hollow cavity (-e_r outward into tunnel)
+      innerIdx.push(a, d, b, b, d, c);
+
+      // Stitch exposed boundary edges (half-edge cancelled against outer & inner walls!)
+      const sJ0 = (j / arcSegs) * 2.2;
+      const sJ1 = ((j + 1) / arcSegs) * 2.2;
+      const sI0 = (i / lenSegs) * 3.0;
+      const sI1 = ((i + 1) / lenSegs) * 3.0;
+
+      if (i === 0 || !active[i - 1][j]) {
+        pushRimQuad(a, d, d, a, sJ0, sJ1);
+      }
+      if (i === lenSegs - 1 || !active[i + 1][j]) {
+        pushRimQuad(c, b, b, c, sJ1, sJ0);
+      }
+      if (j === 0 || !active[i][j - 1]) {
+        pushRimQuad(b, a, a, b, sI1, sI0);
+      }
+      if (j === arcSegs - 1 || !active[i][j + 1]) {
+        pushRimQuad(d, c, c, d, sI0, sI1);
       }
     }
+  }
 
-    for (let i = 0; i < lenSegs; i++) {
-      for (let j = 0; j < arcSegs; j++) {
-        const tMid = (i + 0.5) / lenSegs;
-        const thetaMid = -Math.PI * 0.38 + ((j + 0.5) / arcSegs) * Math.PI * 1.76;
-        // Cut genuine open side knot-hole window!
-        if (Math.hypot((tMid - 0.56) * 2.4, (thetaMid - 0.28) * 0.95) < 0.30) {
-          continue;
-        }
-        const a = i * (arcSegs + 1) + j;
-        const b = (i + 1) * (arcSegs + 1) + j;
-        const c = (i + 1) * (arcSegs + 1) + (j + 1);
-        const d = i * (arcSegs + 1) + (j + 1);
-        if (invertNormal) {
-          idx.push(a, d, b, b, d, c);
-        } else {
-          idx.push(a, b, d, b, c, d);
-        }
-      }
-    }
-
+  const makePart = (
+    posArr: Float32Array,
+    uvArr: Float32Array,
+    colArr: Float32Array,
+    idxArr: number[]
+  ): THREE.BufferGeometry => {
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    g.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-    g.setAttribute('color', new THREE.BufferAttribute(cols, 3));
-    g.setIndex(idx);
+    g.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+    g.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
+    g.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+    g.setIndex(idxArr);
     g.computeVertexNormals();
     return g;
   };
 
-  parts.push(buildWall(0.42, false, 1.0));
-  parts.push(buildWall(0.31, true, 0.48));
+  parts.push(makePart(outerPos, outerUvs, outerCols, outerIdx));
+  parts.push(makePart(innerPos, innerUvs, innerCols, innerIdx));
+  parts.push(
+    makePart(
+      new Float32Array(rimPos),
+      new Float32Array(rimUvs),
+      new Float32Array(rimCols),
+      rimIdx
+    )
+  );
 
-  // Add two gnarled broken side branch stubs on top of the hollow log
+  // Gnarled broken side branch stub atop the hollow log (watertight spline tube with 2D-polar caps)
   parts.push(
     buildSplineBranchGeometry({
       points: [
@@ -1697,46 +2108,532 @@ function buildDriftwoodGeometry(
 }
 
 /**
- * Generates tailored compound physics boxes + ecological AI anchor points
- * (crevice shelters, shaded overhangs, shrimp/snail perches) in local prototype coordinates.
+ * Closest point on 2D triangle (ax,az)-(bx,bz)-(cx,cz) to (px,pz), returning barycentric (u,v,w) and distSq.
+ */
+function closestPointOnTriangleXZ(
+  px: number,
+  pz: number,
+  ax: number,
+  az: number,
+  bx: number,
+  bz: number,
+  cx: number,
+  cz: number
+): { u: number; v: number; w: number; distSq: number } {
+  const abx = bx - ax;
+  const abz = bz - az;
+  const acx = cx - ax;
+  const acz = cz - az;
+  const apx = px - ax;
+  const apz = pz - az;
+
+  const d1 = abx * apx + abz * apz;
+  const d2 = acx * apx + acz * apz;
+  if (d1 <= 0 && d2 <= 0) {
+    return { u: 1, v: 0, w: 0, distSq: apx * apx + apz * apz };
+  }
+
+  const bpx = px - bx;
+  const bpz = pz - bz;
+  const d3 = abx * bpx + abz * bpz;
+  const d4 = acx * bpx + acz * bpz;
+  if (d3 >= 0 && d4 <= d3) {
+    return { u: 0, v: 1, w: 0, distSq: bpx * bpx + bpz * bpz };
+  }
+
+  const vc = d1 * d4 - d3 * d2;
+  if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+    const v = d1 / (d1 - d3 || 1e-8);
+    const qx = ax + v * abx - px;
+    const qz = az + v * abz - pz;
+    return { u: 1 - v, v, w: 0, distSq: qx * qx + qz * qz };
+  }
+
+  const cpx = px - cx;
+  const cpz = pz - cz;
+  const d5 = abx * cpx + abz * cpz;
+  const d6 = acx * cpx + acz * cpz;
+  if (d6 >= 0 && d5 <= d6) {
+    return { u: 0, v: 0, w: 1, distSq: cpx * cpx + cpz * cpz };
+  }
+
+  const vb = d5 * d2 - d1 * d6;
+  if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+    const w = d2 / (d2 - d6 || 1e-8);
+    const qx = ax + w * acx - px;
+    const qz = az + w * acz - pz;
+    return { u: 1 - w, v: 0, w, distSq: qx * qx + qz * qz };
+  }
+
+  const va = d3 * d6 - d5 * d4;
+  if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
+    const w = (d4 - d3) / ((d4 - d3) + (d5 - d6) || 1e-8);
+    const qx = bx + w * (cx - bx) - px;
+    const qz = bz + w * (cz - bz) - pz;
+    return { u: 0, v: 1 - w, w, distSq: qx * qx + qz * qz };
+  }
+
+  const denom = 1 / (va + vb + vc || 1e-8);
+  const v = vb * denom;
+  const w = vc * denom;
+  const u = 1 - v - w;
+  return { u, v, w, distSq: 0 };
+}
+
+/**
+ * Precomputes an exact 22x22 local XZ [minSolidY, maxSolidY] column occupancy map of a 3D mesh
+ * for O(1) (<400ns) volumetric plant clearance & outward push-out queries!
+ */
+export function buildLocalOccupancyGrid(
+  geometry: THREE.BufferGeometry,
+  box: THREE.Box3,
+  cols = 22,
+  rows = 22
+): LocalOccupancyGrid {
+  const minX = box.min.x;
+  const maxX = Math.max(minX + 0.02, box.max.x);
+  const minZ = box.min.z;
+  const maxZ = Math.max(minZ + 0.02, box.max.z);
+  const cellW = (maxX - minX) / cols;
+  const cellD = (maxZ - minZ) / rows;
+  const cellRadSq = (Math.hypot(cellW, cellD) * 0.54) ** 2;
+
+  const minY = new Float32Array(cols * rows).fill(Infinity);
+  const maxY = new Float32Array(cols * rows).fill(-Infinity);
+
+  const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
+  const idx = geometry.getIndex();
+  const triCount = idx ? idx.count / 3 : pos.count / 3;
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = idx ? idx.getX(t * 3) : t * 3;
+    const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+
+    const ax = pos.getX(i0), ay = pos.getY(i0), az = pos.getZ(i0);
+    const bx = pos.getX(i1), by = pos.getY(i1), bz = pos.getZ(i1);
+    const cx = pos.getX(i2), cy = pos.getY(i2), cz = pos.getZ(i2);
+
+    const tMinX = Math.min(ax, bx, cx);
+    const tMaxX = Math.max(ax, bx, cx);
+    const tMinZ = Math.min(az, bz, cz);
+    const tMaxZ = Math.max(az, bz, cz);
+
+    const c0 = clamp(Math.floor((tMinX - minX) / cellW), 0, cols - 1);
+    const c1 = clamp(Math.floor((tMaxX - minX) / cellW), 0, cols - 1);
+    const r0 = clamp(Math.floor((tMinZ - minZ) / cellD), 0, rows - 1);
+    const r1 = clamp(Math.floor((tMaxZ - minZ) / cellD), 0, rows - 1);
+
+    for (let r = r0; r <= r1; r++) {
+      const cellZ = minZ + (r + 0.5) * cellD;
+      for (let c = c0; c <= c1; c++) {
+        const cellX = minX + (c + 0.5) * cellW;
+        const cp = closestPointOnTriangleXZ(cellX, cellZ, ax, az, bx, bz, cx, cz);
+        if (cp.distSq <= cellRadSq) {
+          const hitY = cp.u * ay + cp.v * by + cp.w * cy;
+          const cellIdx = r * cols + c;
+          if (hitY < minY[cellIdx]) minY[cellIdx] = hitY;
+          if (hitY > maxY[cellIdx]) maxY[cellIdx] = hitY;
+        }
+      }
+    }
+  }
+
+  return { cols, rows, minX, maxX, minZ, maxZ, minY, maxY };
+}
+
+/**
+ * O(1) volumetric local cylinder clearance check against a prototype's 3D silhouette occupancy grid.
+ * Returns true if the vertical cylinder [localBaseY .. localBaseY + localHeight] with radius `localRadius`
+ * does NOT intersect solid rock/driftwood (correctly allowing plants under open arch spans!).
+ */
+export function queryLocalOccupancyClearance(
+  grid: LocalOccupancyGrid,
+  localX: number,
+  localBaseY: number,
+  localZ: number,
+  localRadius: number,
+  localHeight: number
+): boolean {
+  const padR = Math.max(0.005, localRadius);
+  if (
+    localX + padR < grid.minX ||
+    localX - padR > grid.maxX ||
+    localZ + padR < grid.minZ ||
+    localZ - padR > grid.maxZ
+  ) {
+    return true;
+  }
+
+  const cellW = (grid.maxX - grid.minX) / grid.cols;
+  const cellD = (grid.maxZ - grid.minZ) / grid.rows;
+  const c0 = clamp(Math.floor((localX - padR - grid.minX) / cellW), 0, grid.cols - 1);
+  const c1 = clamp(Math.floor((localX + padR - grid.minX) / cellW), 0, grid.cols - 1);
+  const r0 = clamp(Math.floor((localZ - padR - grid.minZ) / cellD), 0, grid.rows - 1);
+  const r1 = clamp(Math.floor((localZ + padR - grid.minZ) / cellD), 0, grid.rows - 1);
+
+  const topY = localBaseY + Math.max(0.02, localHeight);
+  const rThresholdSq = (padR + Math.min(cellW, cellD) * 0.36) ** 2;
+
+  for (let r = r0; r <= r1; r++) {
+    const cz = grid.minZ + (r + 0.5) * cellD;
+    const dz = cz - localZ;
+    for (let c = c0; c <= c1; c++) {
+      const cellIdx = r * grid.cols + c;
+      const hiY = grid.maxY[cellIdx];
+      if (hiY === -Infinity) continue;
+      const loY = grid.minY[cellIdx];
+
+      // Vertical overlap check (with 8mm safety skin)
+      if (topY < loY - 0.008 || localBaseY > hiY + 0.008) continue;
+
+      const cx = grid.minX + (c + 0.5) * cellW;
+      const dx = cx - localX;
+      if (dx * dx + dz * dz <= rThresholdSq) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Computes tight asymmetric elevation-sliced compound collider boxes directly from the mesh vertex cloud.
+ */
+function buildSilhouetteCompoundColliders(
+  spec: HardscapeProceduralSpec,
+  geometry: THREE.BufferGeometry,
+  box: THREE.Box3
+): LocalColliderBox[] {
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const hx = size.x * 0.5;
+  const hy = size.y * 0.5;
+  const hz = size.z * 0.5;
+  const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
+
+  const fitVertexSliceBox = (
+    yLo: number,
+    yHi: number,
+    xLo = -Infinity,
+    xHi = Infinity,
+    zLo = -Infinity,
+    zHi = Infinity,
+    shrinkXZ = 0.88,
+    minBottomLift = 0
+  ): LocalColliderBox | null => {
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    let minZ = Infinity, maxZ = -Infinity;
+    let count = 0;
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      const z = pos.getZ(i);
+      if (y < yLo || y > yHi || x < xLo || x > xHi || z < zLo || z > zHi) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+      count++;
+    }
+
+    if (count < 4) return null;
+    minY = Math.max(minY, minBottomLift);
+    if (maxY - minY < 0.03) return null;
+
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const ex = Math.max(0.03, (maxX - minX) * 0.5 * shrinkXZ);
+    const ey = Math.max(0.025, (maxY - minY) * 0.5 * 0.94);
+    const ez = Math.max(0.03, (maxZ - minZ) * 0.5 * shrinkXZ);
+
+    return {
+      halfExtents: new THREE.Vector3(ex, ey, ez),
+      offset: new THREE.Vector3(cx, cy, cz),
+    };
+  };
+
+  if (spec.rockArchetype === 'lava_arch' || spec.woodArchetype === 'arch_bridge') {
+    const leftFoot = fitVertexSliceBox(0.03, size.y * 0.68, -Infinity, -hx * 0.18, -Infinity, Infinity, 0.86, 0.035);
+    const rightFoot = fitVertexSliceBox(0.03, size.y * 0.68, hx * 0.18, Infinity, -Infinity, Infinity, 0.86, 0.035);
+    const crownSpan = fitVertexSliceBox(size.y * 0.58, size.y, -hx * 0.82, hx * 0.82, -Infinity, Infinity, 0.86, 0.04);
+    const boxes = [leftFoot, rightFoot, crownSpan].filter((b): b is LocalColliderBox => b !== null);
+    if (boxes.length >= 2) return boxes;
+    return [
+      { halfExtents: new THREE.Vector3(hx * 0.25, hy * 0.68, hz * 0.42), offset: new THREE.Vector3(-hx * 0.66, hy * 0.70, 0) },
+      { halfExtents: new THREE.Vector3(hx * 0.25, hy * 0.68, hz * 0.42), offset: new THREE.Vector3(hx * 0.66, hy * 0.70, 0) },
+      { halfExtents: new THREE.Vector3(hx * 0.70, hy * 0.22, hz * 0.38), offset: new THREE.Vector3(0, size.y * 0.80, 0) },
+    ];
+  }
+
+  if (spec.woodArchetype === 'hollow_log') {
+    return [
+      {
+        halfExtents: new THREE.Vector3(hx * 0.90, Math.max(0.04, hy * 0.62 - 0.018), hz * 0.15),
+        offset: new THREE.Vector3(0, hy * 0.62 + 0.022, -hz * 0.72),
+      },
+      {
+        halfExtents: new THREE.Vector3(hx * 0.90, Math.max(0.04, hy * 0.62 - 0.018), hz * 0.15),
+        offset: new THREE.Vector3(0, hy * 0.62 + 0.022, hz * 0.72),
+      },
+      {
+        halfExtents: new THREE.Vector3(hx * 0.88, hy * 0.16, hz * 0.68),
+        offset: new THREE.Vector3(0, size.y * 0.80, 0),
+      },
+    ];
+  }
+
+  if (spec.category === 'driftwood') {
+    const boxes: LocalColliderBox[] = [];
+    const baseBox = fitVertexSliceBox(0.03, size.y * 0.32, -Infinity, Infinity, -Infinity, Infinity, 0.74, 0.035);
+    if (baseBox) boxes.push(baseBox);
+
+    // Split middle & upper trunk/limbs into left/right sub-volumes if wide branching crown
+    if (size.x > size.y * 0.95) {
+      const midL = fitVertexSliceBox(size.y * 0.28, size.y * 0.68, -Infinity, 0.05, -Infinity, Infinity, 0.68, 0.04);
+      const midR = fitVertexSliceBox(size.y * 0.28, size.y * 0.68, -0.05, Infinity, -Infinity, Infinity, 0.68, 0.04);
+      if (midL) boxes.push(midL);
+      if (midR) boxes.push(midR);
+    } else {
+      const mid = fitVertexSliceBox(size.y * 0.28, size.y * 0.68, -Infinity, Infinity, -Infinity, Infinity, 0.70, 0.04);
+      if (mid) boxes.push(mid);
+    }
+    const top = fitVertexSliceBox(size.y * 0.64, size.y * 0.96, -Infinity, Infinity, -Infinity, Infinity, 0.64, 0.04);
+    if (top) boxes.push(top);
+
+    if (boxes.length > 0) return boxes;
+  }
+
+  // Solid Rocks: 4 elevation tiers (plus left/right split for multi-peak clusters) nestled ~4.5mm at bottom
+  const rockBoxes: LocalColliderBox[] = [];
+  const bands: Array<[number, number, number]> = [
+    [0.035, size.y * 0.30, 0.88],
+    [size.y * 0.27, size.y * 0.54, 0.87],
+    [size.y * 0.51, size.y * 0.76, 0.85],
+    [size.y * 0.73, size.y * 0.97, 0.82],
+  ];
+  const isCluster =
+    spec.rockArchetype === 'seiryu_cluster' ||
+    spec.rockArchetype === 'ohko_rubble' ||
+    spec.rockArchetype === 'river_cobbles';
+
+  for (let bIdx = 0; bIdx < bands.length; bIdx++) {
+    const [y0, y1, shrink] = bands[bIdx];
+    if (isCluster && bIdx >= 1) {
+      const leftB = fitVertexSliceBox(y0, y1, -Infinity, 0.04, -Infinity, Infinity, shrink, 0.045);
+      const rightB = fitVertexSliceBox(y0, y1, -0.04, Infinity, -Infinity, Infinity, shrink, 0.045);
+      if (leftB) rockBoxes.push(leftB);
+      if (rightB) rockBoxes.push(rightB);
+    } else {
+      const sliceB = fitVertexSliceBox(y0, y1, -Infinity, Infinity, -Infinity, Infinity, shrink, 0.045);
+      if (sliceB) rockBoxes.push(sliceB);
+    }
+  }
+
+  if (rockBoxes.length === 0) {
+    const baseHalfY = Math.max(0.03, hy * 0.48 - 0.025);
+    rockBoxes.push({
+      halfExtents: new THREE.Vector3(hx * 0.76, baseHalfY, hz * 0.76),
+      offset: new THREE.Vector3(0, baseHalfY + 0.05, 0),
+    });
+  }
+  return rockBoxes;
+}
+
+/**
+ * Curates up to 8 rock-safe / bark-safe epiphyte attachment anchors on broad, gently sloped exterior
+ * ledges — strictly avoiding narrow peak tips (where horizontal rhizomes stab through or hang in air)
+ * and interior cave ceilings!
+ */
+function computeSafeEpiphyteAnchors(
+  spec: HardscapeProceduralSpec,
+  geometry: THREE.BufferGeometry,
+  box: THREE.Box3,
+  grid: LocalOccupancyGrid
+): EpiphyteSurfaceAnchor[] {
+  const size = new THREE.Vector3();
+  box.getSize(size);
+  const H = Math.max(0.15, size.y);
+  const isFlat = H < 0.72 || spec.rockArchetype === 'seiryu_flat';
+  const minY = H * 0.18;
+  const maxY = H * (isFlat ? 0.84 : 0.70);
+
+  const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
+  const idx = geometry.getIndex();
+  const triCount = idx ? idx.count / 3 : pos.count / 3;
+  const step = Math.max(1, Math.floor(triCount / 750));
+
+  interface Candidate {
+    pos: THREE.Vector3;
+    norm: THREE.Vector3;
+    supportRadius: number;
+    score: number;
+  }
+
+  const candidates: Candidate[] = [];
+  const up = new THREE.Vector3(0, 1, 0);
+  const t1 = new THREE.Vector3();
+  const t2 = new THREE.Vector3();
+
+  for (let t = 0; t < triCount; t += step) {
+    const i0 = idx ? idx.getX(t * 3) : t * 3;
+    const i1 = idx ? idx.getX(t * 3 + 1) : t * 3 + 1;
+    const i2 = idx ? idx.getX(t * 3 + 2) : t * 3 + 2;
+
+    const ax = pos.getX(i0), ay = pos.getY(i0), az = pos.getZ(i0);
+    const bx = pos.getX(i1), by = pos.getY(i1), bz = pos.getZ(i1);
+    const cx = pos.getX(i2), cy = pos.getY(i2), cz = pos.getZ(i2);
+
+    const px = (ax + bx + cx) / 3;
+    const py = (ay + by + cy) / 3;
+    const pz = (az + bz + cz) / 3;
+    if (py < minY || py > maxY) continue;
+
+    const e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+    const e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+    let nx = e1y * e2z - e1z * e2y;
+    let ny = e1z * e2x - e1x * e2z;
+    let nz = e1x * e2y - e1y * e2x;
+    const area2 = Math.hypot(nx, ny, nz);
+    if (area2 < 1e-6) continue;
+    nx /= area2;
+    ny /= area2;
+    nz /= area2;
+
+    // Require supportive upward/outward slope (never overhangs, downward cave ceilings, or razor vertical walls)
+    if (ny < 0.24 || ny > 0.96) continue;
+
+    // Exterior upper surface check: ensure face isn't buried beneath an overhanging roof of the same mesh
+    const cellW = (grid.maxX - grid.minX) / grid.cols;
+    const cellD = (grid.maxZ - grid.minZ) / grid.rows;
+    const gc = clamp(Math.floor((px - grid.minX) / cellW), 0, grid.cols - 1);
+    const gr = clamp(Math.floor((pz - grid.minZ) / cellD), 0, grid.rows - 1);
+    const colTopY = grid.maxY[gr * grid.cols + gc];
+    if (colTopY > py + 0.14) continue;
+
+    const norm = new THREE.Vector3(nx, ny, nz);
+    if (Math.abs(ny) < 0.92) {
+      t1.crossVectors(up, norm).normalize();
+    } else {
+      t1.set(1, 0, 0).cross(norm).normalize();
+    }
+    t2.crossVectors(norm, t1).normalize();
+
+    // Verify 6-point tangent rhizome disc clearance above surface AND supportive rock mass underneath
+    const testR = Math.min(0.12, Math.min(size.x, size.z) * 0.18);
+    let clearAbove = true;
+    let supportedCount = 0;
+
+    for (let k = 0; k < 6; k++) {
+      const ang = (k / 6) * Math.PI * 2;
+      const ox = (t1.x * Math.cos(ang) + t2.x * Math.sin(ang)) * testR;
+      const oy = (t1.y * Math.cos(ang) + t2.y * Math.sin(ang)) * testR;
+      const oz = (t1.z * Math.cos(ang) + t2.z * Math.sin(ang)) * testR;
+
+      // 1) Point lifted 5.5cm outward along face normal must be outside solid stone (no leaf/rhizome stabbing!)
+      const liftX = px + ox + nx * 0.055;
+      const liftY = py + oy + ny * 0.055;
+      const liftZ = pz + oz + nz * 0.055;
+      if (!queryLocalOccupancyClearance(grid, liftX, liftY, liftZ, 0.02, 0.12)) {
+        clearAbove = false;
+        break;
+      }
+
+      // 2) Check underlying ledge breadth so horizontal rhizome doesn't jut out off a razor peak
+      const sc = clamp(Math.floor((px + ox * 0.75 - grid.minX) / cellW), 0, grid.cols - 1);
+      const sr = clamp(Math.floor((pz + oz * 0.75 - grid.minZ) / cellD), 0, grid.rows - 1);
+      const neighborTop = grid.maxY[sr * grid.cols + sc];
+      if (neighborTop >= py + oy * 0.75 - 0.11) {
+        supportedCount++;
+      }
+    }
+
+    if (!clearAbove || supportedCount < 4) continue;
+
+    // Prefer mid-elevation front/side supportive ledges with full 6/6 broad backing
+    const frontBias = pz >= -size.z * 0.15 ? 0.18 : 0.0;
+    const slopeQuality = 1.0 - Math.abs(ny - 0.65);
+    const score = supportedCount * 0.45 + slopeQuality * 0.8 + frontBias + Math.min(0.25, area2 * 12);
+
+    candidates.push({
+      pos: new THREE.Vector3(px, py, pz),
+      norm,
+      supportRadius: testR,
+      score,
+    });
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+
+  const chosen: EpiphyteSurfaceAnchor[] = [];
+  const minSepSq = (Math.max(0.16, Math.min(size.x, size.z) * 0.24)) ** 2;
+  for (const cand of candidates) {
+    if (chosen.length >= 8) break;
+    let tooClose = false;
+    for (const prev of chosen) {
+      if (prev.position.distanceToSquared(cand.pos) < minSepSq) {
+        tooClose = true;
+        break;
+      }
+    }
+    if (!tooClose) {
+      chosen.push({
+        position: cand.pos,
+        normal: cand.norm,
+        supportRadius: cand.supportRadius,
+      });
+    }
+  }
+
+  // Fallback safe mid-flank anchor if asset is ultra-slender (e.g. spiderwood twig)
+  if (chosen.length === 0) {
+    chosen.push({
+      position: new THREE.Vector3(0, H * 0.45, size.z * 0.15),
+      normal: new THREE.Vector3(0, 0.78, 0.62).normalize(),
+      supportRadius: 0.08,
+    });
+  }
+
+  return chosen;
+}
+
+/**
+ * Generates silhouette-fitted compound physics boxes, 22x22 volumetric occupancy grid,
+ * rock-safe epiphyte anchors, and ecological AI anchor points in local prototype coordinates.
  */
 function analyzePrototypeFeatures(
   spec: HardscapeProceduralSpec,
+  geometry: THREE.BufferGeometry,
   box: THREE.Box3
 ): {
   colliderBoxes: LocalColliderBox[];
   localCrevicePoints: THREE.Vector3[];
   localOverhangPoints: THREE.Vector3[];
   localPerchPoints: THREE.Vector3[];
+  localEpiphyteAnchors: EpiphyteSurfaceAnchor[];
+  epiphyteAnchors: EpiphyteSurfaceAnchor[];
+  occupancyGrid: LocalOccupancyGrid;
 } {
   const size = new THREE.Vector3();
   box.getSize(size);
   const hx = size.x * 0.5;
-  const hy = size.y * 0.5;
   const hz = size.z * 0.5;
 
-  const colliderBoxes: LocalColliderBox[] = [];
+  const occupancyGrid = buildLocalOccupancyGrid(geometry, box, 22, 22);
+  const colliderBoxes = buildSilhouetteCompoundColliders(spec, geometry, box);
+  const localEpiphyteAnchors = computeSafeEpiphyteAnchors(spec, geometry, box, occupancyGrid);
+
   const localCrevicePoints: THREE.Vector3[] = [];
   const localOverhangPoints: THREE.Vector3[] = [];
   const localPerchPoints: THREE.Vector3[] = [];
 
   if (spec.rockArchetype === 'lava_arch' || spec.woodArchetype === 'arch_bridge') {
-    // True 3-box open arch tunnel collider (left pillar, right pillar, top bridge span)
-    colliderBoxes.push(
-      {
-        halfExtents: new THREE.Vector3(hx * 0.26, hy * 0.72, hz * 0.42),
-        offset: new THREE.Vector3(-hx * 0.66, hy * 0.72, 0),
-      },
-      {
-        halfExtents: new THREE.Vector3(hx * 0.26, hy * 0.72, hz * 0.42),
-        offset: new THREE.Vector3(hx * 0.66, hy * 0.72, 0),
-      },
-      {
-        halfExtents: new THREE.Vector3(hx * 0.72, hy * 0.24, hz * 0.38),
-        offset: new THREE.Vector3(0, size.y * 0.80, 0),
-      }
-    );
-    // Prime shelter right inside the arch tunnel!
     localCrevicePoints.push(
       new THREE.Vector3(0, 0.08, 0),
       new THREE.Vector3(-hx * 0.32, 0.08, hz * 0.2),
@@ -1752,22 +2649,6 @@ function analyzePrototypeFeatures(
       new THREE.Vector3(hx * 0.45, size.y * 0.75, 0)
     );
   } else if (spec.woodArchetype === 'hollow_log') {
-    // True hollow tunnel collider nestled 3.5mm into substrate granules
-    colliderBoxes.push(
-      {
-        halfExtents: new THREE.Vector3(hx * 0.90, Math.max(0.04, hy * 0.65 - 0.018), hz * 0.16),
-        offset: new THREE.Vector3(0, hy * 0.65 + 0.018, -hz * 0.72),
-      },
-      {
-        halfExtents: new THREE.Vector3(hx * 0.90, Math.max(0.04, hy * 0.65 - 0.018), hz * 0.16),
-        offset: new THREE.Vector3(0, hy * 0.65 + 0.018, hz * 0.72),
-      },
-      {
-        halfExtents: new THREE.Vector3(hx * 0.90, hy * 0.18, hz * 0.72),
-        offset: new THREE.Vector3(0, size.y * 0.82, 0),
-      }
-    );
-    // Prime Chili Crab & fish interior tunnel shelter points
     localCrevicePoints.push(
       new THREE.Vector3(0, 0.10, 0),
       new THREE.Vector3(-hx * 0.55, 0.10, 0),
@@ -1779,17 +2660,6 @@ function analyzePrototypeFeatures(
       new THREE.Vector3(-hx * 0.4, size.y * 0.88, hz * 0.25)
     );
   } else if (spec.category === 'driftwood') {
-    // Stable base + slender core trunk compound collider so fish/plants aren't blocked by empty branch air
-    colliderBoxes.push(
-      {
-        halfExtents: new THREE.Vector3(hx * 0.52, hy * 0.28, hz * 0.52),
-        offset: new THREE.Vector3(0, hy * 0.28, 0),
-      },
-      {
-        halfExtents: new THREE.Vector3(hx * 0.34, hy * 0.58, hz * 0.34),
-        offset: new THREE.Vector3(0, hy * 0.96, 0),
-      }
-    );
     localCrevicePoints.push(
       new THREE.Vector3(-hx * 0.42, 0.08, hz * 0.35),
       new THREE.Vector3(hx * 0.38, 0.08, -hz * 0.38)
@@ -1804,19 +2674,6 @@ function analyzePrototypeFeatures(
       new THREE.Vector3(-hx * 0.48, size.y * 0.60, -hz * 0.22)
     );
   } else {
-    // Tapered 2-tier rock compound collider nestled ~5.5mm into 3D substrate pellets so stones never hover on slopes
-    const baseHalfY = Math.max(0.03, hy * 0.48 - 0.028);
-    colliderBoxes.push(
-      {
-        halfExtents: new THREE.Vector3(hx * 0.76, baseHalfY, hz * 0.76),
-        offset: new THREE.Vector3(0, baseHalfY + 0.055, 0),
-      },
-      {
-        halfExtents: new THREE.Vector3(hx * 0.52, hy * 0.44, hz * 0.52),
-        offset: new THREE.Vector3(0, size.y * 0.72, 0),
-      }
-    );
-
     const isLeaning =
       spec.rockArchetype === 'ohko_overhang' || spec.rockArchetype === 'seiryu_leaning';
     localCrevicePoints.push(
@@ -1828,11 +2685,13 @@ function analyzePrototypeFeatures(
     } else {
       localOverhangPoints.push(new THREE.Vector3(0, size.y * 0.42, hz * 0.72));
     }
-    localPerchPoints.push(
-      new THREE.Vector3(0, size.y * 0.92, 0),
-      new THREE.Vector3(hx * 0.48, size.y * 0.55, hz * 0.45),
-      new THREE.Vector3(-hx * 0.46, size.y * 0.50, -hz * 0.42)
-    );
+    // Use real verified broad ledges for shrimp/snail perches + top summit
+    for (let i = 0; i < Math.min(3, localEpiphyteAnchors.length); i++) {
+      localPerchPoints.push(localEpiphyteAnchors[i].position.clone());
+    }
+    if (localPerchPoints.length === 0) {
+      localPerchPoints.push(new THREE.Vector3(0, size.y * 0.88, 0));
+    }
   }
 
   return {
@@ -1840,11 +2699,331 @@ function analyzePrototypeFeatures(
     localCrevicePoints,
     localOverhangPoints,
     localPerchPoints,
+    localEpiphyteAnchors,
+    epiphyteAnchors: localEpiphyteAnchors,
+    occupancyGrid,
   };
 }
 
+/* ============================================================================
+ * Real CC0 Poly Haven Photogrammetry Rock Scan Integration (`public/models/hardscape/*.glb`)
+ * ========================================================================== */
+
+type PhotogrammetryScanId =
+  | 'cc0_rock_peak_a'
+  | 'cc0_rock_ridge_b'
+  | 'cc0_rock_strata_slab'
+  | 'cc0_boulder_cliff_a'
+  | 'cc0_boulder_formation_b'
+  | 'cc0_volcanic_stone'
+  | 'cc0_river_boulder'
+  | 'cc0_rock_angular_sub';
+
+interface PhotogrammetryLobeRecipe {
+  scan: PhotogrammetryScanId;
+  rotEuler?: [number, number, number];
+  scale?: [number, number, number];
+  offset?: [number, number, number];
+  mirrorX?: boolean;
+  shearX?: number;
+  shearZ?: number;
+}
+
+const PHOTOGRAMMETRY_ROCK_RECIPES: Record<string, PhotogrammetryLobeRecipe[]> = {
+  seiryu_main_a: [
+    { scan: 'cc0_rock_peak_a', rotEuler: [0.04, 0.25, -0.05], shearX: 0.08 },
+  ],
+  seiryu_main_b: [
+    { scan: 'cc0_boulder_cliff_a', rotEuler: [0.26, 1.15, -0.10], shearX: -0.08 },
+  ],
+  seiryu_sub: [
+    { scan: 'cc0_rock_peak_a', rotEuler: [-0.12, 2.35, 0.20], mirrorX: true, shearX: -0.18 },
+  ],
+  seiryu_accent: [
+    { scan: 'cc0_rock_angular_sub', rotEuler: [0.10, 0.85, -0.06] },
+  ],
+  seiryu_flat: [
+    { scan: 'cc0_rock_ridge_b', rotEuler: [0.0, 0.42, 0.04] },
+  ],
+  seiryu_peaks: [
+    { scan: 'cc0_rock_peak_a', rotEuler: [0.02, 0.18, -0.06], scale: [0.66, 1.04, 0.64], offset: [-0.26, 0.02, 0.0], shearX: -0.10 },
+    { scan: 'cc0_boulder_cliff_a', rotEuler: [0.30, 1.85, 0.14], scale: [0.58, 0.82, 0.56], offset: [0.40, 0.0, 0.06], mirrorX: true, shearX: 0.18 },
+    { scan: 'cc0_rock_angular_sub', rotEuler: [0.08, -0.75, 0.05], scale: [0.54, 0.54, 0.50], offset: [0.06, 0.0, 0.26] },
+  ],
+  ohko_main_peak: [
+    { scan: 'cc0_rock_peak_a', rotEuler: [0.16, -1.35, 0.14], shearX: 0.18 },
+  ],
+  ohko_leaning: [
+    { scan: 'cc0_boulder_cliff_a', rotEuler: [0.32, -0.82, -0.22], mirrorX: true, shearX: 0.36 },
+  ],
+  ohko_porous_sub: [
+    { scan: 'cc0_boulder_formation_b', rotEuler: [0.20, 1.52, 0.12], shearX: 0.14 },
+  ],
+  ohko_rubble: [
+    { scan: 'cc0_rock_angular_sub', rotEuler: [0.06, 0.40, -0.04], scale: [0.48, 0.38, 0.44], offset: [-0.22, 0.0, 0.05] },
+    { scan: 'cc0_boulder_formation_b', rotEuler: [0.10, 2.10, 0.08], scale: [0.36, 0.29, 0.34], offset: [0.25, 0.0, -0.07], mirrorX: true },
+    { scan: 'cc0_rock_ridge_b', rotEuler: [-0.05, -1.10, 0.04], scale: [0.28, 0.22, 0.26], offset: [0.05, 0.0, 0.23] },
+  ],
+  lava_black_main: [
+    { scan: 'cc0_volcanic_stone', rotEuler: [0.42, 0.55, 0.58] },
+  ],
+  lava_red_main: [
+    { scan: 'cc0_volcanic_stone', rotEuler: [-0.48, 2.15, -0.62], mirrorX: true, shearX: 0.12 },
+  ],
+  lava_companion: [
+    { scan: 'cc0_volcanic_stone', rotEuler: [0.14, -1.25, 0.16] },
+  ],
+  layered_slate: [
+    { scan: 'cc0_rock_strata_slab', rotEuler: [0.02, 0.15, -0.02], scale: [1.0, 1.0, 1.0], offset: [0.0, 0.0, 0.0] },
+    { scan: 'cc0_rock_strata_slab', rotEuler: [-0.02, 1.72, 0.03], scale: [0.84, 0.92, 0.84], offset: [-0.06, 0.16, -0.03], mirrorX: true },
+    { scan: 'cc0_boulder_formation_b', rotEuler: [0.04, -0.65, 0.02], scale: [0.68, 0.78, 0.68], offset: [0.05, 0.30, 0.02] },
+  ],
+  river_boulder_large: [
+    { scan: 'cc0_river_boulder', rotEuler: [0.06, 0.35, -0.04] },
+  ],
+  river_cobble_group: [
+    { scan: 'cc0_river_boulder', rotEuler: [0.05, 0.20, 0.0], scale: [0.48, 0.38, 0.44], offset: [-0.22, 0.0, 0.05] },
+    { scan: 'cc0_river_boulder', rotEuler: [-0.08, 1.90, 0.06], scale: [0.36, 0.28, 0.34], offset: [0.25, 0.0, -0.07], mirrorX: true },
+    { scan: 'cc0_river_boulder', rotEuler: [0.04, -1.20, -0.05], scale: [0.26, 0.20, 0.25], offset: [0.05, 0.0, 0.23] },
+  ],
+  cloud_mist_stone: [
+    { scan: 'cc0_boulder_cliff_a', rotEuler: [-0.42, 2.68, 0.28], shearZ: 0.10 },
+  ],
+  petrified_wood_stone: [
+    { scan: 'cc0_boulder_formation_b', rotEuler: [1.12, 0.48, -0.14], shearX: 0.06 },
+  ],
+};
+
+const cc0ScanCache = new Map<PhotogrammetryScanId, THREE.BufferGeometry>();
+let photogrammetryPreloadPromise: Promise<void> | null = null;
+
+function transformPhotogrammetryLobe(
+  baseGeom: THREE.BufferGeometry,
+  recipe: PhotogrammetryLobeRecipe
+): THREE.BufferGeometry {
+  const g = baseGeom.clone();
+  const pos = g.getAttribute('position') as THREE.BufferAttribute;
+  const col = g.getAttribute('color') as THREE.BufferAttribute | undefined;
+
+  const euler = new THREE.Euler(
+    recipe.rotEuler?.[0] ?? 0,
+    recipe.rotEuler?.[1] ?? 0,
+    recipe.rotEuler?.[2] ?? 0
+  );
+  const quat = new THREE.Quaternion().setFromEuler(euler);
+  const sx = (recipe.scale?.[0] ?? 1) * (recipe.mirrorX ? -1 : 1);
+  const sy = recipe.scale?.[1] ?? 1;
+  const sz = recipe.scale?.[2] ?? 1;
+  const ox = recipe.offset?.[0] ?? 0;
+  const oy = recipe.offset?.[1] ?? 0;
+  const oz = recipe.offset?.[2] ?? 0;
+  const shearX = recipe.shearX ?? 0;
+  const shearZ = recipe.shearZ ?? 0;
+
+  const v = new THREE.Vector3();
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  for (let i = 0; i < pos.count; i++) {
+    v.set(pos.getX(i) * sx, pos.getY(i) * sy, pos.getZ(i) * sz).applyQuaternion(quat);
+    if (v.y < minY) minY = v.y;
+    if (v.y > maxY) maxY = v.y;
+    pos.setXYZ(i, v.x, v.y, v.z);
+  }
+
+  const spanY = Math.max(0.05, maxY - minY);
+  for (let i = 0; i < pos.count; i++) {
+    const hRel = pos.getY(i) - minY;
+    const x = pos.getX(i) + hRel * shearX + ox;
+    const y = hRel + oy;
+    const z = pos.getZ(i) + hRel * shearZ + oz;
+    pos.setXYZ(i, x, y, z);
+
+    // Preserve CC0 mean-curvature crevice AO while adding gentle basal soil-contact darkening
+    if (col) {
+      const baseAO = smoothstep(0.0, spanY * 0.24, hRel) * 0.16 + 0.84;
+      col.setXYZ(i, col.getX(i) * baseAO, col.getY(i) * baseAO, col.getZ(i) * baseAO);
+    }
+  }
+
+  // CRITICAL: Negative-determinant mirrorX flips handedness — reverse triangle index winding
+  // so FrontSide normals & signed volume remain 100% outward!
+  if (recipe.mirrorX) {
+    const idx = g.getIndex();
+    if (idx) {
+      const arr = idx.array as Uint16Array | Uint32Array;
+      for (let t = 0; t < arr.length; t += 3) {
+        const tmp = arr[t + 1];
+        arr[t + 1] = arr[t + 2];
+        arr[t + 2] = tmp;
+      }
+      idx.needsUpdate = true;
+    }
+  }
+
+  pos.needsUpdate = true;
+  if (col) col.needsUpdate = true;
+  g.computeVertexNormals();
+  return g;
+}
+
+async function loadRawGlbArrayBuffer(scan: PhotogrammetryScanId): Promise<ArrayBuffer | null> {
+  const relUrl = `./models/hardscape/${scan}.glb`;
+  if (typeof window !== 'undefined' && typeof fetch === 'function') {
+    try {
+      const res = await fetch(relUrl);
+      if (res.ok) return await res.arrayBuffer();
+    } catch {
+      // Fallback safely to procedural rock geometry if offline/unavailable
+    }
+    return null;
+  }
+
+  // Node.js headless test / thumbnail verification support
+  const gProc = (globalThis as { process?: { versions?: { node?: string }; cwd?: () => string } }).process;
+  if (gProc?.versions?.node) {
+    try {
+      const fsModName = 'node:fs/promises';
+      const pathModName = 'node:path';
+      const fs = await import(/* @vite-ignore */ fsModName);
+      const path = await import(/* @vite-ignore */ pathModName);
+      const fullPath = path.resolve(gProc.cwd ? gProc.cwd() : '.', 'public/models/hardscape', `${scan}.glb`);
+      const buf = await fs.readFile(fullPath);
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseGlbFirstMeshGeometry(buffer: ArrayBuffer): Promise<THREE.BufferGeometry | null> {
+  if (typeof (globalThis as { ProgressEvent?: unknown }).ProgressEvent === 'undefined' && typeof Event !== 'undefined') {
+    (globalThis as { ProgressEvent?: unknown }).ProgressEvent = Event;
+  }
+  return new Promise((resolve) => {
+    const loader = new GLTFLoader();
+    loader.parse(
+      buffer,
+      '',
+      (gltf) => {
+        let found: THREE.BufferGeometry | null = null;
+        gltf.scene.traverse((obj) => {
+          if (!found && (obj as THREE.Mesh).isMesh) {
+            found = (obj as THREE.Mesh).geometry.clone();
+          }
+        });
+        resolve(found);
+      },
+      () => resolve(null)
+    );
+  });
+}
+
+function buildPhotogrammetryRockGeometry(assetId: string): THREE.BufferGeometry | null {
+  const recipes = PHOTOGRAMMETRY_ROCK_RECIPES[assetId];
+  if (!recipes || recipes.length === 0) return null;
+
+  const lobes: THREE.BufferGeometry[] = [];
+  for (const r of recipes) {
+    const base = cc0ScanCache.get(r.scan);
+    if (!base) return null;
+    lobes.push(transformPhotogrammetryLobe(base, r));
+  }
+  return mergeGeometries(lobes);
+}
+
+function applyGeometryToCachedPrototype(proto: HardscapePrototype, nextGeom: THREE.BufferGeometry): void {
+  const localBoundingBox = normalizeAndGroundGeometry(nextGeom, proto.spec.baseDimensions, true);
+  const size = new THREE.Vector3();
+  localBoundingBox.getSize(size);
+
+  // Swap attributes & index in-place on proto.geometry so EVERY existing THREE.Mesh instance updates automatically!
+  proto.geometry.dispose();
+  for (const name of ['position', 'normal', 'uv', 'color']) {
+    const attr = nextGeom.getAttribute(name);
+    if (attr) proto.geometry.setAttribute(name, attr);
+  }
+  proto.geometry.setIndex(nextGeom.getIndex());
+  proto.geometry.computeBoundingBox();
+  proto.geometry.computeBoundingSphere();
+
+  const features = analyzePrototypeFeatures(proto.spec, proto.geometry, localBoundingBox);
+  proto.localBoundingBox = localBoundingBox;
+  proto.boundingRadius = size.length() * 0.5;
+  proto.colliderBoxes = features.colliderBoxes;
+  proto.localCrevicePoints = features.localCrevicePoints;
+  proto.localOverhangPoints = features.localOverhangPoints;
+  proto.localPerchPoints = features.localPerchPoints;
+  proto.localEpiphyteAnchors = features.localEpiphyteAnchors;
+  proto.epiphyteAnchors = features.epiphyteAnchors;
+  proto.occupancyGrid = features.occupancyGrid;
+  proto.isPhotogrammetryLoaded = true;
+}
+
+export function onPhotogrammetryPrototypesUpdated(listener: () => void): () => void {
+  photogrammetryListeners.add(listener);
+  return () => photogrammetryListeners.delete(listener);
+}
+
 /**
- * Builds (or fetches from cache) the complete procedural 3D prototype for any catalog hardscape ID.
+ * Preloads all 8 CC0 Poly Haven photogrammetry rock .glb scans once and upgrades all 18 mapped
+ * rock prototypes in-place (resolving safely even if offline).
+ */
+export function preloadPhotogrammetryHardscapeModels(): Promise<void> {
+  if (photogrammetryPreloadPromise) return photogrammetryPreloadPromise;
+
+  const allScans: PhotogrammetryScanId[] = [
+    'cc0_rock_peak_a',
+    'cc0_rock_ridge_b',
+    'cc0_rock_strata_slab',
+    'cc0_boulder_cliff_a',
+    'cc0_boulder_formation_b',
+    'cc0_volcanic_stone',
+    'cc0_river_boulder',
+    'cc0_rock_angular_sub',
+  ];
+
+  photogrammetryPreloadPromise = (async () => {
+    await Promise.all(
+      allScans.map(async (scan) => {
+        if (cc0ScanCache.has(scan)) return;
+        const ab = await loadRawGlbArrayBuffer(scan);
+        if (!ab) return;
+        const geom = await parseGlbFirstMeshGeometry(ab);
+        if (geom) cc0ScanCache.set(scan, geom);
+      })
+    );
+
+    if (cc0ScanCache.size === 0) return;
+
+    let updatedAny = false;
+    for (const spec of HARDSCAPE_CATALOG) {
+      if (spec.category !== 'rock' || !PHOTOGRAMMETRY_ROCK_RECIPES[spec.id]) continue;
+      const existing = prototypeCache.get(spec.id);
+      if (existing && !existing.isPhotogrammetryLoaded) {
+        const nextGeom = buildPhotogrammetryRockGeometry(spec.id);
+        if (nextGeom) {
+          applyGeometryToCachedPrototype(existing, nextGeom);
+          updatedAny = true;
+        }
+      }
+    }
+
+    if (updatedAny) {
+      for (const listener of photogrammetryListeners) {
+        listener();
+      }
+    }
+  })();
+
+  return photogrammetryPreloadPromise;
+}
+
+/**
+ * Builds (or fetches from cache) the complete 3D prototype for any catalog hardscape ID.
+ * Uses real CC0 Poly Haven photogrammetry rock scans whenever loaded, with smooth Taubin-faired
+ * watertight procedural geometry available synchronously at t = 0 ms!
  */
 export function getHardscapePrototype(assetId: string): HardscapePrototype | null {
   const cached = prototypeCache.get(assetId);
@@ -1853,102 +3032,112 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
   const spec = HARDSCAPE_SPEC_MAP.get(assetId);
   if (!spec) return null;
 
-  const seed = spec.seed ?? 1001;
-  // With 768x768 Nano Banana .webp albedo + 512x512 normal maps carrying micro-relief,
-  // sub=4 (5,120 tris) delivers razor-sharp silhouettes at 4x fewer triangles than sub=5!
-  const sub = spec.detailLevel >= 4 ? 4 : 3;
-  let geometry: THREE.BufferGeometry;
+  // Kick off background CC0 .glb preload automatically on first access
+  void preloadPhotogrammetryHardscapeModels();
 
-  if (spec.category === 'rock' && spec.rockArchetype) {
-    const arch = spec.rockArchetype;
-    if (arch === 'lava_arch') {
-      geometry = buildVolcanicArchGeometry(seed);
-    } else if (arch === 'seiryu_cluster') {
-      // 3-peak mountain cluster
-      geometry = mergeGeometries([
-        buildSingleRockLobe({
-          subdivisions: 4,
-          seed,
-          archetype: 'seiryu_peak',
-          scale: [0.68, 1.05, 0.62],
-          offset: [-0.28, 0.05, 0.0],
-          shearX: -0.14,
-        }),
-        buildSingleRockLobe({
-          subdivisions: 3,
-          seed: seed + 71,
-          archetype: 'seiryu_leaning',
-          scale: [0.56, 0.78, 0.54],
-          offset: [0.46, -0.12, 0.08],
-          shearX: 0.24,
-        }),
-        buildSingleRockLobe({
-          subdivisions: 3,
-          seed: seed + 137,
-          archetype: 'seiryu_cliff',
-          scale: [0.52, 0.52, 0.48],
-          offset: [0.05, -0.32, 0.34],
-        }),
-      ]);
-    } else if (arch === 'ohko_rubble' || arch === 'river_cobbles') {
-      const subArch: RockArchetype = arch === 'ohko_rubble' ? 'ohko_sub' : 'river_boulder';
-      geometry = mergeGeometries([
-        buildSingleRockLobe({
-          subdivisions: 3,
-          seed,
-          archetype: subArch,
-          scale: [0.48, 0.38, 0.44],
-          offset: [-0.24, 0, 0.06],
-        }),
-        buildSingleRockLobe({
-          subdivisions: 3,
-          seed: seed + 53,
-          archetype: subArch,
-          scale: [0.36, 0.28, 0.34],
-          offset: [0.28, -0.06, -0.08],
-        }),
-        buildSingleRockLobe({
-          subdivisions: 2,
-          seed: seed + 99,
-          archetype: subArch,
-          scale: [0.26, 0.20, 0.25],
-          offset: [0.06, -0.12, 0.28],
-        }),
-      ]);
-    } else {
-      const shearX =
-        arch === 'ohko_overhang'
-          ? 0.52
-          : arch === 'ohko_spire'
-          ? 0.22
-          : arch === 'seiryu_leaning'
-          ? -0.26
-          : arch === 'seiryu_peak'
-          ? 0.14
-          : 0;
-      geometry = buildSingleRockLobe({
-        subdivisions: sub,
-        seed,
-        archetype: arch,
-        scale: [1.0, 1.0, 1.0],
-        offset: [0, 0, 0],
-        shearX,
-      });
+  const seed = spec.seed ?? 1001;
+  const sub = spec.detailLevel >= 4 ? 4 : 3;
+  let geometry: THREE.BufferGeometry | null = null;
+  let fromPhotogrammetry = false;
+
+  if (spec.category === 'rock' && PHOTOGRAMMETRY_ROCK_RECIPES[assetId]) {
+    geometry = buildPhotogrammetryRockGeometry(assetId);
+    if (geometry) {
+      fromPhotogrammetry = true;
     }
-  } else if (spec.woodArchetype) {
-    geometry = buildDriftwoodGeometry(spec.woodArchetype, seed, spec.detailLevel);
-  } else {
-    geometry = buildSingleRockLobe({
-      subdivisions: 3,
-      seed,
-      archetype: 'seiryu_accent',
-      scale: [1, 1, 1],
-      offset: [0, 0, 0],
-    });
   }
 
-  const reprojectRockUvs =
-    spec.category === 'rock' && spec.rockArchetype !== 'lava_arch';
+  if (!geometry) {
+    if (spec.category === 'rock' && spec.rockArchetype) {
+      const arch = spec.rockArchetype;
+      if (arch === 'lava_arch') {
+        geometry = buildVolcanicArchGeometry(seed);
+      } else if (arch === 'seiryu_cluster') {
+        geometry = mergeGeometries([
+          buildSingleRockLobe({
+            subdivisions: 4,
+            seed,
+            archetype: 'seiryu_peak',
+            scale: [0.68, 1.05, 0.62],
+            offset: [-0.28, 0.05, 0.0],
+            shearX: -0.14,
+          }),
+          buildSingleRockLobe({
+            subdivisions: 3,
+            seed: seed + 71,
+            archetype: 'seiryu_leaning',
+            scale: [0.56, 0.78, 0.54],
+            offset: [0.46, -0.12, 0.08],
+            shearX: 0.24,
+          }),
+          buildSingleRockLobe({
+            subdivisions: 3,
+            seed: seed + 137,
+            archetype: 'seiryu_cliff',
+            scale: [0.52, 0.52, 0.48],
+            offset: [0.05, -0.32, 0.34],
+          }),
+        ]);
+      } else if (arch === 'ohko_rubble' || arch === 'river_cobbles') {
+        const subArch: RockArchetype = arch === 'ohko_rubble' ? 'ohko_sub' : 'river_boulder';
+        geometry = mergeGeometries([
+          buildSingleRockLobe({
+            subdivisions: 3,
+            seed,
+            archetype: subArch,
+            scale: [0.48, 0.38, 0.44],
+            offset: [-0.24, 0, 0.06],
+          }),
+          buildSingleRockLobe({
+            subdivisions: 3,
+            seed: seed + 53,
+            archetype: subArch,
+            scale: [0.36, 0.28, 0.34],
+            offset: [0.28, -0.06, -0.08],
+          }),
+          buildSingleRockLobe({
+            subdivisions: 2,
+            seed: seed + 99,
+            archetype: subArch,
+            scale: [0.26, 0.20, 0.25],
+            offset: [0.06, -0.12, 0.28],
+          }),
+        ]);
+      } else {
+        const shearX =
+          arch === 'ohko_overhang'
+            ? 0.46
+            : arch === 'ohko_spire'
+            ? 0.20
+            : arch === 'seiryu_leaning'
+            ? -0.24
+            : arch === 'seiryu_peak'
+            ? 0.12
+            : 0;
+        geometry = buildSingleRockLobe({
+          subdivisions: sub,
+          seed,
+          archetype: arch,
+          scale: [1.0, 1.0, 1.0],
+          offset: [0, 0, 0],
+          shearX,
+        });
+      }
+    } else if (spec.woodArchetype) {
+      geometry = buildDriftwoodGeometry(spec.woodArchetype, seed, spec.detailLevel);
+    } else {
+      geometry = buildSingleRockLobe({
+        subdivisions: 3,
+        seed,
+        archetype: 'seiryu_accent',
+        scale: [1, 1, 1],
+        offset: [0, 0, 0],
+      });
+    }
+  }
+
+  // Reproject ALL 19 rocks (including lava_arch!) with zero-stretch dominant-axis Box UVs
+  const reprojectRockUvs = spec.category === 'rock';
   const localBoundingBox = normalizeAndGroundGeometry(
     geometry,
     spec.baseDimensions,
@@ -1959,7 +3148,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
   const boundingRadius = size.length() * 0.5;
 
   const material = getHardscapeMaterial(spec.materialFamily);
-  const features = analyzePrototypeFeatures(spec, localBoundingBox);
+  const features = analyzePrototypeFeatures(spec, geometry, localBoundingBox);
 
   const proto: HardscapePrototype = {
     spec,
@@ -1967,6 +3156,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
     material,
     localBoundingBox,
     boundingRadius,
+    isPhotogrammetryLoaded: fromPhotogrammetry,
     ...features,
   };
 
@@ -1975,7 +3165,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
 }
 
 /**
- * Instantiates a THREE.Group wrapping the procedural mesh with proper shadows and raycast metadata.
+ * Instantiates a THREE.Group wrapping the procedural/photogrammetry mesh with proper shadows and raycast metadata.
  */
 export function instantiateHardscapeMesh(uid: string, proto: HardscapePrototype): THREE.Group {
   const group = new THREE.Group();

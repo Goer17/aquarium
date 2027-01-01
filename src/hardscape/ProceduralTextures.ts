@@ -36,7 +36,18 @@ export interface WetSubmergedUniformState {
 }
 
 const urlTextureCache = new Map<string, THREE.Texture>();
+const pendingTextureLoads = new Set<Promise<void>>();
 let sharedTextureLoader: THREE.TextureLoader | null = null;
+
+/**
+ * Resolves once every hardscape/substrate .webp texture requested so far has finished decoding
+ * (or failed gracefully), looping until no new loads were queued meanwhile.
+ */
+export async function whenHardscapeTexturesSettled(): Promise<void> {
+  while (pendingTextureLoads.size > 0) {
+    await Promise.all(Array.from(pendingTextureLoads));
+  }
+}
 
 function loadCachedWebpTexture(
   url: string,
@@ -55,7 +66,16 @@ function loadCachedWebpTexture(
     if (!sharedTextureLoader) {
       sharedTextureLoader = new THREE.TextureLoader();
     }
-    tex = sharedTextureLoader.load(url);
+    let settle: () => void = () => {};
+    const pending = new Promise<void>((resolve) => {
+      settle = resolve;
+    });
+    pendingTextureLoads.add(pending);
+    const done = () => {
+      pendingTextureLoads.delete(pending);
+      settle();
+    };
+    tex = sharedTextureLoader.load(url, done, undefined, done);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
     tex.magFilter = THREE.LinearFilter;
@@ -284,111 +304,101 @@ export function getSubstrateTextureBundle(id: BuiltinSubstrateId): PBRTextureBun
   return bundle;
 }
 
-type WebpHardscapeBaseKey =
-  | 'seiryu'
-  | 'ohko'
-  | 'lava'
-  | 'slate'
-  | 'driftwood'
-  | 'spiderwood';
-
 const HARDSCAPE_BASE_MAP: Record<
   HardscapeMaterialFamily,
   {
-    texKey: WebpHardscapeBaseKey;
     fallbackRGB: [number, number, number];
     tintHex: number;
     normalScale: number;
     roughness: number;
     metalness: number;
+    /** Object-space physical world-unit triplanar frequency for rocks (undefined = standard UV mapping for wood) */
+    triplanarScale?: number;
   }
 > = {
   seiryu: {
-    texKey: 'seiryu',
-    fallbackRGB: [84, 94, 104],
+    fallbackRGB: [104, 109, 113],
     tintHex: 0xffffff,
-    normalScale: 1.35,
-    roughness: 0.90,
-    metalness: 0.05,
-  },
-  cloud_mist: {
-    texKey: 'seiryu',
-    fallbackRGB: [64, 72, 82],
-    tintHex: 0xdce5f0,
-    normalScale: 1.25,
-    roughness: 0.85,
-    metalness: 0.06,
-  },
-  ohko: {
-    texKey: 'ohko',
-    fallbackRGB: [145, 106, 66],
-    tintHex: 0xffffff,
-    normalScale: 1.45,
-    roughness: 0.94,
-    metalness: 0.02,
-  },
-  lava_black: {
-    texKey: 'lava',
-    fallbackRGB: [44, 44, 48],
-    tintHex: 0xc2c6cc,
-    normalScale: 1.42,
-    roughness: 0.96,
-    metalness: 0.03,
-  },
-  lava_red: {
-    texKey: 'lava',
-    fallbackRGB: [112, 48, 38],
-    tintHex: 0xf0836c,
-    normalScale: 1.42,
-    roughness: 0.95,
-    metalness: 0.03,
-  },
-  slate: {
-    texKey: 'slate',
-    fallbackRGB: [118, 106, 88],
-    tintHex: 0xffffff,
-    normalScale: 1.32,
+    normalScale: 1.18,
     roughness: 0.86,
     metalness: 0.04,
+    triplanarScale: 0.62,
+  },
+  cloud_mist: {
+    fallbackRGB: [72, 79, 86],
+    tintHex: 0xffffff,
+    normalScale: 1.08,
+    roughness: 0.82,
+    metalness: 0.05,
+    triplanarScale: 0.58,
+  },
+  ohko: {
+    fallbackRGB: [124, 100, 66],
+    tintHex: 0xffffff,
+    normalScale: 1.30,
+    roughness: 0.92,
+    metalness: 0.02,
+    triplanarScale: 0.66,
+  },
+  lava_black: {
+    fallbackRGB: [47, 47, 46],
+    tintHex: 0xffffff,
+    normalScale: 1.32,
+    roughness: 0.95,
+    metalness: 0.03,
+    triplanarScale: 0.74,
+  },
+  lava_red: {
+    fallbackRGB: [99, 61, 52],
+    tintHex: 0xffffff,
+    normalScale: 1.30,
+    roughness: 0.94,
+    metalness: 0.03,
+    triplanarScale: 0.72,
+  },
+  slate: {
+    fallbackRGB: [82, 86, 89],
+    tintHex: 0xffffff,
+    normalScale: 1.22,
+    roughness: 0.84,
+    metalness: 0.04,
+    triplanarScale: 0.68,
   },
   petrified_wood: {
-    texKey: 'slate',
-    fallbackRGB: [128, 96, 70],
-    tintHex: 0xe6bc94,
-    normalScale: 1.25,
-    roughness: 0.78,
+    fallbackRGB: [153, 118, 82],
+    tintHex: 0xffffff,
+    normalScale: 1.14,
+    roughness: 0.74,
     metalness: 0.04,
+    triplanarScale: 0.64,
   },
   river_boulder: {
-    texKey: 'slate',
-    fallbackRGB: [120, 118, 110],
-    tintHex: 0xd6d2c8,
-    normalScale: 0.65,
-    roughness: 0.62,
+    fallbackRGB: [100, 98, 96],
+    tintHex: 0xffffff,
+    normalScale: 0.72,
+    roughness: 0.64,
     metalness: 0.04,
+    triplanarScale: 0.56,
   },
   azalea_wood: {
-    texKey: 'driftwood',
-    fallbackRGB: [110, 66, 38],
-    tintHex: 0xebbda0,
-    normalScale: 1.32,
-    roughness: 0.88,
+    fallbackRGB: [118, 62, 37],
+    tintHex: 0xffffff,
+    normalScale: 1.18,
+    roughness: 0.86,
     metalness: 0.02,
   },
   hornwood: {
-    texKey: 'driftwood',
-    fallbackRGB: [72, 48, 31],
-    tintHex: 0xb5947d,
-    normalScale: 1.38,
-    roughness: 0.92,
+    fallbackRGB: [62, 48, 39],
+    tintHex: 0xffffff,
+    normalScale: 1.26,
+    roughness: 0.90,
     metalness: 0.02,
   },
   spiderwood: {
-    texKey: 'spiderwood',
-    fallbackRGB: [142, 94, 54],
+    fallbackRGB: [199, 144, 89],
     tintHex: 0xffffff,
-    normalScale: 1.28,
-    roughness: 0.86,
+    normalScale: 1.12,
+    roughness: 0.84,
     metalness: 0.02,
   },
 };
@@ -398,19 +408,21 @@ export function getHardscapeFamilyStyle(family: HardscapeMaterialFamily): {
   normalScale: number;
   roughness: number;
   metalness: number;
+  triplanarScale?: number;
 } {
   return HARDSCAPE_BASE_MAP[family];
 }
 
 /**
- * Loads and caches crisp seamless Nano Banana 3 .webp PBR maps for all 11 rock & driftwood families.
+ * Loads and caches crisp seamless 1024x1024 Nano Banana 3 .webp PBR maps
+ * for all 11 bespoke rock & driftwood material families.
  */
 export function getHardscapeTextureBundle(family: HardscapeMaterialFamily): PBRTextureBundle {
   const existing = hardscapeTextureCache.get(family);
   if (existing) return existing;
 
   const cfg = HARDSCAPE_BASE_MAP[family];
-  const base = `./textures/hs_${cfg.texKey}`;
+  const base = `./textures/hs_${family}`;
   const bundle: PBRTextureBundle = {
     albedoMap: loadCachedWebpTexture(`${base}_albedo.webp`, cfg.fallbackRGB, true, 8),
     normalMap: loadCachedWebpTexture(`${base}_normal.webp`, [128, 128, 255], false, 8),
@@ -429,12 +441,17 @@ export interface WetShaderOptions {
   minWetRoughness?: number;
   /** Submerged albedo darkening factor (default 0.72) */
   wetDarken?: number;
+  /**
+   * When > 0, enables seamless Object-Space Physical-Scale Triplanar PBR sampling
+   * (albedo + analytical view-space UDN normal + roughness) for zero-stretch 3D rocks!
+   */
+  triplanarScale?: number;
 }
 
 /**
  * Enhances a PBR MeshStandardMaterial with real-time submerged wet darkening,
  * calibrated wet surface roughness, capillary waterline rim, InstancedMesh world normals,
- * and a fast 2-tap optical caustics lookup into ./textures/env_caustics.webp (zero trig loops!).
+ * optional zero-stretch Triplanar PBR rock projection, and a fast 2-tap optical caustics lookup!
  */
 export function applyWetSubmergedShader(
   material: THREE.MeshStandardMaterial,
@@ -448,6 +465,9 @@ export function applyWetSubmergedShader(
   const wetRoughScale = (options?.wetRoughnessScale ?? 0.52).toFixed(3);
   const minWetRough = (options?.minWetRoughness ?? 0.18).toFixed(3);
   const wetDarken = (options?.wetDarken ?? 0.72).toFixed(3);
+  const triScaleVal = options?.triplanarScale ?? 0;
+  const useTriplanar = triScaleVal > 0.001;
+  const triScale = triScaleVal.toFixed(4);
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWaterY = SHARED_WET_UNIFORMS.uWaterY;
@@ -456,12 +476,35 @@ export function applyWetSubmergedShader(
     shader.uniforms.uCausticsIntensity = SHARED_WET_UNIFORMS.uCausticsIntensity;
     shader.uniforms.uCausticsMap = SHARED_WET_UNIFORMS.uCausticsMap;
 
+    const triVaryingsDecl = useTriplanar
+      ? `
+varying vec3 vHsTriPos;
+varying vec3 vHsTriObjN;
+varying vec3 vHsTriViewX;
+varying vec3 vHsTriViewY;
+varying vec3 vHsTriViewZ;`
+      : '';
+
+    const triVertexAssign = useTriplanar
+      ? `
+vec3 hsModelScale = vec3(
+  length(modelMatrix[0].xyz),
+  length(modelMatrix[1].xyz),
+  length(modelMatrix[2].xyz)
+);
+vHsTriPos = (transformed * hsModelScale) * ${triScale};
+vHsTriObjN = normalize(hsObjN);
+vHsTriViewX = normalize(mat3(modelViewMatrix) * vec3(1.0, 0.0, 0.0));
+vHsTriViewY = normalize(mat3(modelViewMatrix) * vec3(0.0, 1.0, 0.0));
+vHsTriViewZ = normalize(mat3(modelViewMatrix) * vec3(0.0, 0.0, 1.0));`
+      : '';
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
 varying vec3 vHsWorldPos;
-varying vec3 vHsWorldNormal;`
+varying vec3 vHsWorldNormal;${triVaryingsDecl}`
       )
       .replace(
         '#include <worldpos_vertex>',
@@ -474,10 +517,40 @@ vec3 hsObjN = objectNormal;
 #endif
 hsWp = modelMatrix * hsWp;
 vHsWorldPos = hsWp.xyz;
-vHsWorldNormal = normalize(mat3(modelMatrix) * hsObjN);`
+vHsWorldNormal = normalize(mat3(modelMatrix) * hsObjN);${triVertexAssign}`
       );
 
-    shader.fragmentShader = shader.fragmentShader
+    const mapChunkReplacement = useTriplanar
+      ? `vec3 hsObjN = normalize(vHsTriObjN);
+vec3 hsTriW = pow(abs(hsObjN), vec3(4.5));
+hsTriW /= max(hsTriW.x + hsTriW.y + hsTriW.z, 1e-5);
+float hsSx = hsObjN.x >= 0.0 ? 1.0 : -1.0;
+float hsSy = hsObjN.y >= 0.0 ? 1.0 : -1.0;
+float hsSz = hsObjN.z >= 0.0 ? 1.0 : -1.0;
+vec2 hsTriUvX = vec2(-hsSx * vHsTriPos.z, vHsTriPos.y) + vec2(0.37, 0.13);
+vec2 hsTriUvY = vec2(vHsTriPos.x, -hsSy * vHsTriPos.z) + vec2(0.19, 0.57);
+vec2 hsTriUvZ = vec2(hsSz * vHsTriPos.x, vHsTriPos.y);
+#ifdef USE_MAP
+  vec4 sampledDiffuseColor =
+    hsTriW.x * texture2D(map, hsTriUvX) +
+    hsTriW.y * texture2D(map, hsTriUvY) +
+    hsTriW.z * texture2D(map, hsTriUvZ);
+  diffuseColor *= sampledDiffuseColor;
+#endif`
+      : `#include <map_fragment>`;
+
+    const roughChunkReplacement = useTriplanar
+      ? `float roughnessFactor = roughness;
+#ifdef USE_ROUGHNESSMAP
+  float hsTriRough =
+    hsTriW.x * texture2D(roughnessMap, hsTriUvX).g +
+    hsTriW.y * texture2D(roughnessMap, hsTriUvY).g +
+    hsTriW.z * texture2D(roughnessMap, hsTriUvZ).g;
+  roughnessFactor *= hsTriRough;
+#endif`
+      : `#include <roughnessmap_fragment>`;
+
+    let frag = shader.fragmentShader
       .replace(
         '#include <common>',
         `#include <common>
@@ -487,11 +560,11 @@ uniform float uTime;
 uniform float uCausticsIntensity;
 uniform sampler2D uCausticsMap;
 varying vec3 vHsWorldPos;
-varying vec3 vHsWorldNormal;`
+varying vec3 vHsWorldNormal;${triVaryingsDecl}`
       )
       .replace(
         '#include <map_fragment>',
-        `#include <map_fragment>
+        `${mapChunkReplacement}
 float hsWetCapillary = 1.0 - smoothstep(-0.02, 0.07, vHsWorldPos.y - uWaterY);
 float hsWetness = hsWetCapillary * uWaterActive;
 diffuseColor.rgb *= mix(1.0, ${wetDarken}, hsWetness);
@@ -512,13 +585,37 @@ if (hsSubmerged > 0.01 && uCausticsIntensity > 0.001 && hsUpFacing > 0.05) {
       )
       .replace(
         '#include <roughnessmap_fragment>',
-        `#include <roughnessmap_fragment>
+        `${roughChunkReplacement}
 float hsWetRoughMask = (1.0 - smoothstep(-0.02, 0.07, vHsWorldPos.y - uWaterY)) * uWaterActive;
 roughnessFactor = mix(roughnessFactor, max(${minWetRough}, roughnessFactor * ${wetRoughScale}), hsWetRoughMask);`
       );
+
+    if (useTriplanar) {
+      frag = frag.replace(
+        '#include <normal_fragment_maps>',
+        `#ifdef USE_NORMALMAP
+  vec2 hsNx = (texture2D(normalMap, hsTriUvX).xy * 2.0 - 1.0) * normalScale;
+  vec2 hsNy = (texture2D(normalMap, hsTriUvY).xy * 2.0 - 1.0) * normalScale;
+  vec2 hsNz = (texture2D(normalMap, hsTriUvZ).xy * 2.0 - 1.0) * normalScale;
+  vec3 hsViewX = normalize(vHsTriViewX);
+  vec3 hsViewY = normalize(vHsTriViewY);
+  vec3 hsViewZ = normalize(vHsTriViewZ);
+  vec3 hsDnx = (-hsSx * hsViewZ) * hsNx.x + hsViewY * hsNx.y;
+  vec3 hsDny = hsViewX * hsNy.x + (-hsSy * hsViewZ) * hsNy.y;
+  vec3 hsDnz = (hsSz * hsViewX) * hsNz.x + hsViewY * hsNz.y;
+  vec3 hsTriPerturb = hsTriW.x * hsDnx + hsTriW.y * hsDny + hsTriW.z * hsDnz;
+  hsTriPerturb -= nonPerturbedNormal * dot(hsTriPerturb, nonPerturbedNormal);
+  normal = normalize(nonPerturbedNormal + hsTriPerturb);
+#else
+  #include <normal_fragment_maps>
+#endif`
+      );
+    }
+
+    shader.fragmentShader = frag;
   };
 
   material.customProgramCacheKey = () =>
-    `hardscape-wet-pbr-v3-${cacheKeySuffix}-${wetRoughScale}-${minWetRough}-${wetDarken}`;
+    `hardscape-wet-pbr-v4-${cacheKeySuffix}-${wetRoughScale}-${minWetRough}-${wetDarken}-tri-${triScale}`;
   return material;
 }

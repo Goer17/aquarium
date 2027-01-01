@@ -61,19 +61,32 @@ function buildExactChamferedPrism(
     (p[0] * axV[0] + p[1] * axV[1] + p[2] * axV[2]) * uvScale + 0.5,
   ];
 
-  const pushQuad = (a: Vec3Tuple, b: Vec3Tuple, d: Vec3Tuple, e: Vec3Tuple) => {
-    // Compute local orthonormal tangent basis (axU, axV) in world-unit scale
+  const orthogonalizeAxes = (
+    a: Vec3Tuple,
+    b: Vec3Tuple,
+    ref: Vec3Tuple
+  ): [Vec3Tuple, Vec3Tuple] => {
     const ux = b[0] - a[0];
     const uy = b[1] - a[1];
     const uz = b[2] - a[2];
     const uLen = Math.hypot(ux, uy, uz) || 1;
     const axU: Vec3Tuple = [ux / uLen, uy / uLen, uz / uLen];
 
-    const vx = e[0] - a[0];
-    const vy = e[1] - a[1];
-    const vz = e[2] - a[2];
+    let vx = ref[0] - a[0];
+    let vy = ref[1] - a[1];
+    let vz = ref[2] - a[2];
+    // Gram-Schmidt orthogonalization eliminates affine UV shear on trapezoidal/corner bevels
+    const dotUV = vx * axU[0] + vy * axU[1] + vz * axU[2];
+    vx -= dotUV * axU[0];
+    vy -= dotUV * axU[1];
+    vz -= dotUV * axU[2];
     const vLen = Math.hypot(vx, vy, vz) || 1;
     const axV: Vec3Tuple = [vx / vLen, vy / vLen, vz / vLen];
+    return [axU, axV];
+  };
+
+  const pushQuad = (a: Vec3Tuple, b: Vec3Tuple, d: Vec3Tuple, e: Vec3Tuple) => {
+    const [axU, axV] = orthogonalizeAxes(a, b, e);
 
     const uvA = projectWorldUv(a, axU, axV);
     const uvB = projectWorldUv(b, axU, axV);
@@ -85,17 +98,7 @@ function buildExactChamferedPrism(
   };
 
   const pushTri = (a: Vec3Tuple, b: Vec3Tuple, d: Vec3Tuple) => {
-    const ux = b[0] - a[0];
-    const uy = b[1] - a[1];
-    const uz = b[2] - a[2];
-    const uLen = Math.hypot(ux, uy, uz) || 1;
-    const axU: Vec3Tuple = [ux / uLen, uy / uLen, uz / uLen];
-
-    const vx = d[0] - a[0];
-    const vy = d[1] - a[1];
-    const vz = d[2] - a[2];
-    const vLen = Math.hypot(vx, vy, vz) || 1;
-    const axV: Vec3Tuple = [vx / vLen, vy / vLen, vz / vLen];
+    const [axU, axV] = orthogonalizeAxes(a, b, d);
 
     positions.push(...a, ...b, ...d);
     uvs.push(

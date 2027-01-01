@@ -93,6 +93,8 @@ export class AquariumApp {
   private shadowDirty = true;
   private shadowActiveUntil = 1.5;
   private shadowFrameTick = 0;
+  private hardscapeModelsSettled = true;
+  private pendingShowcaseModelRefresh = false;
 
   private customBackdropDataUrl: string | null = null;
   private readonly customModelCache = new Map<string, SerializedCustomModelAsset>();
@@ -120,7 +122,7 @@ export class AquariumApp {
     const width = Math.max(1, container.clientWidth || window.innerWidth);
     const height = Math.max(1, container.clientHeight || window.innerHeight);
 
-    this.camera = new THREE.PerspectiveCamera(38, width / height, 0.04, 180);
+    this.camera = new THREE.PerspectiveCamera(38, width / height, 0.015, 160);
 
     // 2. High-DPI Physically-Based WebGLRenderer (with Adaptive 60 FPS DPR)
     this.renderer = new THREE.WebGLRenderer({
@@ -234,6 +236,36 @@ export class AquariumApp {
       if (modules.hardscape.group && !modules.hardscape.group.parent) {
         this.scene.add(modules.hardscape.group);
       }
+      if (modules.hardscape.whenReady) {
+        this.hardscapeModelsSettled = false;
+        void modules.hardscape.whenReady().then(() => {
+          this.hardscapeModelsSettled = true;
+          if (
+            this.pendingShowcaseModelRefresh &&
+            !this.undoManager.canUndo() &&
+            this.envModule &&
+            this.hardscapeModule &&
+            this.plantModule &&
+            this.faunaModule
+          ) {
+            this.pendingShowcaseModelRefresh = false;
+            buildShowcaseAquascape({
+              spec: this.getTankSpec(),
+              environment: this.envModule,
+              hardscape: this.hardscapeModule,
+              plants: this.plantModule,
+              fauna: this.faunaModule,
+            });
+            this.syncUIFauna();
+            this.pushRuntimeStats();
+          } else {
+            this.plantModule?.refreshHardscapeClearances?.();
+          }
+          this.markShadowDirty();
+        });
+      } else {
+        this.hardscapeModelsSettled = true;
+      }
     }
     if (modules.plants) {
       this.plantModule = modules.plants;
@@ -343,6 +375,7 @@ export class AquariumApp {
   public setTankPreset(id: TankPresetId, recordUndo = true): void {
     const prevId = this.currentSpec.id;
     if (prevId === id && this.tankModule?.getSpec().id === id) return;
+    this.pendingShowcaseModelRefresh = false;
 
     const applyTank = (targetId: TankPresetId) => {
       const nextSpec = TANK_PRESETS[targetId];
@@ -778,6 +811,7 @@ export class AquariumApp {
 
     this.customModelCache.clear();
     this.growthDays = 0;
+    this.pendingShowcaseModelRefresh = !this.hardscapeModelsSettled;
 
     buildShowcaseAquascape({
       spec: this.getTankSpec(),
@@ -821,6 +855,7 @@ export class AquariumApp {
   }
 
   public clearTank(): void {
+    this.pendingShowcaseModelRefresh = false;
     this.setTimeAcceleration(0);
     this.viewport.clearSelection();
     this.viewport.setActiveCatalogItem(null);
@@ -903,6 +938,10 @@ export class AquariumApp {
     }
 
     // 1. Pause growth & clear current interaction state
+    this.pendingShowcaseModelRefresh = false;
+    if (this.hardscapeModule.whenReady) {
+      await this.hardscapeModule.whenReady();
+    }
     this.setTimeAcceleration(0);
     this.viewport.clearSelection();
     this.viewport.setActiveCatalogItem(null);

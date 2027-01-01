@@ -313,40 +313,81 @@ class AnatomicalMeshBuilder {
   ): void {
     const rayCount = Math.min(roots.length, tips.length);
     if (rayCount < 2) return;
-    const norm = faceNormal.clone().normalize();
     const tmpPt = new THREE.Vector3();
     const tmpMid = new THREE.Vector3();
+    const cols = spanSegs + 1;
+
+    // 1) Precompute mid-surface grid S(r, s) and its exact integrated area-normal vector G so the
+    //    +1/+thick and -1/-thick airfoil faces form a guaranteed outward-oriented positive-volume 2-manifold!
+    const midGrid: THREE.Vector3[] = [];
+    const rayRidges: number[] = [];
+    const edgeEnvs: number[] = [];
+
+    for (let r = 0; r < rayCount; r++) {
+      const rayFrac = r / (rayCount - 1);
+      const root = roots[r];
+      const tip = tips[r];
+      if (mids && mids[r]) {
+        tmpMid.copy(mids[r]);
+      } else {
+        tmpMid.lerpVectors(root, tip, 0.52);
+        tmpMid.z += (root.z - tip.z) * 0.12;
+      }
+
+      const rayWave = Math.cos(rayFrac * Math.PI * rayCountVisual * 2);
+      const rayRidge = 0.5 + 0.5 * rayWave;
+      rayRidges.push(rayRidge);
+      edgeEnvs.push(rayCount >= 3 ? Math.sin(rayFrac * Math.PI) : 0.86);
+
+      for (let s = 0; s <= spanSegs; s++) {
+        const rawSpan = s / spanSegs;
+        const scallop = 1 - scallopDepth * (1 - rayRidge) * Math.pow(rawSpan, 2.2);
+        const spanFrac = rawSpan * scallop;
+        const pt = new THREE.Vector3();
+        quadBezierVec3(root, tmpMid, tip, spanFrac, pt);
+        midGrid.push(pt);
+      }
+    }
+
+    const areaNorm = new THREE.Vector3();
+    const e1 = new THREE.Vector3();
+    const e2 = new THREE.Vector3();
+    const cr = new THREE.Vector3();
+    for (let r = 0; r < rayCount - 1; r++) {
+      for (let s = 0; s < spanSegs; s++) {
+        const ia = r * cols + s;
+        const ib = ia + 1;
+        const ic = ia + cols;
+        const id = ic + 1;
+        e1.subVectors(midGrid[ib], midGrid[ia]);
+        e2.subVectors(midGrid[id], midGrid[ia]);
+        areaNorm.add(cr.crossVectors(e1, e2));
+        e1.subVectors(midGrid[id], midGrid[ia]);
+        e2.subVectors(midGrid[ic], midGrid[ia]);
+        areaNorm.add(cr.crossVectors(e1, e2));
+      }
+    }
+    const norm = areaNorm.lengthSq() > 1e-12 ? areaNorm.normalize() : faceNormal.clone().normalize();
+
+    let posStartIdx = 0;
+    let negStartIdx = 0;
 
     for (const side of [1, -1] as const) {
-      const sideNormal = norm.clone().multiplyScalar(side);
       const startIdx = this.positions.length / 3;
-      const cols = spanSegs + 1;
+      if (side === 1) posStartIdx = startIdx;
+      else negStartIdx = startIdx;
 
       for (let r = 0; r < rayCount; r++) {
         const rayFrac = r / (rayCount - 1);
-        const root = roots[r];
-        const tip = tips[r];
-        if (mids && mids[r]) {
-          tmpMid.copy(mids[r]);
-        } else {
-          tmpMid.lerpVectors(root, tip, 0.52);
-          tmpMid.z += (root.z - tip.z) * 0.12;
-        }
-
-        const rayWave = Math.cos(rayFrac * Math.PI * rayCountVisual * 2);
-        const rayRidge = 0.5 + 0.5 * rayWave;
-        const edgeEnv = Math.sin(Math.PI * (0.08 + 0.84 * rayFrac));
+        const rayRidge = rayRidges[r];
+        const edgeEnv = edgeEnvs[r];
+        const rayRelief = 0.58 + 0.72 * rayRidge;
 
         for (let s = 0; s <= spanSegs; s++) {
           const rawSpan = s / spanSegs;
-          const scallop = 1 - scallopDepth * (1 - rayRidge) * Math.pow(rawSpan, 2.2);
-          const spanFrac = rawSpan * scallop;
-
-          quadBezierVec3(root, tmpMid, tip, spanFrac, tmpPt);
-
-          const rayRelief = 0.58 + 0.72 * rayRidge;
-          const thick = rootHalfThick * (1 - 0.82 * rawSpan) * edgeEnv * rayRelief;
-          tmpPt.addScaledVector(norm, side * thick);
+          const spanTaper = Math.cos(rawSpan * Math.PI * 0.5);
+          const thick = rootHalfThick * spanTaper * edgeEnv * rayRelief;
+          tmpPt.copy(midGrid[r * cols + s]).addScaledVector(norm, side * thick);
 
           const u = uvHorizontal
             ? uvRect.u0 + rawSpan * (uvRect.u1 - uvRect.u0)
@@ -366,15 +407,65 @@ class AnatomicalMeshBuilder {
           const b = a + 1;
           const c = a + cols;
           const d = c + 1;
-          this.addTriChecked(a, b, d, sideNormal);
-          this.addTriChecked(a, d, c, sideNormal);
+          if (side === 1) {
+            this.indices.push(a, b, d, a, d, c);
+          } else {
+            this.indices.push(a, d, b, a, c, d);
+          }
+        }
+      }
+    }
+
+    // 2) Exact orientation-locked topological root cap (s = 0) & 2-ray side bevels -> 0 open edges, > 0 signed volume!
+    if (rayCount >= 3) {
+      for (let r = 0; r < rayCount - 1; r++) {
+        const p0 = posStartIdx + r * cols;
+        const p1 = posStartIdx + (r + 1) * cols;
+        const n0 = negStartIdx + r * cols;
+        const n1 = negStartIdx + (r + 1) * cols;
+        if (r === 0) {
+          this.indices.push(p0, p1, n1);
+        } else if (r === rayCount - 2) {
+          this.indices.push(p0, p1, n0);
+        } else {
+          this.indices.push(p0, p1, n1, p0, n1, n0);
+        }
+      }
+    } else {
+      const p00 = posStartIdx;
+      const p10 = posStartIdx + cols;
+      const n00 = negStartIdx;
+      const n10 = negStartIdx + cols;
+      this.indices.push(p00, p10, n10, p00, n10, n00);
+
+      for (let s = 0; s < spanSegs; s++) {
+        const ps0 = posStartIdx + s;
+        const ps1 = ps0 + 1;
+        const ns0 = negStartIdx + s;
+        const ns1 = ns0 + 1;
+        if (s === spanSegs - 1) {
+          this.indices.push(ps1, ps0, ns0);
+        } else {
+          this.indices.push(ps1, ps0, ns0, ps1, ns0, ns1);
+        }
+      }
+      for (let s = 0; s < spanSegs; s++) {
+        const ps0 = posStartIdx + cols + s;
+        const ps1 = ps0 + 1;
+        const ns0 = negStartIdx + cols + s;
+        const ns1 = ns0 + 1;
+        if (s === spanSegs - 1) {
+          this.indices.push(ps0, ps1, ns0);
+        } else {
+          this.indices.push(ps0, ps1, ns1, ps0, ns1, ns0);
         }
       }
     }
   }
 
   /**
-   * Builds a high-smoothness 3D protruding anatomical eye with orbital socket rim & convex glossy cornea.
+   * Builds a high-smoothness 3D protruding anatomical eye with orbital socket rim, convex glossy cornea,
+   * and closed posterior eyeball cap (zero hollow backface socket when viewed from behind!).
    */
   addEye(
     cx: number,
@@ -387,7 +478,7 @@ class AnatomicalMeshBuilder {
     upTilt = 0
   ): void {
     const rings = 4;
-    const segs = 10;
+    const segs = 8;
     const base = this.positions.length / 3;
     const uMid = (uvRect.u0 + uvRect.u1) * 0.5;
     const vMid = (uvRect.v0 + uvRect.v1) * 0.5;
@@ -431,11 +522,28 @@ class AnatomicalMeshBuilder {
         this.addTriChecked(a, d, c, outAxis);
       }
     }
+
+    // Seal posterior eyeball cup so stalked/protruding eyes are 100% solid from all 360° angles
+    const backDepth = radius * 0.36;
+    const backCenter = this.addVertex(
+      cx - outAxis.x * backDepth,
+      cy - outAxis.y * backDepth,
+      cz - outAxis.z * backDepth,
+      uMid,
+      vMid,
+      meta,
+      0.74
+    );
+    const backNorm = outAxis.clone().negate();
+    const lastRing = base + rings * stride;
+    for (let s = 0; s < segs; s++) {
+      this.addTriChecked(backCenter, lastRing + s, lastRing + s + 1, backNorm);
+    }
   }
 
   /**
    * Builds a multi-jointed 3D articulated tubular appendage using continuous Bishop parallel-transport
-   * frames so curved limbs, tentacles, barbels, and antennae never twist or pinch.
+   * frames (100% closed watertight at both proximal socket & outward-wound distal tip!).
    */
   addArticulatedLimb(
     joints: THREE.Vector3[],
@@ -451,6 +559,7 @@ class AnatomicalMeshBuilder {
     const base = this.positions.length / 3;
     const stride = radialSegs + 1;
     const tangent = new THREE.Vector3();
+    const firstTangent = new THREE.Vector3();
     const prevTangent = new THREE.Vector3();
     const normal = new THREE.Vector3();
     const binormal = new THREE.Vector3();
@@ -468,6 +577,7 @@ class AnatomicalMeshBuilder {
       tangent.normalize();
 
       if (i === 0) {
+        firstTangent.copy(tangent);
         const ref = Math.abs(tangent.y) < 0.85 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
         normal.crossVectors(ref, tangent).normalize();
         binormal.crossVectors(tangent, normal).normalize();
@@ -514,6 +624,23 @@ class AnatomicalMeshBuilder {
       }
     }
 
+    // Seal proximal root socket (i = 0) with outward -firstTangent normal
+    const basePt = joints[0].clone().addScaledVector(firstTangent, -radii[0] * 0.35);
+    const baseCenter = this.addVertex(
+      basePt.x,
+      basePt.y,
+      basePt.z,
+      uvRect.u0,
+      (uvRect.v0 + uvRect.v1) * 0.5,
+      metaFn(0, basePt),
+      0.92
+    );
+    const baseOut = firstTangent.clone().negate();
+    for (let j = 0; j < radialSegs; j++) {
+      this.addTriChecked(baseCenter, base + j, base + j + 1, baseOut);
+    }
+
+    // Seal distal tip (i = lastIdx) with verified outward +tangent normal (prevents inside-out hollow tube ends!)
     const lastIdx = joints.length - 1;
     const tipRing = base + lastIdx * stride;
     const tipPt = joints[lastIdx].clone().addScaledVector(tangent, radii[Math.min(lastIdx, radii.length - 1)] * 0.7);
@@ -527,7 +654,7 @@ class AnatomicalMeshBuilder {
       tipDarken
     );
     for (let j = 0; j < radialSegs; j++) {
-      this.indices.push(tipCenter, tipRing + j + 1, tipRing + j);
+      this.addTriChecked(tipCenter, tipRing + j, tipRing + j + 1, tangent);
     }
   }
 
@@ -1650,7 +1777,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
   const legClearance = L * 0.106;
   const zCaraFront = L * 0.35;
   const zTelsonBase = -L * 0.405;
-  const numStations = 22;
+  const numStations = 18;
   const stations: LoftStation[] = [];
 
   for (let i = 0; i <= numStations; i++) {
@@ -1780,9 +1907,8 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
     0.035
   );
 
-  // 4) Prominent Glossy Stalked Compound Eyes + Translucent Leaf Scaphocerites + Unbroken Sweeping Antennae!
+  // 4) Prominent Glossy Stalked Compound Eyes (drawn BEFORE all translucent scales/antennae/limbs for clean intra-mesh depth order!)
   for (const side of [1, -1] as const) {
-    // Perched outward-forward eyestalk emerging cleanly from the orbital notch right beside the rostrum
     const stalkBase = new THREE.Vector3(side * L * 0.018, frontSt.cy + L * 0.016, zCaraFront - L * 0.018);
     const eyeCenter = new THREE.Vector3(side * L * 0.052, frontSt.cy + L * 0.024, zCaraFront + L * 0.018);
     b.addArticulatedLimb(
@@ -1802,7 +1928,10 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
       { axial: 0.04, flex: 0, appendage: 0, mode: 2 },
       0.16
     );
+  }
 
+  // 4b) Translucent Leaf Scaphocerites, 3rd Maxillipeds & Unbroken Sweeping Antennae!
+  for (const side of [1, -1] as const) {
     // Broad translucent oval-lanceolate Antennal Scale (Scaphocerite) projecting forward beneath eye
     b.addSculptedFin(
       [
@@ -1876,7 +2005,7 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
       (jf) => ({ axial: 0.04, flex: jf * L * 0.12, appendage: side * 0.28, mode: 3 })
     );
 
-    // Continuous 7-Point Unbroken Graceful Backward-Sweeping Whip Antennae (~1.15x to 1.4x L)!
+    // Continuous 6-Point Unbroken Graceful Backward-Sweeping Whip Antennae (~1.15x to 1.4x L)!
     // Arches high and airy above the dorsal carapace (just like `ref_dwarf_shrimp_anatomy`) so it never cuts across the cheek!
     const whipPts: THREE.Vector3[] = [];
     const whipRad: number[] = [];
@@ -1884,8 +2013,8 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
     const pCtrl = new THREE.Vector3(side * L * 0.21 * antScale, orbitalSt.cy + L * 0.25 * antScale, zCaraFront - L * 0.04);
     const pEnd = new THREE.Vector3(side * L * 0.18 * antScale, orbitalSt.cy + L * 0.125, -L * 0.58 * antScale);
     const tmpW = new THREE.Vector3();
-    for (let k = 0; k < 7; k++) {
-      const tf = k / 6;
+    for (let k = 0; k < 6; k++) {
+      const tf = k / 5;
       quadBezierVec3(pStart, pCtrl, pEnd, tf, tmpW);
       whipPts.push(tmpW.clone());
       whipRad.push(THREE.MathUtils.lerp(L * 0.0052, L * 0.0025, Math.pow(tf, 0.85)));
@@ -2330,16 +2459,16 @@ function buildDwarfCrayfishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferG
     mode: 2,
   }));
 
-  // Broad 5-blade Sculpted Lobster Tail Fan
+  // Broad 5-blade Symmetric Sculpted Lobster Tail Fan (zero root twist, closed positive-volume blades!)
   const tail = stations[stations.length - 1];
   for (let blade = -2; blade <= 2; blade++) {
     const roots = [
-      new THREE.Vector3(blade * L * 0.014, tail.cy, tail.z),
-      new THREE.Vector3(blade * L * 0.024, tail.cy, tail.z - L * 0.01),
+      new THREE.Vector3((blade - 0.24) * L * 0.018, tail.cy, tail.z),
+      new THREE.Vector3((blade + 0.24) * L * 0.018, tail.cy, tail.z - L * 0.006),
     ];
     const tips = [
-      new THREE.Vector3(blade * L * 0.056, tail.cy - L * 0.02, tail.z - L * 0.14),
-      new THREE.Vector3((blade + 0.48) * L * 0.056, tail.cy - L * 0.022, tail.z - L * 0.132),
+      new THREE.Vector3((blade - 0.34) * L * 0.052, tail.cy - L * 0.02, tail.z - L * 0.14),
+      new THREE.Vector3((blade + 0.34) * L * 0.052, tail.cy - L * 0.022, tail.z - L * 0.136),
     ];
     b.addSculptedFin(
       roots,
@@ -3208,7 +3337,8 @@ export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
   if (usesRgbaAlpha) {
     material.transparent = true;
     material.depthWrite = true;
-    material.alphaTest = 0.03;
+    // Reject < 15% mipmap border fringes while preserving >= 22% gossamer fins, pleopods, Glassfish & Red Rili crystal abdomen!
+    material.alphaTest = 0.15;
   }
 
   if (tex.emissiveMap) {
