@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { formatCoreMessage } from '../ui/i18n';
 import {
   TANK_PRESETS,
   type AppMode,
@@ -17,9 +18,21 @@ import {
   type SerializedHardscapeItem,
   type SerializedPlantItem,
   type SerializedVec3,
+  type ShowcasePresetId,
   type SubstrateTypeId,
   type TankPresetId,
 } from '../types/aquarium';
+
+const VALID_SHOWCASE_PRESETS: ReadonlySet<ShowcasePresetId> = new Set([
+  'nature_valley',
+  'iwagumi_peaks',
+  'dragon_canyon',
+  'volcanic_arch',
+  'bonsai_forest',
+  'amazon_biotope',
+  'dutch_garden',
+  'nano_zen_cube',
+]);
 
 const VALID_SUBSTRATES: ReadonlySet<SubstrateTypeId> = new Set([
   'aqua_soil',
@@ -127,6 +140,7 @@ export interface SerializeSceneParams {
   cameraTarget: THREE.Vector3;
   customBackdropDataUrl: string | null;
   customModelCache: ReadonlyMap<string, SerializedCustomModelAsset>;
+  activeShowcasePresetId?: ShowcasePresetId | null;
 }
 
 export function serializeAquascapeScene(params: SerializeSceneParams): AquascapeSaveData {
@@ -226,6 +240,9 @@ export function serializeAquascapeScene(params: SerializeSceneParams): Aquascape
       cameraPosition: vec3ToTuple(params.cameraPosition),
       cameraTarget: vec3ToTuple(params.cameraTarget),
     },
+    ...(params.activeShowcasePresetId !== undefined
+      ? { activeShowcasePresetId: params.activeShowcasePresetId }
+      : {}),
   };
 }
 
@@ -246,37 +263,30 @@ export function parseAndValidateAquascapeJson(
   jsonText: string,
   lang: LanguageId = 'en'
 ): AquascapeSaveData {
-  const en = lang === 'en';
   let raw: unknown;
   try {
     raw = JSON.parse(jsonText);
   } catch {
-    throw new Error(en ? 'Invalid JSON file format' : '存档文件不是有效的 JSON 格式');
+    throw new Error(formatCoreMessage(lang, 'errInvalidJson'));
   }
 
   if (!raw || typeof raw !== 'object') {
-    throw new Error(en ? 'Save file is empty or invalid' : '存档文件内容为空或结构无效');
+    throw new Error(formatCoreMessage(lang, 'errSaveEmpty'));
   }
 
   const obj = raw as Record<string, unknown>;
   if (obj.format !== 'fish-tank-aquascape') {
-    throw new Error(
-      en
-        ? 'Unrecognized save format (expected fish-tank-aquascape)'
-        : '文件标识不匹配（需要 fish-tank-aquascape 鱼缸造景存档）'
-    );
+    throw new Error(formatCoreMessage(lang, 'errBadFormat'));
   }
 
   const tankObj = obj.tank as Record<string, unknown> | undefined;
   if (!tankObj || typeof tankObj !== 'object') {
-    throw new Error(en ? 'Missing tank configuration (tank)' : '存档缺少鱼缸规格配置 (tank)');
+    throw new Error(formatCoreMessage(lang, 'errMissingTank'));
   }
   const presetId = String(tankObj.presetId) as TankPresetId;
   if (!(presetId in TANK_PRESETS)) {
     throw new Error(
-      en
-        ? `Unsupported tank preset: ${String(tankObj.presetId)}`
-        : `不支持的鱼缸规格: ${String(tankObj.presetId)}`
+      formatCoreMessage(lang, 'errUnsupportedTank', { preset: String(tankObj.presetId) })
     );
   }
   const backdropMode = VALID_BACKDROPS.has(tankObj.backdropMode as BackdropMode)
@@ -293,37 +303,35 @@ export function parseAndValidateAquascapeJson(
   for (let i = 0; i < rawSnap.length; i++) {
     const n = Number(rawSnap[i]);
     if (!Number.isFinite(n)) {
-      throw new Error(
-        en ? 'Invalid heightfield value in substrate data' : '存档底床高度场数据包含非法数值'
-      );
+      throw new Error(formatCoreMessage(lang, 'errInvalidHeightfield'));
     }
     heightSnapshot.push(n);
   }
 
   if (!Array.isArray(obj.hardscape)) {
-    throw new Error(en ? 'Missing hardscape array' : '存档缺少硬景列表 (hardscape)');
+    throw new Error(formatCoreMessage(lang, 'errMissingHardscape'));
   }
   const plantsWrap = obj.plants as Record<string, unknown> | undefined;
   if (!plantsWrap || !Array.isArray(plantsWrap.items)) {
-    throw new Error(en ? 'Missing plants array (plants.items)' : '存档缺少水草列表 (plants.items)');
+    throw new Error(formatCoreMessage(lang, 'errMissingPlants'));
   }
   if (!Array.isArray(obj.fauna)) {
-    throw new Error(en ? 'Missing fauna array' : '存档缺少水生生物列表 (fauna)');
+    throw new Error(formatCoreMessage(lang, 'errMissingFauna'));
   }
 
   for (const h of obj.hardscape as Array<Record<string, unknown>>) {
     if (!h || typeof h.assetId !== 'string' || !isVec3Tuple(h.position)) {
-      throw new Error(en ? 'Corrupted hardscape entry in save file' : '存档中存在损坏的硬景条目');
+      throw new Error(formatCoreMessage(lang, 'errCorruptHardscape'));
     }
   }
   for (const p of plantsWrap.items as Array<Record<string, unknown>>) {
     if (!p || typeof p.speciesId !== 'string' || !isVec3Tuple(p.position)) {
-      throw new Error(en ? 'Corrupted plant entry in save file' : '存档中存在损坏的水草条目');
+      throw new Error(formatCoreMessage(lang, 'errCorruptPlant'));
     }
   }
   for (const f of obj.fauna as Array<Record<string, unknown>>) {
     if (!f || typeof f.speciesId !== 'string' || !isVec3Tuple(f.position)) {
-      throw new Error(en ? 'Corrupted fauna entry in save file' : '存档中存在损坏的生物条目');
+      throw new Error(formatCoreMessage(lang, 'errCorruptFauna'));
     }
   }
 
@@ -394,6 +402,11 @@ export function parseAndValidateAquascapeJson(
         ? viewObj.cameraTarget
         : [0, 1.76, 0],
     },
+    activeShowcasePresetId: VALID_SHOWCASE_PRESETS.has(
+      obj.activeShowcasePresetId as ShowcasePresetId
+    )
+      ? (obj.activeShowcasePresetId as ShowcasePresetId)
+      : null,
   };
 }
 
@@ -406,10 +419,8 @@ export function formatExportFilename(
   const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(
     now.getHours()
   )}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-  if (lang === 'en') {
-    return `aquascape-save-${presetId}cm-${stamp}.aquascape.json`;
-  }
-  return `生态鱼缸存档-${presetId}缸-${stamp}.aquascape.json`;
+  const prefix = formatCoreMessage(lang, 'saveFilePrefix');
+  return `${prefix}-${presetId}cm-${stamp}.aquascape.json`;
 }
 
 export function triggerAquascapeDownload(

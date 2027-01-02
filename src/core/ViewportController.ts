@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { formatCoreMessage } from '../ui/i18n';
 import type {
   AppMode,
   CatalogItem,
@@ -550,8 +551,7 @@ export class ViewportController {
     ui?.setAppMode?.('view');
 
     if (hadActive && showToastIfActive) {
-      const en = this.deps.getLanguage() === 'en';
-      ui?.showToast?.(en ? 'Action cancelled' : '已取消操作', 'info');
+      ui?.showToast?.(formatCoreMessage(this.deps.getLanguage(), 'actionCancelled'), 'info');
     }
 
     this.deps.onStateChanged();
@@ -672,7 +672,7 @@ export class ViewportController {
 
   public refreshSelectionLabel(): void {
     if (!this.selection) return;
-    const en = this.deps.getLanguage() === 'en';
+    const lang = this.deps.getLanguage();
     if (this.selection.kind === 'hardscape') {
       const hItem = this.findHardscapeByUid(this.selection.uid);
       if (hItem) {
@@ -687,7 +687,7 @@ export class ViewportController {
         this.selection.label = this.deps.resolveCatalogLabel(
           'plant',
           pItem.speciesId,
-          pDef?.name ?? (en ? 'Plant' : '水草')
+          pDef?.name ?? formatCoreMessage(lang, 'plantFallback')
         );
       }
     }
@@ -1326,20 +1326,18 @@ export class ViewportController {
 
       // If user clicked a plant first, select it as the epiphyte to glue
       if (nearPlant && (!hit || hit.surface !== 'hardscape')) {
-        const en = this.deps.getLanguage() === 'en';
+        const lang = this.deps.getLanguage();
         const def = this.findPlantDef(nearPlant.speciesId);
         const plantLabel = this.deps.resolveCatalogLabel(
           'plant',
           nearPlant.speciesId,
-          def?.name ?? (en ? 'Plant' : '水草')
+          def?.name ?? formatCoreMessage(lang, 'plantFallback')
         );
         this.selectEntity('plant', nearPlant.uid, plantLabel);
         this.deps
           .getUI()
           ?.showToast?.(
-            en
-              ? `Aquascape Glue ready: click a rock or driftwood surface to attach "${plantLabel}"`
-              : `已蘸取造景胶：点击目标石头或沉木表面即可粘合「${plantLabel}」`,
+            formatCoreMessage(lang, 'glueReadyPlant', { name: plantLabel }),
             'info'
           );
         return;
@@ -1351,13 +1349,10 @@ export class ViewportController {
           return;
         }
         // Helpful prompt if no plant/small rock was chosen yet
-        const en = this.deps.getLanguage() === 'en';
         this.deps
           .getUI()
           ?.showToast?.(
-            en
-              ? 'Select an epiphyte (Moss / Anubias / Buce) in the Plants tab, or click a plant first to glue onto hardscape'
-              : '请在右侧【水草】栏选择莫斯/水榕/辣椒榕，或先点选一株水草再粘合到硬景表面',
+            formatCoreMessage(this.deps.getLanguage(), 'gluePickHint'),
             'info'
           );
         return;
@@ -1372,12 +1367,12 @@ export class ViewportController {
     const pickedPlant = this.pickNearestPlantAlongRay(surfaceDist);
 
     if (pickedPlant) {
-      const en = this.deps.getLanguage() === 'en';
+      const lang = this.deps.getLanguage();
       const pDef = this.findPlantDef(pickedPlant.speciesId);
       const plantLabel = this.deps.resolveCatalogLabel(
         'plant',
         pickedPlant.speciesId,
-        pDef?.name ?? (en ? 'Plant' : '水草')
+        pDef?.name ?? formatCoreMessage(lang, 'plantFallback')
       );
       this.selectEntity('plant', pickedPlant.uid, plantLabel);
       if (this.toolMode === 'delete') {
@@ -1929,7 +1924,7 @@ export class ViewportController {
       },
     });
 
-    const en = this.deps.getLanguage() === 'en';
+    const lang = this.deps.getLanguage();
     const placedLabel = this.deps.resolveCatalogLabel('hardscape', placed.assetId, placed.name);
     // Only auto-select with gizmo if an active transform tool (select/move/rotate/scale) is open
     if (
@@ -1945,9 +1940,7 @@ export class ViewportController {
       this.deps
         .getUI()
         ?.showToast?.(
-          en
-            ? `Bonded "${placedLabel}" onto hardscape surface`
-            : `造景胶已将「${placedLabel}」牢固粘合至硬景表面`,
+          formatCoreMessage(lang, 'bondedToHardscape', { name: placedLabel }),
           'success'
         );
     }
@@ -2037,18 +2030,16 @@ export class ViewportController {
     // Epiphyte glued onto rock or driftwood!
     if (hit.surface === 'hardscape' && hit.hardscapeUid) {
       if (!canGluePlant && this.toolMode !== 'glue') {
-        const en = this.deps.getLanguage() === 'en';
+        const lang = this.deps.getLanguage();
         const spLabel = this.deps.resolveCatalogLabel(
           'plant',
           speciesId,
-          species?.name ?? (en ? 'This plant' : '该水草')
+          species?.name ?? formatCoreMessage(lang, 'thisPlantFallback')
         );
         this.deps
           .getUI()
           ?.showToast?.(
-            en
-              ? `"${spLabel}" is a substrate-rooted plant — plant on soil/sand, or pick an epiphyte to glue onto hardscape`
-              : `「${spLabel}」属于底床扎根水草，请种植在底砂上（或选择莫斯/水榕/辣椒榕粘附硬景）`,
+            formatCoreMessage(lang, 'rootedPlantOnly', { name: spLabel }),
             'warn'
           );
         return;
@@ -2265,15 +2256,13 @@ export class ViewportController {
       });
       if (glued) {
         currentUid = glued.uid;
-        const en = this.deps.getLanguage() === 'en';
+        const lang = this.deps.getLanguage();
         this.spawnGlueBondPulse(hit.point, hit.normal);
         this.selectEntity('plant', currentUid, this.selection.label);
         this.deps
           .getUI()
           ?.showToast?.(
-            en
-              ? `Glued "${this.selection.label}" onto hardscape surface`
-              : `造景胶已将「${this.selection.label}」粘合固定至硬景表面`,
+            formatCoreMessage(lang, 'gluedOntoHardscape', { name: this.selection.label }),
             'success'
           );
 
@@ -2322,7 +2311,7 @@ export class ViewportController {
         position: newPos,
         glueAnchor,
       });
-      const en = this.deps.getLanguage() === 'en';
+      const lang = this.deps.getLanguage();
       const itemLabel = item.isCustomModel
         ? item.name
         : this.deps.resolveCatalogLabel('hardscape', item.assetId, item.name);
@@ -2332,9 +2321,7 @@ export class ViewportController {
       this.deps
         .getUI()
         ?.showToast?.(
-          en
-            ? `Bonded "${itemLabel}" onto parent hardscape`
-            : `造景胶已将「${itemLabel}」粘合固定至母石/沉木`,
+          formatCoreMessage(lang, 'bondedToParent', { name: itemLabel }),
           'success'
         );
 
@@ -2362,15 +2349,12 @@ export class ViewportController {
 
     // Auto-fill water if user drops fish into dry tank so creatures swim safely!
     if (env && !env.getWaterState().filled) {
-      const en = this.deps.getLanguage() === 'en';
       env.setWaterFilled(true);
       this.deps.getUI()?.setWaterFilled?.(true);
       this.deps
         .getUI()
         ?.showToast?.(
-          en
-            ? 'Water fill started automatically for aquatic creatures'
-            : '已自动开启注水以供水生生物游弋',
+          formatCoreMessage(this.deps.getLanguage(), 'autoFillForCreatures'),
           'info'
         );
     }
@@ -2607,13 +2591,10 @@ export class ViewportController {
 
     if (this.scissorsStrokeRecords.size === 0) {
       if (this.scissorsTouchedForegroundOnly) {
-        const en = this.deps.getLanguage() === 'en';
         this.deps
           .getUI()
           ?.showToast?.(
-            en
-              ? 'Aquascape Scissors trim midground & background plants'
-              : '水草剪刀仅修剪中景草与后景草高度',
+            formatCoreMessage(this.deps.getLanguage(), 'scissorsScopeHint'),
             'info'
           );
       }
@@ -2631,11 +2612,9 @@ export class ViewportController {
     this.scissorsStrokeRecords.clear();
     this.scissorsTouchedForegroundOnly = false;
 
-    const en = this.deps.getLanguage() === 'en';
+    const lang = this.deps.getLanguage();
     this.deps.undoManager.push({
-      label: en
-        ? `Trimmed ${records.length} plants`
-        : `修剪水草 ×${records.length}`,
+      label: formatCoreMessage(lang, 'trimmedPlants', { count: records.length }),
       undo: () => {
         for (const r of records) {
           plants.trimPlant?.(r.uid, r.prevRatio);

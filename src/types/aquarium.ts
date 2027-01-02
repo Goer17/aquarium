@@ -10,6 +10,16 @@ import type * as THREE from 'three';
  */
 export const CM_PER_WORLD_UNIT = 10;
 
+export type ShowcasePresetId =
+  | 'nature_valley'
+  | 'iwagumi_peaks'
+  | 'dragon_canyon'
+  | 'volcanic_arch'
+  | 'bonsai_forest'
+  | 'amazon_biotope'
+  | 'dutch_garden'
+  | 'nano_zen_cube';
+
 export type TankPresetId = '15' | '30' | '80' | '100' | '160';
 
 export interface TankSpec {
@@ -103,7 +113,7 @@ export const TANK_PRESET_LIST: TankSpec[] = [
 
 export type BackdropMode = 'transparent' | 'black' | 'custom';
 
-export type LanguageId = 'zh' | 'en';
+export type LanguageId = 'en' | 'zh' | 'zh-TW' | 'ja' | 'ko' | 'es' | 'de' | 'fr';
 
 export type AppMode = 'scape' | 'view';
 
@@ -509,6 +519,8 @@ export interface AquascapeSaveData {
     cameraPosition: SerializedVec3;
     cameraTarget: SerializedVec3;
   };
+  /** Currently active showcase preset (optional, preserved across auto-save reloads) */
+  activeShowcasePresetId?: ShowcasePresetId | null;
 }
 
 export interface AquariumContext {
@@ -695,13 +707,14 @@ export interface IFaunaModule {
 
 export interface IUIModule {
   getLanguage?(): LanguageId;
-  setLanguage?(lang: LanguageId): void;
+  setLanguage?(lang: LanguageId, options?: { persist?: boolean }): void;
   getOccupiedRightPx?(): number;
   getOccupiedBottomPx?(): number;
   syncStats?(stats: AppRuntimeStats): void;
   setAppMode?(mode: AppMode): void;
   setToolMode?(tool: ToolMode): void;
   setActiveCatalogItem?(item: CatalogItem | null): void;
+  setActiveShowcasePreset?(id: ShowcasePresetId | null): void;
   setTankPreset?(id: TankPresetId): void;
   setWaterFilled?(filled: boolean, ratio?: number): void;
   setTimeAcceleration?(speed: number): void;

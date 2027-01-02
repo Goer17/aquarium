@@ -9,8 +9,10 @@ import type {
   IPlantModule,
   PlacedHardscape,
   PlantSpeciesDef,
+  ShowcasePresetId,
   TankSpec,
 } from '../types/aquarium';
+import { buildCustomShowcasePreset } from './ShowcasePresets';
 
 export interface ShowcaseDeps {
   spec: TankSpec;
@@ -277,7 +279,14 @@ function sampleSurfaceGlueSpot(
  * 5) Filled shimmering water + caustics + WRGB main light + warm accent spotlight
  * 6) Living schooling Cardinal Tetras, Zebra Danios, Tiger Barbs, Red/Black Shrimp, Chili Crab & Snails
  */
-export function buildShowcaseAquascape(deps: ShowcaseDeps): void {
+export function buildShowcaseAquascape(
+  deps: ShowcaseDeps,
+  presetId: ShowcasePresetId = 'nature_valley'
+): void {
+  if (presetId !== 'nature_valley') {
+    buildCustomShowcasePreset(presetId, deps);
+    return;
+  }
   const { spec, environment, hardscape, plants, fauna } = deps;
   const W = spec.width;
   const H = spec.height;

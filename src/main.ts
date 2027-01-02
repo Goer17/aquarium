@@ -6,7 +6,15 @@ import { HardscapeManager } from './hardscape';
 import { PlantManager } from './plants';
 import { TankManager } from './tank';
 import { DEFAULT_TANK_PRESET_ID, type IHardscapeModule } from './types/aquarium';
-import { getInitialStoredLanguage, resolveLocalizedItemName, UIManager } from './ui';
+import {
+  detectLanguageByGeoIP,
+  getLanguageMeta,
+  getUIStrings,
+  hasManualLanguagePreference,
+  resolveInitialLanguage,
+  resolveLocalizedItemName,
+  UIManager,
+} from './ui';
 
 function bootstrap(): void {
   const canvasContainer = document.getElementById('canvas-container');
@@ -40,10 +48,13 @@ function bootstrap(): void {
     })
   );
 
-  // 3. Studio UI with 34 Hardscape, 55 Plants, 69 Fauna, Bilingual i18n & Full Controls
+  // 3. Studio UI with 34 Hardscape, 55 Plants, 69 Fauna, 8-Language i18n & Location Auto-Detect
+  const initialLanguage = resolveInitialLanguage('en');
+  document.documentElement.lang = getLanguageMeta(initialLanguage).htmlLang;
+
   const ui = new UIManager({
     container: uiRoot,
-    initialLanguage: getInitialStoredLanguage('en'),
+    initialLanguage,
     hardscapeCatalog,
     plantCatalog,
     faunaCatalog,
@@ -58,8 +69,8 @@ function bootstrap(): void {
       flowStrength: environment.getWaterState().flowStrength ?? 1.0,
     },
 
-    // System Language (中文 / English) & Responsive Desktop Right-Drawer / Mobile Bottom-Sheet Camera Shift
-    onLanguageChange: (lang) => app.setLanguage(lang, false),
+    // Multi-Language (8 Languages + Auto Location) & Responsive Camera Shift
+    onLanguageChange: (lang) => app.setLanguage(lang, false, false),
     onDrawerLayoutChange: (_isOpen, occupiedRightPx, occupiedBottomPx) =>
       app.setViewportInsets(occupiedRightPx, occupiedBottomPx ?? 0),
     onCancelAllOperations: () => {
@@ -77,7 +88,7 @@ function bootstrap(): void {
     },
     onTimeAccelerationChange: (speed) => app.setTimeAcceleration(speed),
     onCameraPresetChange: (preset) => app.setCameraPreset(preset),
-    onLoadShowcase: () => app.loadShowcaseAquascape(),
+    onLoadShowcase: (presetId) => app.loadShowcaseAquascape(presetId),
     onResetTank: () => app.clearTank(),
     onExportScene: () => {
       app.exportAquascapeToFile();
@@ -152,7 +163,24 @@ function bootstrap(): void {
         new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
       ])
     : Promise.resolve();
-  void ready.then(() => app.loadShowcaseAquascape());
+  void ready.then(async () => {
+    const restored = await app.restoreAutoSavedScene();
+    if (!restored) {
+      app.loadShowcaseAquascape('nature_valley', { silent: true, skipAutoSave: true });
+    }
+    app.enableAutoSave();
+  });
+
+  // Non-blocking async IP geolocation refinement (skipped if manual pref or URL override exists)
+  void detectLanguageByGeoIP().then((detected) => {
+    if (!detected || hasManualLanguagePreference()) return;
+    const prevLang = app.getLanguage();
+    app.setLanguage(detected.lang, true, false);
+    if (detected.lang !== prevLang) {
+      const meta = getLanguageMeta(detected.lang);
+      ui.showToast?.(getUIStrings(detected.lang).toastLangAutoDetected(meta.nativeName), 'info');
+    }
+  });
 
   // Expose app handle on window for diagnostics & QA verification
   (window as unknown as { __AQUARIUM_APP__?: AquariumApp }).__AQUARIUM_APP__ = app;

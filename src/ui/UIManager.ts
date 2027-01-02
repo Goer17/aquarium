@@ -27,21 +27,36 @@ import {
   type TankSpec,
   type ToolMode,
 } from '../types/aquarium';
+import {
+  SHOWCASE_MODAL_TEXT,
+  SHOWCASE_PRESETS,
+  getShowcasePresetText,
+  type ShowcasePresetId,
+} from '../core/ShowcasePresets';
 import { UI_ICONS } from './Icons';
 import {
   FAUNA_NAME_EN,
   HARDSCAPE_DESC_EN,
   HARDSCAPE_SUBCATEGORY_EN,
   PLANT_NAME_EN,
-  UI_STRINGS,
+  SUPPORTED_LANGUAGES,
+  clearManualLanguage,
+  detectLanguageByGeoIP,
   getFaunaDisplay,
   getHardscapeDisplay,
   getInitialStoredLanguage,
+  getLanguageMeta,
+  getLastDetectedRegion,
+  getLocalePack,
   getPlantDisplay,
   getSubstrateDisplay,
   getTankPresetDisplay,
+  getUIStrings,
+  hasManualLanguagePreference,
   localizeSpotlightName,
+  normalizeLanguageId,
   persistLanguage,
+  resolveInitialLanguage,
   resolveLocalizedItemName,
   type LanguageId,
 } from './i18n';
@@ -106,7 +121,7 @@ export interface UICallbacks {
   onToggleWater?: (targetFilled?: boolean) => void;
   onTimeAccelerationChange?: (speedMultiplier: number) => void;
   onCameraPresetChange?: (preset: CameraPreset) => void;
-  onLoadShowcase?: () => void;
+  onLoadShowcase?: (presetId?: ShowcasePresetId) => void;
   onResetTank?: () => void;
   onImmersiveChange?: (immersive: boolean) => void;
 
@@ -270,7 +285,9 @@ export class UIManager implements IUIModule {
   private activeTab: RightDrawerTabId = 'hardscape';
   private drawerCollapsed = false;
   private immersive = false;
-  private openPopover: 'camera' | 'growth' | 'scene' | null = null;
+  private openPopover: 'camera' | 'growth' | 'scene' | 'language' | null = null;
+  private showcaseModalOpen = false;
+  private activeShowcasePresetId: ShowcasePresetId | null = 'nature_valley';
   private lightAdvOpen = false;
   private faunaPopExpanded = false;
 
@@ -343,7 +360,9 @@ export class UIManager implements IUIModule {
 
   // Persistent DOM references
   private islandLeftEl!: HTMLElement;
+  private topRightBarEl!: HTMLElement;
   private islandRightEl!: HTMLElement;
+  private langIslandEl!: HTMLElement;
   private bottomClusterEl!: HTMLElement;
   private subbarSlotEl!: HTMLElement;
   private bottomDockEl!: HTMLElement;
@@ -353,6 +372,7 @@ export class UIManager implements IUIModule {
   private drawerBodyEl!: HTMLElement;
   private drawerFooterEl!: HTMLElement;
   private immersiveRestoreEl!: HTMLElement;
+  private showcaseModalEl!: HTMLElement;
   private toastStackEl!: HTMLElement;
 
   // Hidden file inputs
@@ -376,8 +396,8 @@ export class UIManager implements IUIModule {
     }
 
     this.cb = { ...options, ...(options.callbacks ?? {}) };
-    this.lang = options.initialLanguage ?? getInitialStoredLanguage('en');
-    this.applyDocumentLanguage();
+    this.lang = normalizeLanguageId(options.initialLanguage) ?? getInitialStoredLanguage('en');
+    this.applyDocumentLanguage(false);
 
     this.tankPresets = options.tankPresets?.length ? options.tankPresets : TANK_PRESET_LIST;
     this.substrates = options.substrates?.length ? options.substrates : SUBSTRATE_DEFS;
@@ -429,16 +449,16 @@ export class UIManager implements IUIModule {
 
     this.boundKeyHandler = (e: KeyboardEvent) => this.handleGlobalKeyDown(e);
     this.boundOutsidePointerHandler = (e: PointerEvent) => {
-      if (this.openPopover && !this.islandRightEl.contains(e.target as Node)) {
+      if (this.openPopover && !this.topRightBarEl.contains(e.target as Node)) {
         this.openPopover = null;
-        this.renderRightIsland();
+        this.renderTopRightControls();
       }
     };
     this.boundContextMenuHandler = (e: MouseEvent) => {
       if (this.openPopover) {
         e.preventDefault();
         this.openPopover = null;
-        this.renderRightIsland();
+        this.renderTopRightControls();
       }
     };
     this.boundResizeHandler = () => {
@@ -454,13 +474,15 @@ export class UIManager implements IUIModule {
   }
 
   private get t() {
-    return UI_STRINGS[this.lang];
+    return getUIStrings(this.lang);
   }
 
-  private applyDocumentLanguage(): void {
-    persistLanguage(this.lang);
+  private applyDocumentLanguage(persist = false): void {
+    if (persist) {
+      persistLanguage(this.lang);
+    }
     if (typeof document !== 'undefined') {
-      document.documentElement.lang = this.lang === 'en' ? 'en' : 'zh-CN';
+      document.documentElement.lang = getLanguageMeta(this.lang).htmlLang;
       document.title = this.t.docTitle;
     }
   }
@@ -513,7 +535,7 @@ export class UIManager implements IUIModule {
     const hadPopover = Boolean(this.openPopover);
     if (this.openPopover) {
       this.openPopover = null;
-      this.renderRightIsland();
+      this.renderTopRightControls();
     }
 
     if (this.cb.onCancelAllOperations) {
@@ -622,14 +644,23 @@ export class UIManager implements IUIModule {
       this.gltfFileInput.value = '';
     });
 
-    // 1. Two Minimalist Top Floating Islands
+    // 1. Minimalist Top Floating Islands + Standalone Top-Right Language Switcher
     this.islandLeftEl = document.createElement('header');
     this.islandLeftEl.className = 'aq-island-left aq-interactive';
     this.isolatePanelEvents(this.islandLeftEl);
 
+    this.topRightBarEl = document.createElement('div');
+    this.topRightBarEl.className = 'aq-top-right-bar';
+
     this.islandRightEl = document.createElement('div');
     this.islandRightEl.className = 'aq-island-right aq-interactive';
     this.isolatePanelEvents(this.islandRightEl);
+
+    this.langIslandEl = document.createElement('div');
+    this.langIslandEl.className = 'aq-lang-island aq-interactive';
+    this.isolatePanelEvents(this.langIslandEl);
+
+    this.topRightBarEl.append(this.islandRightEl, this.langIslandEl);
 
     // 2. Bottom Editing Cluster
     this.bottomClusterEl = document.createElement('div');
@@ -678,7 +709,24 @@ export class UIManager implements IUIModule {
     this.isolatePanelEvents(this.immersiveRestoreEl);
     this.renderImmersiveRestoreBtn();
 
-    // 5. Toast Stack
+    // 5. 8-Preset Showcase Aquascape Gallery Modal Overlay
+    this.showcaseModalEl = document.createElement('div');
+    this.showcaseModalEl.className = 'aq-modal-backdrop aq-interactive aq-hidden';
+    this.showcaseModalEl.setAttribute('role', 'dialog');
+    this.showcaseModalEl.setAttribute('aria-modal', 'true');
+    this.isolatePanelEvents(this.showcaseModalEl);
+    this.showcaseModalEl.addEventListener('click', (e: MouseEvent) => {
+      if (e.target === this.showcaseModalEl) {
+        this.closeShowcaseModal();
+      }
+    });
+    this.showcaseModalEl.addEventListener('contextmenu', (e: MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.closeShowcaseModal();
+    });
+
+    // 6. Toast Stack
     this.toastStackEl = document.createElement('div');
     this.toastStackEl.className = 'aq-toast-stack';
 
@@ -687,10 +735,11 @@ export class UIManager implements IUIModule {
       this.gltfFileInput,
       this.sceneFileInput,
       this.islandLeftEl,
-      this.islandRightEl,
+      this.topRightBarEl,
       this.bottomClusterEl,
       this.rightDrawerEl,
       this.immersiveRestoreEl,
+      this.showcaseModalEl,
       this.toastStackEl
     );
   }
@@ -806,9 +855,13 @@ export class UIManager implements IUIModule {
 
   private handleGlobalKeyDown(e: KeyboardEvent): void {
     if (e.key === 'Escape') {
+      if (this.showcaseModalOpen) {
+        this.closeShowcaseModal();
+        return;
+      }
       if (this.openPopover) {
         this.openPopover = null;
-        this.renderRightIsland();
+        this.renderTopRightControls();
         return;
       }
       if (this.immersive) {
@@ -841,7 +894,18 @@ export class UIManager implements IUIModule {
 
   private renderTopIslands(): void {
     this.renderLeftIsland();
+    this.renderTopRightControls();
+  }
+
+  private renderTopRightControls(): void {
     this.renderRightIsland();
+    this.renderLangIsland();
+  }
+
+  private formatGrowthDaysBadge(): string {
+    const dStr = this.simulatedGrowthDays.toFixed(1);
+    const unit = this.t.statGrowthUnit(dStr);
+    return unit === dStr ? `${dStr}d` : unit;
   }
 
   private getWaterStatusLabel(pctRound: number): string {
@@ -863,7 +927,7 @@ export class UIManager implements IUIModule {
 
     this.islandLeftEl.innerHTML = `
       <div class="aq-brand-mini" title="${escapeHtml(t.brandTitle)}">
-        <span class="aq-brand-icon"><img src="./logo.png" alt="Aquarium" class="aq-brand-logo-img" /></span>
+        <span class="aq-brand-icon"><img src="./logo.png" alt="Cyber Aquarium" class="aq-brand-logo-img" /></span>
         <span class="aq-brand-name">${escapeHtml(t.brandShort)}</span>
       </div>
 
@@ -921,8 +985,10 @@ export class UIManager implements IUIModule {
       return escapeHtml(this.t.timeLabel);
     }
     const spd = Math.round(this.timeSpeed);
-    const word = this.lang === 'en' ? ' Growing' : ' 生长中';
-    return `<span class="aq-growth-short-spd">${spd}x</span><span class="aq-growth-running-word">${escapeHtml(word)}</span>`;
+    const full = this.t.timeRunningLabel(spd);
+    const prefix = `${spd}x`;
+    const rest = full.startsWith(prefix) ? full.slice(prefix.length) : ` ${full}`;
+    return `<span class="aq-growth-short-spd">${escapeHtml(prefix)}</span><span class="aq-growth-running-word">${escapeHtml(rest)}</span>`;
   }
 
   private renderRightIsland(): void {
@@ -932,10 +998,7 @@ export class UIManager implements IUIModule {
     const growthLabelHtml = this.renderGrowthLabelHtml();
     const growthTip = isGrowing ? t.timeRunningTip : t.timeTip;
     const showDays = isGrowing || this.simulatedGrowthDays >= 0.1;
-    const daysText =
-      this.lang === 'en'
-        ? `${this.simulatedGrowthDays.toFixed(1)}d`
-        : `${this.simulatedGrowthDays.toFixed(1)}天`;
+    const daysText = this.formatGrowthDaysBadge();
 
     const fps = Math.max(0, Math.round(this.stats.fps || 60));
     const tankSpec = TANK_PRESETS[this.activeTankPresetId] ?? TANK_PRESETS['80'];
@@ -1023,14 +1086,6 @@ export class UIManager implements IUIModule {
                   <span class="aq-menu-item-left">${UI_ICONS.resetTrash}<span>${escapeHtml(t.reset)}</span></span>
                 </button>
                 <div class="aq-menu-sep"></div>
-                <div class="aq-menu-row" id="aq-top-lang-switch">
-                  <span>${escapeHtml(t.menuLangLabel)}</span>
-                  <div class="aq-lang-pill">
-                    <button type="button" class="aq-lang-btn ${this.lang === 'zh' ? 'active' : ''}" data-top-lang="zh">中文</button>
-                    <button type="button" class="aq-lang-btn ${this.lang === 'en' ? 'active' : ''}" data-top-lang="en">EN</button>
-                  </div>
-                </div>
-                <div class="aq-menu-sep"></div>
                 <div class="aq-menu-stats" id="aq-menu-stats-line">
                   <span id="aq-menu-fps">${fps}</span> FPS · ${escapeHtml(tankShort)} · ${escapeHtml(t.statShortHard)} <span id="aq-menu-hard">${this.stats.hardscapeCount}</span> · ${escapeHtml(t.statShortPlant)} <span id="aq-menu-plant">${this.stats.plantCount}</span> · ${escapeHtml(t.statShortFauna)} <span id="aq-menu-fauna">${this.stats.faunaCount}</span>
                 </div>
@@ -1051,12 +1106,12 @@ export class UIManager implements IUIModule {
     // Popover Toggles
     this.islandRightEl.querySelector('#aq-cam-menu-btn')?.addEventListener('click', () => {
       this.openPopover = this.openPopover === 'camera' ? null : 'camera';
-      this.renderRightIsland();
+      this.renderTopRightControls();
     });
 
     this.islandRightEl.querySelector('#aq-scene-menu-btn')?.addEventListener('click', () => {
       this.openPopover = this.openPopover === 'scene' ? null : 'scene';
-      this.renderRightIsland();
+      this.renderTopRightControls();
     });
 
     // Camera Presets & Immersive inside Camera Popover
@@ -1071,7 +1126,7 @@ export class UIManager implements IUIModule {
 
     this.islandRightEl.querySelector('#aq-btn-immersive')?.addEventListener('click', () => {
       this.openPopover = null;
-      this.renderRightIsland();
+      this.renderTopRightControls();
       this.setImmersive(true);
     });
 
@@ -1081,11 +1136,11 @@ export class UIManager implements IUIModule {
         this.openPopover = null;
         this.setTimeAcceleration(0);
         this.cb.onTimeAccelerationChange?.(0);
-        this.renderRightIsland();
+        this.renderTopRightControls();
         this.showToast(this.t.toastSpeedOff, 'info');
       } else {
         this.openPopover = this.openPopover === 'growth' ? null : 'growth';
-        this.renderRightIsland();
+        this.renderTopRightControls();
       }
     });
 
@@ -1097,7 +1152,7 @@ export class UIManager implements IUIModule {
           this.openPopover = null;
           this.setTimeAcceleration(spd);
           this.cb.onTimeAccelerationChange?.(spd);
-          this.renderRightIsland();
+          this.renderTopRightControls();
           this.showToast(this.t.toastSpeedOn(spd), 'success');
         }
       });
@@ -1106,44 +1161,35 @@ export class UIManager implements IUIModule {
     // Scene Menu Actions
     this.islandRightEl.querySelector('#aq-btn-showcase')?.addEventListener('click', () => {
       this.openPopover = null;
-      this.renderRightIsland();
-      this.cb.onLoadShowcase?.();
-      this.showToast(this.t.toastShowcase, 'success');
+      this.renderTopRightControls();
+      this.openShowcaseModal();
     });
 
     this.islandRightEl.querySelector('#aq-btn-export-scene')?.addEventListener('click', () => {
       this.openPopover = null;
-      this.renderRightIsland();
+      this.renderTopRightControls();
       this.triggerExportScene();
     });
 
     this.islandRightEl.querySelector('#aq-btn-import-scene')?.addEventListener('click', () => {
       this.openPopover = null;
-      this.renderRightIsland();
+      this.renderTopRightControls();
       this.openImportSceneDialog();
     });
 
     this.islandRightEl.querySelector('#aq-btn-reset')?.addEventListener('click', () => {
       this.openPopover = null;
+      this.activeShowcasePresetId = null;
       this.simulatedGrowthDays = 0;
       this.setTimeAcceleration(0);
       this.cb.onTimeAccelerationChange?.(0);
       this.faunaCountsBySpecies.clear();
       this.setActiveCatalogItem(null);
       this.cb.onResetTank?.();
-      this.renderRightIsland();
+      this.renderTopRightControls();
       this.renderDrawerFooter();
       if (this.activeTab === 'fauna') this.renderActiveDrawerTab();
       this.showToast(this.t.toastReset, 'warn');
-    });
-
-    this.islandRightEl.querySelectorAll<HTMLButtonElement>('[data-top-lang]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextLang = btn.dataset.topLang as LanguageId;
-        if (nextLang && nextLang !== this.lang) {
-          this.handleUserLanguageSelect(nextLang);
-        }
-      });
     });
 
     // Right Drawer Toggle
@@ -1152,10 +1198,269 @@ export class UIManager implements IUIModule {
     });
   }
 
+  private renderLangIsland(): void {
+    if (!this.langIslandEl) return;
+    const t = this.t;
+    const meta = getLanguageMeta(this.lang);
+    const isOpen = this.openPopover === 'language';
+    const isAuto = !hasManualLanguagePreference();
+    const regionInfo = getLastDetectedRegion();
+    const regionLabel = regionInfo.countryCode || t.langRegionFallback;
+    const autoDetail = isAuto ? `${regionLabel} · ${meta.shortCode}` : regionLabel;
+    const btnTitle = isAuto
+      ? `${t.menuLangLabel}: ${meta.nativeName} (${t.langDetectedTip(regionLabel)})`
+      : `${t.menuLangLabel}: ${meta.nativeName} · ${t.langSwitchTip}`;
+
+    this.langIslandEl.innerHTML = `
+      <div class="aq-popover-wrap">
+        <button
+          type="button"
+          class="aq-lang-trigger-btn ${isOpen ? 'active' : ''}"
+          id="aq-lang-switcher-btn"
+          aria-haspopup="menu"
+          aria-expanded="${isOpen ? 'true' : 'false'}"
+          aria-label="${escapeHtml(t.menuLangLabel)}"
+          title="${escapeHtml(btnTitle)}"
+        >
+          <span class="aq-lang-trigger-icon" aria-hidden="true">${UI_ICONS.languages}</span>
+          <span class="aq-lang-trigger-code">${escapeHtml(meta.shortCode)}</span>
+          ${isAuto ? `<span class="aq-lang-auto-dot" aria-hidden="true"></span>` : ''}
+          <span class="aq-chevron-mini">${UI_ICONS.chevronDown}</span>
+        </button>
+        ${
+          isOpen
+            ? `<div class="aq-popover-menu aq-lang-popover" role="menu" aria-label="${escapeHtml(t.menuLangLabel)}">
+                <button
+                  type="button"
+                  class="aq-menu-item aq-lang-auto-item ${isAuto ? 'active' : ''}"
+                  id="aq-lang-auto-btn"
+                  role="menuitemradio"
+                  aria-checked="${isAuto ? 'true' : 'false'}"
+                  title="${escapeHtml(t.langDetectedTip(regionLabel))}"
+                >
+                  <span class="aq-menu-item-left">
+                    ${UI_ICONS.globe}
+                    <span class="aq-lang-auto-copy">
+                      <span class="aq-lang-auto-title">${escapeHtml(t.langAutoOption)}</span>
+                      <span class="aq-lang-auto-sub">${escapeHtml(autoDetail)}</span>
+                    </span>
+                  </span>
+                  ${isAuto ? UI_ICONS.check : ''}
+                </button>
+                <div class="aq-menu-sep"></div>
+                <div class="aq-lang-list">
+                  ${SUPPORTED_LANGUAGES.map((item) => {
+                    const isCurrent = item.id === this.lang;
+                    return `
+                      <button
+                        type="button"
+                        class="aq-menu-item aq-lang-option ${isCurrent ? 'active' : ''}"
+                        data-lang-id="${item.id}"
+                        role="menuitemradio"
+                        aria-checked="${!isAuto && isCurrent ? 'true' : 'false'}"
+                      >
+                        <span class="aq-menu-item-left">
+                          <span class="aq-lang-opt-code">${escapeHtml(item.shortCode)}</span>
+                          <span class="aq-lang-opt-name">${escapeHtml(item.nativeName)}</span>
+                        </span>
+                        ${isCurrent ? UI_ICONS.check : ''}
+                      </button>
+                    `;
+                  }).join('')}
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
+
+    this.langIslandEl.querySelector('#aq-lang-switcher-btn')?.addEventListener('click', () => {
+      this.openPopover = this.openPopover === 'language' ? null : 'language';
+      this.renderTopRightControls();
+    });
+
+    this.langIslandEl.querySelector('#aq-lang-auto-btn')?.addEventListener('click', () => {
+      this.handleAutoLanguageReset();
+    });
+
+    this.langIslandEl.querySelectorAll<HTMLButtonElement>('[data-lang-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextLang = normalizeLanguageId(btn.dataset.langId);
+        if (nextLang) {
+          this.handleUserLanguageSelect(nextLang);
+        }
+      });
+    });
+  }
+
   private handleUserLanguageSelect(nextLang: LanguageId): void {
-    this.setLanguage(nextLang);
-    this.cb.onLanguageChange?.(nextLang);
-    this.showToast(this.t.toastLangSwitched, 'info');
+    const wasManual = hasManualLanguagePreference();
+    const changed = nextLang !== this.lang;
+    this.openPopover = null;
+    this.setLanguage(nextLang, { persist: true });
+    if (changed) {
+      this.cb.onLanguageChange?.(nextLang);
+    }
+    if (changed || !wasManual) {
+      this.showToast(this.t.toastLangSwitched, 'info');
+    }
+  }
+
+  private handleAutoLanguageReset(): void {
+    this.openPopover = null;
+    clearManualLanguage();
+    const resolved = resolveInitialLanguage('en');
+    const changed = resolved !== this.lang;
+    this.setLanguage(resolved, { persist: false });
+    if (changed) {
+      this.cb.onLanguageChange?.(resolved);
+    }
+    this.showToast(
+      this.t.toastLangAutoReset(getLanguageMeta(resolved).nativeName),
+      'info'
+    );
+
+    void detectLanguageByGeoIP({ force: true }).then((info) => {
+      if (!info || hasManualLanguagePreference()) return;
+      if (info.lang !== this.lang) {
+        this.setLanguage(info.lang, { persist: false });
+        this.cb.onLanguageChange?.(info.lang);
+        this.showToast(
+          this.t.toastLangAutoDetected(getLanguageMeta(info.lang).nativeName),
+          'info'
+        );
+      } else {
+        this.renderLangIsland();
+      }
+    });
+  }
+
+  /* ==========================================================================
+   * 8-PRESET SHOWCASE AQUASCAPE GALLERY MODAL
+   * ======================================================================== */
+
+  public openShowcaseModal(): void {
+    if (!this.showcaseModalEl) return;
+    this.showcaseModalOpen = true;
+    this.renderShowcaseModal();
+    this.showcaseModalEl.classList.remove('aq-hidden');
+  }
+
+  public closeShowcaseModal(): void {
+    if (!this.showcaseModalEl) return;
+    this.showcaseModalOpen = false;
+    this.showcaseModalEl.classList.add('aq-hidden');
+  }
+
+  public setActiveShowcasePreset(presetId: ShowcasePresetId | null): void {
+    this.activeShowcasePresetId = presetId;
+    if (this.showcaseModalOpen) {
+      this.renderShowcaseModal();
+    }
+  }
+
+  private renderShowcaseModal(): void {
+    if (!this.showcaseModalEl) return;
+    const modalText = SHOWCASE_MODAL_TEXT[this.lang] ?? SHOWCASE_MODAL_TEXT.en;
+
+    this.showcaseModalEl.innerHTML = `
+      <div class="aq-showcase-modal" role="document">
+        <div class="aq-showcase-modal-header">
+          <div class="aq-showcase-modal-title-wrap">
+            <span class="aq-showcase-modal-icon" aria-hidden="true">${UI_ICONS.sparkles}</span>
+            <div class="aq-showcase-modal-headings">
+              <h2 class="aq-showcase-modal-title">${escapeHtml(modalText.title)}</h2>
+              <p class="aq-showcase-modal-subtitle">${escapeHtml(modalText.subtitle)}</p>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="aq-showcase-close-btn"
+            id="aq-showcase-close-btn"
+            title="${escapeHtml(modalText.closeLabel)}"
+            aria-label="${escapeHtml(modalText.closeLabel)}"
+          >
+            ${UI_ICONS.closeX}
+          </button>
+        </div>
+
+        <div class="aq-showcase-modal-body aq-scroll">
+          <div class="aq-showcase-grid">
+            ${SHOWCASE_PRESETS.map((preset) => {
+              const text = getShowcasePresetText(preset.id, this.lang);
+              const isActive = this.activeShowcasePresetId === preset.id;
+              const tankSpec = TANK_PRESETS[preset.tankPresetId];
+              const sizeBadge = tankSpec
+                ? getTankPresetDisplay(tankSpec, this.lang).shortBadge
+                : `${preset.tankPresetId}cm`;
+              return `
+                <button
+                  type="button"
+                  class="aq-preset-card ${isActive ? 'active' : ''}"
+                  data-showcase-preset="${escapeHtml(preset.id)}"
+                  style="--aq-preset-accent: ${escapeHtml(preset.accentColor)}"
+                >
+                  <div class="aq-preset-thumb">
+                    <img
+                      src="./${escapeHtml(preset.thumbnail)}"
+                      alt="${escapeHtml(text.name)}"
+                      class="aq-preset-thumb-img"
+                      loading="lazy"
+                      decoding="async"
+                      data-has-fallback="1"
+                    />
+                    <div class="aq-preset-thumb-fallback aq-hidden">
+                      <span class="aq-preset-fallback-icon">${UI_ICONS.sparkles}</span>
+                      <span class="aq-preset-fallback-label">${escapeHtml(text.name)}</span>
+                    </div>
+                    <span class="aq-preset-size-badge">${escapeHtml(sizeBadge)}</span>
+                    ${
+                      isActive
+                        ? `<span class="aq-preset-active-badge">${escapeHtml(modalText.activeBadge)}</span>`
+                        : ''
+                    }
+                  </div>
+                  <div class="aq-preset-info">
+                    <div class="aq-preset-name">${escapeHtml(text.name)}</div>
+                    <div class="aq-preset-desc">${escapeHtml(text.subtitle)}</div>
+                    <div class="aq-preset-footer">
+                      <div class="aq-preset-tags">
+                        <span class="aq-preset-tag"><span class="aq-preset-dot"></span>${escapeHtml(text.tags[0])}</span>
+                        <span class="aq-preset-tag">${escapeHtml(text.tags[1])}</span>
+                      </div>
+                      <span class="aq-preset-load-cue">${escapeHtml(modalText.loadBtn)}</span>
+                    </div>
+                  </div>
+                </button>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bindThumbFallbacks(this.showcaseModalEl);
+
+    this.showcaseModalEl
+      .querySelector('#aq-showcase-close-btn')
+      ?.addEventListener('click', () => this.closeShowcaseModal());
+
+    this.showcaseModalEl
+      .querySelectorAll<HTMLButtonElement>('[data-showcase-preset]')
+      .forEach((card) => {
+        card.addEventListener('click', () => {
+          const presetId = card.dataset.showcasePreset as ShowcasePresetId;
+          if (!presetId) return;
+          this.activeShowcasePresetId = presetId;
+          this.closeShowcaseModal();
+          if (this.cb.onLoadShowcase) {
+            this.cb.onLoadShowcase(presetId);
+          } else {
+            const presetText = getShowcasePresetText(presetId, this.lang);
+            this.showToast(`${this.t.toastShowcase} · ${presetText.name}`, 'success');
+          }
+        });
+      });
   }
 
   /* ==========================================================================
@@ -1746,26 +2051,7 @@ export class UIManager implements IUIModule {
           </button>
         </div>
       </div>
-
-      <div class="aq-section">
-        <div class="aq-control-row-inline" style="padding: 4px 2px;">
-          <span class="aq-section-title">${escapeHtml(t.langSectionTitle)}</span>
-          <div class="aq-lang-pill">
-            <button type="button" class="aq-lang-btn ${this.lang === 'zh' ? 'active' : ''}" data-panel-lang="zh">中文</button>
-            <button type="button" class="aq-lang-btn ${this.lang === 'en' ? 'active' : ''}" data-panel-lang="en">English</button>
-          </div>
-        </div>
-      </div>
     `;
-
-    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-panel-lang]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextLang = btn.dataset.panelLang as LanguageId;
-        if (nextLang && nextLang !== this.lang) {
-          this.handleUserLanguageSelect(nextLang);
-        }
-      });
-    });
 
     this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-tank-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1986,12 +2272,8 @@ export class UIManager implements IUIModule {
       <div class="aq-chips-scroll" id="aq-hard-pills">
         ${filters
           .map((f) => {
-            const label =
-              this.lang === 'en'
-                ? HARDSCAPE_SUBCATEGORY_EN[f] ?? f
-                : f === 'all'
-                  ? '全部'
-                  : f;
+            const subMap = getLocalePack(this.lang).hardscapeSubcategories;
+            const label = subMap[f] ?? HARDSCAPE_SUBCATEGORY_EN[f] ?? f;
             return `
               <button type="button" class="aq-filter-pill ${this.hardscapeFilter === f ? 'active' : ''}" data-hard-filter="${f}">
                 ${escapeHtml(label)}
@@ -2056,9 +2338,10 @@ export class UIManager implements IUIModule {
     const filtered = this.hardscapeCatalog.filter((item) => {
       if (!matchesHardscapeFilter(item, this.hardscapeFilter)) return false;
       if (!q) return true;
+      const locDisp = getHardscapeDisplay(item, this.lang);
       const enDesc = HARDSCAPE_DESC_EN[item.id] ?? '';
       const enSub = item.subcategory ? HARDSCAPE_SUBCATEGORY_EN[item.subcategory] ?? '' : '';
-      const hay = `${item.name} ${item.enName ?? ''} ${item.subcategory ?? ''} ${enSub} ${item.description ?? ''} ${enDesc} ${(item.tags ?? []).join(' ')}`.toLowerCase();
+      const hay = `${locDisp.name} ${locDisp.subcategory} ${locDisp.description} ${item.name} ${item.enName ?? ''} ${item.subcategory ?? ''} ${enSub} ${item.description ?? ''} ${enDesc} ${(item.tags ?? []).join(' ')}`.toLowerCase();
       return hay.includes(q);
     });
 
@@ -2301,8 +2584,9 @@ export class UIManager implements IUIModule {
     const filtered = this.plantCatalog.filter((p) => {
       if (!q && p.category !== this.plantSubTab) return false;
       if (!q) return true;
+      const locName = getPlantDisplay(p, this.lang).name;
       const enName = PLANT_NAME_EN[p.id] ?? '';
-      const hay = `${p.name} ${enName} ${p.scientificName ?? ''} ${p.description ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
+      const hay = `${locName} ${p.name} ${enName} ${p.scientificName ?? ''} ${p.description ?? ''} ${(p.tags ?? []).join(' ')}`.toLowerCase();
       return hay.includes(q);
     });
 
@@ -2619,9 +2903,10 @@ export class UIManager implements IUIModule {
         return false;
       }
       if (!q) return true;
+      const locDisp = getFaunaDisplay(sp, this.lang);
       const enEntry = FAUNA_NAME_EN[sp.id];
       const enText = enEntry ? `${enEntry.name} ${enEntry.habitTags.join(' ')}` : '';
-      const hay = `${sp.name} ${enText} ${sp.scientificName ?? ''} ${sp.habitTag} ${sp.description ?? ''}`.toLowerCase();
+      const hay = `${locDisp.name} ${locDisp.habitTags.join(' ')} ${sp.name} ${enText} ${sp.scientificName ?? ''} ${sp.habitTag} ${sp.description ?? ''}`.toLowerCase();
       return hay.includes(q);
     });
 
@@ -3075,10 +3360,10 @@ export class UIManager implements IUIModule {
     return this.lang;
   }
 
-  public setLanguage(lang: LanguageId): void {
-    const normalized: LanguageId = lang === 'en' ? 'en' : 'zh';
+  public setLanguage(lang: LanguageId, options?: { persist?: boolean }): void {
+    const normalized = normalizeLanguageId(lang) ?? 'en';
     this.lang = normalized;
-    this.applyDocumentLanguage();
+    this.applyDocumentLanguage(Boolean(options?.persist));
 
     const prevScroll = this.drawerBodyEl ? this.drawerBodyEl.scrollTop : 0;
     this.renderSheetHeader();
@@ -3088,6 +3373,9 @@ export class UIManager implements IUIModule {
     this.renderTabsNav();
     this.renderActiveDrawerTab();
     this.renderDrawerFooter();
+    if (this.showcaseModalOpen) {
+      this.renderShowcaseModal();
+    }
     if (this.drawerBodyEl) {
       this.drawerBodyEl.scrollTop = prevScroll;
     }
@@ -3185,10 +3473,7 @@ export class UIManager implements IUIModule {
     const daysEl = this.islandRightEl?.querySelector<HTMLElement>('#aq-growth-btn-days');
     if (!daysEl) return;
     const showDays = this.timeSpeed > 0 || this.simulatedGrowthDays >= 0.1;
-    const txt =
-      this.lang === 'en'
-        ? `${this.simulatedGrowthDays.toFixed(1)}d`
-        : `${this.simulatedGrowthDays.toFixed(1)}天`;
+    const txt = this.formatGrowthDaysBadge();
     if (daysEl.textContent !== txt) {
       daysEl.textContent = txt;
     }
@@ -3357,7 +3642,8 @@ export class UIManager implements IUIModule {
     this.immersive = immersive;
     if (immersive) {
       this.openPopover = null;
-      this.renderRightIsland();
+      this.closeShowcaseModal();
+      this.renderTopRightControls();
     }
     this.rootEl.classList.toggle('aq-ui-immersive', immersive);
     this.syncStageLayoutOffset(true);
