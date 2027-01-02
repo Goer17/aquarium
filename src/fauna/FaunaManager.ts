@@ -25,6 +25,9 @@ import {
 import {
   disposeSpeciesRenderAssets,
   getSpeciesRenderAsset,
+  onScultaFaunaReady,
+  preloadScultaFaunaArchetypes,
+  whenScultaFaunaReady,
   type SpeciesRenderAsset,
 } from './FaunaModels';
 import { disposeSpeciesTextures } from './FaunaTextures';
@@ -63,6 +66,7 @@ export class FaunaManager implements IFaunaModule {
   private readonly batches = new Map<string, SpeciesInstancedBatch>();
   private readonly batchList: SpeciesInstancedBatch[] = [];
   private hadActiveInstances = false;
+  private unsubscribeScultaReady: (() => void) | null = null;
 
   constructor(ctx: AquariumContext) {
     this.ctx = ctx;
@@ -72,6 +76,30 @@ export class FaunaManager implements IFaunaModule {
 
     if (ctx?.scene && !ctx.scene.children.includes(this.group)) {
       ctx.scene.add(this.group);
+    }
+
+    this.unsubscribeScultaReady = onScultaFaunaReady(() => {
+      this.refreshBatchGeometries();
+    });
+    void preloadScultaFaunaArchetypes();
+  }
+
+  public whenReady(): Promise<void> {
+    return whenScultaFaunaReady().then(() => {
+      this.refreshBatchGeometries();
+    });
+  }
+
+  private refreshBatchGeometries(): void {
+    for (let b = 0; b < this.batchList.length; b++) {
+      const batch = this.batchList[b];
+      const nextGeom = batch.asset.geometry.clone();
+      nextGeom.setAttribute('aInstanceAnim', batch.animAttr);
+      const prevGeom = batch.mesh.geometry;
+      batch.mesh.geometry = nextGeom;
+      if (prevGeom && prevGeom !== batch.asset.geometry) {
+        prevGeom.dispose();
+      }
     }
   }
 
@@ -445,6 +473,10 @@ export class FaunaManager implements IFaunaModule {
   }
 
   public dispose(): void {
+    if (this.unsubscribeScultaReady) {
+      this.unsubscribeScultaReady();
+      this.unsubscribeScultaReady = null;
+    }
     this.clearAllFauna();
     for (const batch of this.batches.values()) {
       this.group.remove(batch.mesh);

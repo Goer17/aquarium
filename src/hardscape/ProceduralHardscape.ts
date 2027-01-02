@@ -101,6 +101,7 @@ export function getHardscapeMaterial(family: HardscapeMaterialFamily): THREE.Mes
 
   applyWetSubmergedShader(mat, `family-${family}`, {
     triplanarScale: style.triplanarScale,
+    triplanarWoodHorizontalY: style.triplanarWoodHorizontalY,
   });
   materialCache.set(family, mat);
   return mat;
@@ -2461,8 +2462,9 @@ function computeSafeEpiphyteAnchors(
   box.getSize(size);
   const H = Math.max(0.15, size.y);
   const isFlat = H < 0.72 || spec.rockArchetype === 'seiryu_flat';
-  const minY = H * 0.18;
-  const maxY = H * (isFlat ? 0.84 : 0.70);
+  const isBonsai = spec.woodArchetype === 'bonsai_tree';
+  const minY = H * (isBonsai ? 0.56 : 0.18);
+  const maxY = H * (isBonsai ? 0.96 : isFlat ? 0.84 : 0.70);
 
   const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
   const idx = geometry.getIndex();
@@ -2706,7 +2708,8 @@ function analyzePrototypeFeatures(
 }
 
 /* ============================================================================
- * Real CC0 Poly Haven Photogrammetry Rock Scan Integration (`public/models/hardscape/*.glb`)
+ * Real CC0 Photogrammetry Rocks + Sculta Organic Driftwood/Arch GLB Integration
+ * (`public/models/hardscape/cc0_*.glb` & `public/models/hardscape/sculta_*.glb`)
  * ========================================================================== */
 
 type PhotogrammetryScanId =
@@ -2717,7 +2720,19 @@ type PhotogrammetryScanId =
   | 'cc0_boulder_formation_b'
   | 'cc0_volcanic_stone'
   | 'cc0_river_boulder'
-  | 'cc0_rock_angular_sub';
+  | 'cc0_rock_angular_sub'
+  | 'sculta_hollow_shelter_log'
+  | 'sculta_lava_arch'
+  | 'sculta_bonsai_tree'
+  | 'sculta_azalea_crown'
+  | 'sculta_azalea_cliff'
+  | 'sculta_azalea_claw'
+  | 'sculta_azalea_mini'
+  | 'sculta_hornwood_trunk'
+  | 'sculta_hornwood_fork'
+  | 'sculta_hornwood_stump'
+  | 'sculta_spiderwood_cluster'
+  | 'sculta_arch_driftwood';
 
 interface PhotogrammetryLobeRecipe {
   scan: PhotogrammetryScanId;
@@ -2730,6 +2745,7 @@ interface PhotogrammetryLobeRecipe {
 }
 
 const PHOTOGRAMMETRY_ROCK_RECIPES: Record<string, PhotogrammetryLobeRecipe[]> = {
+  // 18 CC0 Poly Haven Photogrammetry Rocks
   seiryu_main_a: [
     { scan: 'cc0_rock_peak_a', rotEuler: [0.04, 0.25, -0.05], shearX: 0.08 },
   ],
@@ -2770,6 +2786,9 @@ const PHOTOGRAMMETRY_ROCK_RECIPES: Record<string, PhotogrammetryLobeRecipe[]> = 
   lava_red_main: [
     { scan: 'cc0_volcanic_stone', rotEuler: [-0.48, 2.15, -0.62], mirrorX: true, shearX: 0.12 },
   ],
+  lava_arch: [
+    { scan: 'sculta_lava_arch' },
+  ],
   lava_companion: [
     { scan: 'cc0_volcanic_stone', rotEuler: [0.14, -1.25, 0.16] },
   ],
@@ -2791,6 +2810,53 @@ const PHOTOGRAMMETRY_ROCK_RECIPES: Record<string, PhotogrammetryLobeRecipe[]> = 
   ],
   petrified_wood_stone: [
     { scan: 'cc0_boulder_formation_b', rotEuler: [1.12, 0.48, -0.14], shearX: 0.06 },
+  ],
+
+  // 15 Sculta C1 Smooth-Blended Organic Driftwood Sculptures
+  azalea_giant_crown: [
+    { scan: 'sculta_azalea_crown' },
+  ],
+  azalea_cliff: [
+    { scan: 'sculta_azalea_cliff' },
+  ],
+  azalea_mini: [
+    { scan: 'sculta_azalea_mini' },
+  ],
+  azalea_claw: [
+    { scan: 'sculta_azalea_claw' },
+  ],
+  hornwood_main_trunk: [
+    { scan: 'sculta_hornwood_trunk' },
+  ],
+  hornwood_diagonal: [
+    { scan: 'sculta_hornwood_trunk', rotEuler: [0.04, 2.48, -0.12], mirrorX: true, shearX: 0.22 },
+  ],
+  hornwood_y_fork: [
+    { scan: 'sculta_hornwood_fork' },
+  ],
+  hornwood_stump: [
+    { scan: 'sculta_hornwood_stump' },
+  ],
+  spiderwood_agile_a: [
+    { scan: 'sculta_spiderwood_cluster', rotEuler: [0.06, -1.85, -0.08], mirrorX: true, shearX: 0.12 },
+  ],
+  spiderwood_cluster_b: [
+    { scan: 'sculta_spiderwood_cluster' },
+  ],
+  spiderwood_hanging: [
+    { scan: 'sculta_azalea_cliff', rotEuler: [0.04, 2.86, 0.06], mirrorX: true },
+  ],
+  spiderwood_twig: [
+    { scan: 'sculta_azalea_mini', rotEuler: [-0.06, 1.42, 0.10], mirrorX: true },
+  ],
+  hollow_shelter_log: [
+    { scan: 'sculta_hollow_shelter_log' },
+  ],
+  arch_driftwood: [
+    { scan: 'sculta_arch_driftwood' },
+  ],
+  bonsai_driftwood_tree: [
+    { scan: 'sculta_bonsai_tree' },
   ],
 };
 
@@ -2910,7 +2976,25 @@ function parseGlbFirstMeshGeometry(buffer: ArrayBuffer): Promise<THREE.BufferGeo
         let found: THREE.BufferGeometry | null = null;
         gltf.scene.traverse((obj) => {
           if (!found && (obj as THREE.Mesh).isMesh) {
-            found = (obj as THREE.Mesh).geometry.clone();
+            const g = (obj as THREE.Mesh).geometry.clone();
+            // Normalize Sculta VEC4 uint16 COLOR_0 (or missing color) into clean Float32 RGB VEC3
+            const rawCol = g.getAttribute('color') as THREE.BufferAttribute | undefined;
+            const vCount = g.getAttribute('position').count;
+            const rgb = new Float32Array(vCount * 3);
+            if (rawCol) {
+              for (let i = 0; i < vCount; i++) {
+                rgb[i * 3] = rawCol.getX(i);
+                rgb[i * 3 + 1] = rawCol.getY(i);
+                rgb[i * 3 + 2] = rawCol.getZ(i);
+              }
+            } else {
+              rgb.fill(1.0);
+            }
+            g.setAttribute('color', new THREE.BufferAttribute(rgb, 3));
+            if (g.getAttribute('tangent')) {
+              g.deleteAttribute('tangent');
+            }
+            found = g;
           }
         });
         resolve(found);
@@ -2982,6 +3066,18 @@ export function preloadPhotogrammetryHardscapeModels(): Promise<void> {
     'cc0_volcanic_stone',
     'cc0_river_boulder',
     'cc0_rock_angular_sub',
+    'sculta_hollow_shelter_log',
+    'sculta_lava_arch',
+    'sculta_bonsai_tree',
+    'sculta_azalea_crown',
+    'sculta_azalea_cliff',
+    'sculta_azalea_claw',
+    'sculta_azalea_mini',
+    'sculta_hornwood_trunk',
+    'sculta_hornwood_fork',
+    'sculta_hornwood_stump',
+    'sculta_spiderwood_cluster',
+    'sculta_arch_driftwood',
   ];
 
   photogrammetryPreloadPromise = (async () => {
@@ -2999,7 +3095,7 @@ export function preloadPhotogrammetryHardscapeModels(): Promise<void> {
 
     let updatedAny = false;
     for (const spec of HARDSCAPE_CATALOG) {
-      if (spec.category !== 'rock' || !PHOTOGRAMMETRY_ROCK_RECIPES[spec.id]) continue;
+      if (!PHOTOGRAMMETRY_ROCK_RECIPES[spec.id]) continue;
       const existing = prototypeCache.get(spec.id);
       if (existing && !existing.isPhotogrammetryLoaded) {
         const nextGeom = buildPhotogrammetryRockGeometry(spec.id);
@@ -3040,7 +3136,7 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
   let geometry: THREE.BufferGeometry | null = null;
   let fromPhotogrammetry = false;
 
-  if (spec.category === 'rock' && PHOTOGRAMMETRY_ROCK_RECIPES[assetId]) {
+  if (PHOTOGRAMMETRY_ROCK_RECIPES[assetId]) {
     geometry = buildPhotogrammetryRockGeometry(assetId);
     if (geometry) {
       fromPhotogrammetry = true;
@@ -3136,8 +3232,8 @@ export function getHardscapePrototype(assetId: string): HardscapePrototype | nul
     }
   }
 
-  // Reproject ALL 19 rocks (including lava_arch!) with zero-stretch dominant-axis Box UVs
-  const reprojectRockUvs = spec.category === 'rock';
+  // Reproject ALL 19 rocks & ALL loaded Sculta wood .glbs with zero-stretch dominant-axis Box UVs
+  const reprojectRockUvs = spec.category === 'rock' || fromPhotogrammetry;
   const localBoundingBox = normalizeAndGroundGeometry(
     geometry,
     spec.baseDimensions,

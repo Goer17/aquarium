@@ -13,9 +13,21 @@ export {
   buildSpeciesGeometryLod,
   disposeAllPlantGeometries,
   getOrCreateSpeciesGeometries,
+  rebuildCachedSpeciesGeometry,
+  speciesUsesScultaAssets,
   type PlantGeometryPair,
   type PlantLodLevel,
 } from './PlantGeometryBuilder';
+
+export {
+  extractScultaMeshDataFromScene,
+  getScultaPlantMesh,
+  hasAllScultaPlantModelsLoaded,
+  preloadScultaPlantModels,
+  registerScultaPlantMesh,
+  type ScultaMeshData,
+  type ScultaPlantModelId,
+} from './ScultaPlantModels';
 
 export {
   createPlantGlobalUniforms,

@@ -877,7 +877,7 @@ export function createShowcasePlacementHelpers(deps: ShowcaseDeps): ShowcasePlac
         if (siblingCollision) continue;
       }
 
-      const worldPoint = h.point.clone().addScaledVector(worldNormal, 0.007);
+      const worldPoint = h.point.clone().addScaledVector(worldNormal, -0.002);
       const localPosition = placed.mesh.worldToLocal(worldPoint.clone());
       const worldQuat = new THREE.Quaternion();
       placed.mesh.getWorldQuaternion(worldQuat);

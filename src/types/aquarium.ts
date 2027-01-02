@@ -683,6 +683,7 @@ export interface IPlantModule {
   onSubstrateChanged?(): void;
   onHardscapeRemoved?(hardscapeUid: string): void;
   refreshHardscapeClearances?(): void;
+  whenReady?(): Promise<void>;
   setTimeAcceleration(multiplier: number): void;
   getTimeAcceleration(): number;
   clearAllPlants(): void;
@@ -700,6 +701,7 @@ export interface IFaunaModule {
   getSpawnedFauna(): SpawnedFauna[];
   triggerStartleNear(worldPoint: THREE.Vector3, radius?: number): void;
   clearAllFauna(): void;
+  whenReady?(): Promise<void>;
   onTankChange(spec: TankSpec): void;
   update(dt: number, elapsed: number): void;
   dispose?(): void;

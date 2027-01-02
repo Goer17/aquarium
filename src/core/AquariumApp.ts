@@ -288,11 +288,22 @@ export class AquariumApp {
       if (modules.plants.group && !modules.plants.group.parent) {
         this.scene.add(modules.plants.group);
       }
+      if (modules.plants.whenReady) {
+        void modules.plants.whenReady().then(() => {
+          this.plantModule?.refreshHardscapeClearances?.();
+          this.markShadowDirty();
+        });
+      }
     }
     if (modules.fauna) {
       this.faunaModule = modules.fauna;
       if (modules.fauna.group && !modules.fauna.group.parent) {
         this.scene.add(modules.fauna.group);
+      }
+      if (modules.fauna.whenReady) {
+        void modules.fauna.whenReady().then(() => {
+          this.markShadowDirty();
+        });
       }
     }
     if (modules.ui) {

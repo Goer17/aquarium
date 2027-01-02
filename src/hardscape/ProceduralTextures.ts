@@ -312,8 +312,10 @@ const HARDSCAPE_BASE_MAP: Record<
     normalScale: number;
     roughness: number;
     metalness: number;
-    /** Object-space physical world-unit triplanar frequency for rocks (undefined = standard UV mapping for wood) */
+    /** Object-space physical world-unit triplanar frequency for seamless rock & Sculta wood PBR */
     triplanarScale?: number;
+    /** True on wood families so Y-facing top/bottom bark flows longitudinally along horizontal logs */
+    triplanarWoodHorizontalY?: boolean;
   }
 > = {
   seiryu: {
@@ -383,23 +385,29 @@ const HARDSCAPE_BASE_MAP: Record<
   azalea_wood: {
     fallbackRGB: [118, 62, 37],
     tintHex: 0xffffff,
-    normalScale: 1.18,
+    normalScale: 1.16,
     roughness: 0.86,
     metalness: 0.02,
+    triplanarScale: 0.92,
+    triplanarWoodHorizontalY: true,
   },
   hornwood: {
     fallbackRGB: [62, 48, 39],
     tintHex: 0xffffff,
-    normalScale: 1.26,
+    normalScale: 1.22,
     roughness: 0.90,
     metalness: 0.02,
+    triplanarScale: 0.84,
+    triplanarWoodHorizontalY: true,
   },
   spiderwood: {
     fallbackRGB: [199, 144, 89],
     tintHex: 0xffffff,
-    normalScale: 1.12,
+    normalScale: 1.10,
     roughness: 0.84,
     metalness: 0.02,
+    triplanarScale: 1.08,
+    triplanarWoodHorizontalY: true,
   },
 };
 
@@ -409,6 +417,7 @@ export function getHardscapeFamilyStyle(family: HardscapeMaterialFamily): {
   roughness: number;
   metalness: number;
   triplanarScale?: number;
+  triplanarWoodHorizontalY?: boolean;
 } {
   return HARDSCAPE_BASE_MAP[family];
 }
@@ -443,9 +452,11 @@ export interface WetShaderOptions {
   wetDarken?: number;
   /**
    * When > 0, enables seamless Object-Space Physical-Scale Triplanar PBR sampling
-   * (albedo + analytical view-space UDN normal + roughness) for zero-stretch 3D rocks!
+   * (albedo + analytical view-space UDN normal + roughness) for zero-stretch 3D rocks & Sculta driftwoods!
    */
   triplanarScale?: number;
+  /** Rotates Y-plane projection 90deg so horizontal logs & arch boughs carry longitudinal V wood fibers along X */
+  triplanarWoodHorizontalY?: boolean;
 }
 
 /**
@@ -468,6 +479,7 @@ export function applyWetSubmergedShader(
   const triScaleVal = options?.triplanarScale ?? 0;
   const useTriplanar = triScaleVal > 0.001;
   const triScale = triScaleVal.toFixed(4);
+  const woodHorizY = Boolean(options?.triplanarWoodHorizontalY);
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWaterY = SHARED_WET_UNIFORMS.uWaterY;
@@ -520,6 +532,13 @@ vHsWorldPos = hsWp.xyz;
 vHsWorldNormal = normalize(mat3(modelMatrix) * hsObjN);${triVertexAssign}`
       );
 
+    const uvYExpr = woodHorizY
+      ? 'vec2(hsSy * vHsTriPos.z, vHsTriPos.x) + vec2(0.19, 0.57)'
+      : 'vec2(vHsTriPos.x, -hsSy * vHsTriPos.z) + vec2(0.19, 0.57)';
+    const dNyExpr = woodHorizY
+      ? '(hsSy * hsViewZ) * hsNy.x + hsViewX * hsNy.y'
+      : 'hsViewX * hsNy.x + (-hsSy * hsViewZ) * hsNy.y';
+
     const mapChunkReplacement = useTriplanar
       ? `vec3 hsObjN = normalize(vHsTriObjN);
 vec3 hsTriW = pow(abs(hsObjN), vec3(4.5));
@@ -528,7 +547,7 @@ float hsSx = hsObjN.x >= 0.0 ? 1.0 : -1.0;
 float hsSy = hsObjN.y >= 0.0 ? 1.0 : -1.0;
 float hsSz = hsObjN.z >= 0.0 ? 1.0 : -1.0;
 vec2 hsTriUvX = vec2(-hsSx * vHsTriPos.z, vHsTriPos.y) + vec2(0.37, 0.13);
-vec2 hsTriUvY = vec2(vHsTriPos.x, -hsSy * vHsTriPos.z) + vec2(0.19, 0.57);
+vec2 hsTriUvY = ${uvYExpr};
 vec2 hsTriUvZ = vec2(hsSz * vHsTriPos.x, vHsTriPos.y);
 #ifdef USE_MAP
   vec4 sampledDiffuseColor =
@@ -601,7 +620,7 @@ roughnessFactor = mix(roughnessFactor, max(${minWetRough}, roughnessFactor * ${w
   vec3 hsViewY = normalize(vHsTriViewY);
   vec3 hsViewZ = normalize(vHsTriViewZ);
   vec3 hsDnx = (-hsSx * hsViewZ) * hsNx.x + hsViewY * hsNx.y;
-  vec3 hsDny = hsViewX * hsNy.x + (-hsSy * hsViewZ) * hsNy.y;
+  vec3 hsDny = ${dNyExpr};
   vec3 hsDnz = (hsSz * hsViewX) * hsNz.x + hsViewY * hsNz.y;
   vec3 hsTriPerturb = hsTriW.x * hsDnx + hsTriW.y * hsDny + hsTriW.z * hsDnz;
   hsTriPerturb -= nonPerturbedNormal * dot(hsTriPerturb, nonPerturbedNormal);
@@ -616,6 +635,6 @@ roughnessFactor = mix(roughnessFactor, max(${minWetRough}, roughnessFactor * ${w
   };
 
   material.customProgramCacheKey = () =>
-    `hardscape-wet-pbr-v4-${cacheKeySuffix}-${wetRoughScale}-${minWetRough}-${wetDarken}-tri-${triScale}`;
+    `hardscape-wet-pbr-v5-${cacheKeySuffix}-${wetRoughScale}-${minWetRough}-${wetDarken}-tri-${triScale}-${woodHorizY ? 'wy' : 'st'}`;
   return material;
 }

@@ -14,7 +14,14 @@ export {
 } from './FaunaCatalog';
 export {
   disposeSpeciesRenderAssets,
+  getLoadedScultaArchetypeKeys,
   getSpeciesRenderAsset,
+  onScultaFaunaReady,
+  preloadScultaFaunaArchetypes,
+  rebuildCachedFaunaGeometries,
+  registerScultaArchetypeGeometry,
+  whenScultaFaunaReady,
+  type ScultaFaunaArchetypeKey,
   type SpeciesRenderAsset,
 } from './FaunaModels';
 export {

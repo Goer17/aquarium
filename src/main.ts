@@ -5,7 +5,12 @@ import { FaunaManager } from './fauna';
 import { HardscapeManager } from './hardscape';
 import { PlantManager } from './plants';
 import { TankManager } from './tank';
-import { DEFAULT_TANK_PRESET_ID, type IHardscapeModule } from './types/aquarium';
+import {
+  DEFAULT_TANK_PRESET_ID,
+  type IFaunaModule,
+  type IHardscapeModule,
+  type IPlantModule,
+} from './types/aquarium';
 import {
   detectLanguageByGeoIP,
   getLanguageMeta,
@@ -153,16 +158,23 @@ function bootstrap(): void {
     ui,
   });
 
-  // Wait (briefly) for CC0 photogrammetry .glb rock prototypes so showcase epiphytes & rooted
-  // plants seat against the final rock meshes; AquariumApp re-seats on late resolution.
+  // Wait (briefly) for CC0 & Sculta .glb asset loaders across hardscape, plants & fauna
+  // so showcase epiphytes, rooted plants & creatures seat cleanly on finalized meshes.
   app.start();
   const hsModule: IHardscapeModule = hardscape;
-  const ready = hsModule.whenReady
-    ? Promise.race([
-        hsModule.whenReady().catch(() => undefined),
-        new Promise<void>((resolve) => window.setTimeout(resolve, 2500)),
-      ])
-    : Promise.resolve();
+  const plModule: IPlantModule = plants;
+  const faModule: IFaunaModule = fauna;
+  const preloadPromises: Promise<unknown>[] = [];
+  if (hsModule.whenReady) preloadPromises.push(hsModule.whenReady().catch(() => undefined));
+  if (plModule.whenReady) preloadPromises.push(plModule.whenReady().catch(() => undefined));
+  if (faModule.whenReady) preloadPromises.push(faModule.whenReady().catch(() => undefined));
+  const ready =
+    preloadPromises.length > 0
+      ? Promise.race([
+          Promise.all(preloadPromises),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+        ])
+      : Promise.resolve();
   void ready.then(async () => {
     const restored = await app.restoreAutoSavedScene();
     if (!restored) {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
   getFaunaSpeciesDef,
   type ExtendedFaunaSpeciesDef,
@@ -11,6 +12,283 @@ export interface SpeciesRenderAsset {
   geometry: THREE.BufferGeometry;
   material: THREE.MeshStandardMaterial;
   depthMaterial: THREE.MeshDepthMaterial;
+}
+
+export type ScultaFaunaArchetypeKey =
+  | 'fish_torpedo'
+  | 'fish_deep'
+  | 'fish_disc'
+  | 'fish_betta'
+  | 'fish_benthic'
+  | 'shrimp_caridean'
+  | 'crab_chili'
+  | 'snail_nerite'
+  | 'snail_trumpet'
+  | 'frog_body'
+  | 'crayfish_body';
+
+interface ScultaParsedMesh {
+  positions: Float32Array;
+  normals: Float32Array;
+  ao: Float32Array;
+  indices: Uint32Array;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  sliceCount: number;
+  sliceMidY: Float32Array;
+  sliceHalfTop: Float32Array;
+  sliceHalfBot: Float32Array;
+  sliceHalfW: Float32Array;
+}
+
+const SCULTA_GLB_FILES: ReadonlyArray<{
+  url: string;
+  key?: ScultaFaunaArchetypeKey;
+  parts?: Record<string, ScultaFaunaArchetypeKey>;
+}> = [
+  { url: './models/fauna/sculta_fish_torpedo.glb', key: 'fish_torpedo' },
+  { url: './models/fauna/sculta_fish_deep.glb', key: 'fish_deep' },
+  { url: './models/fauna/sculta_fish_disc.glb', key: 'fish_disc' },
+  { url: './models/fauna/sculta_fish_betta.glb', key: 'fish_betta' },
+  { url: './models/fauna/sculta_fish_benthic.glb', key: 'fish_benthic' },
+  { url: './models/fauna/sculta_shrimp_caridean.glb', key: 'shrimp_caridean' },
+  { url: './models/fauna/sculta_crab_chili.glb', key: 'crab_chili' },
+  { url: './models/fauna/sculta_snail_nerite.glb', key: 'snail_nerite' },
+  { url: './models/fauna/sculta_snail_trumpet.glb', key: 'snail_trumpet' },
+  {
+    url: './models/fauna/sculta_frog_crayfish.glb',
+    parts: { frog_body: 'frog_body', crayfish_body: 'crayfish_body' },
+  },
+];
+
+const scultaArchetypeCache = new Map<ScultaFaunaArchetypeKey, ScultaParsedMesh>();
+const scultaReadyListeners = new Set<() => void>();
+let scultaLoadPromise: Promise<void> | null = null;
+
+function parseScultaBufferGeometry(geom: THREE.BufferGeometry): ScultaParsedMesh | null {
+  const posAttr = geom.getAttribute('position');
+  if (!posAttr || posAttr.count < 4) return null;
+
+  if (!geom.getAttribute('normal')) {
+    geom.computeVertexNormals();
+  }
+  const normAttr = geom.getAttribute('normal');
+  const colAttr = geom.getAttribute('color');
+  const idxAttr = geom.getIndex();
+
+  const vCount = posAttr.count;
+  const positions = new Float32Array(vCount * 3);
+  const normals = new Float32Array(vCount * 3);
+  const ao = new Float32Array(vCount);
+
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+
+  for (let i = 0; i < vCount; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const z = posAttr.getZ(i);
+    positions[i * 3] = x;
+    positions[i * 3 + 1] = y;
+    positions[i * 3 + 2] = z;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+
+    if (normAttr) {
+      normals[i * 3] = normAttr.getX(i);
+      normals[i * 3 + 1] = normAttr.getY(i);
+      normals[i * 3 + 2] = normAttr.getZ(i);
+    } else {
+      normals[i * 3 + 1] = 1;
+    }
+
+    if (colAttr) {
+      const r = colAttr.getX(i);
+      const g = colAttr.getY(i);
+      const b = colAttr.getZ(i);
+      const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      ao[i] = THREE.MathUtils.clamp(0.84 + 0.20 * luma, 0.84, 1.04);
+    } else {
+      ao[i] = 1.0;
+    }
+  }
+
+  let indices: Uint32Array;
+  if (idxAttr) {
+    indices = new Uint32Array(idxAttr.count);
+    for (let i = 0; i < idxAttr.count; i++) indices[i] = idxAttr.getX(i);
+  } else {
+    indices = new Uint32Array(vCount);
+    for (let i = 0; i < vCount; i++) indices[i] = i;
+  }
+
+  // Compute 24 axial cross-section envelope slices along Z (+maxZ nose -> -minZ tail)
+  const sliceCount = 24;
+  const rawMinY = new Float32Array(sliceCount).fill(Infinity);
+  const rawMaxY = new Float32Array(sliceCount).fill(-Infinity);
+  const rawMaxW = new Float32Array(sliceCount).fill(0);
+  const spanZ = Math.max(1e-5, maxZ - minZ);
+
+  for (let i = 0; i < vCount; i++) {
+    const x = positions[i * 3];
+    const y = positions[i * 3 + 1];
+    const z = positions[i * 3 + 2];
+    const s = THREE.MathUtils.clamp((maxZ - z) / spanZ, 0, 1);
+    const bin = Math.min(sliceCount - 1, Math.floor(s * sliceCount));
+    if (y < rawMinY[bin]) rawMinY[bin] = y;
+    if (y > rawMaxY[bin]) rawMaxY[bin] = y;
+    const ax = Math.abs(x);
+    if (ax > rawMaxW[bin]) rawMaxW[bin] = ax;
+  }
+
+  const fallbackMidY = (minY + maxY) * 0.5;
+  const fallbackHalfY = Math.max(1e-3, (maxY - minY) * 0.5);
+  const fallbackHalfW = Math.max(1e-3, Math.max(Math.abs(minX), Math.abs(maxX)));
+  for (let k = 0; k < sliceCount; k++) {
+    if (!Number.isFinite(rawMinY[k])) {
+      rawMinY[k] = fallbackMidY - fallbackHalfY * 0.25;
+      rawMaxY[k] = fallbackMidY + fallbackHalfY * 0.25;
+      rawMaxW[k] = fallbackHalfW * 0.25;
+    }
+  }
+
+  const sliceMidY = new Float32Array(sliceCount);
+  const sliceHalfTop = new Float32Array(sliceCount);
+  const sliceHalfBot = new Float32Array(sliceCount);
+  const sliceHalfW = new Float32Array(sliceCount);
+
+  // 3-tap box smooth along axial slices so organic operculum/brow local reliefs remain intact!
+  for (let k = 0; k < sliceCount; k++) {
+    const k0 = Math.max(0, k - 1);
+    const k2 = Math.min(sliceCount - 1, k + 1);
+    const yLo = (rawMinY[k0] + rawMinY[k] * 2 + rawMinY[k2]) * 0.25;
+    const yHi = (rawMaxY[k0] + rawMaxY[k] * 2 + rawMaxY[k2]) * 0.25;
+    const wSm = (rawMaxW[k0] + rawMaxW[k] * 2 + rawMaxW[k2]) * 0.25;
+    const mid = (yLo + yHi) * 0.5;
+    sliceMidY[k] = mid;
+    sliceHalfTop[k] = Math.max(fallbackHalfY * 0.12, yHi - mid);
+    sliceHalfBot[k] = Math.max(fallbackHalfY * 0.12, mid - yLo);
+    sliceHalfW[k] = Math.max(fallbackHalfW * 0.12, wSm);
+  }
+
+  return {
+    positions,
+    normals,
+    ao,
+    indices,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    sliceCount,
+    sliceMidY,
+    sliceHalfTop,
+    sliceHalfBot,
+    sliceHalfW,
+  };
+}
+
+function sampleScultaSlice(
+  m: ScultaParsedMesh,
+  s: number
+): { midY: number; halfTop: number; halfBot: number; halfW: number } {
+  const f = THREE.MathUtils.clamp(s, 0, 1) * (m.sliceCount - 1);
+  const i0 = Math.min(m.sliceCount - 2, Math.floor(f));
+  const i1 = i0 + 1;
+  const t = f - i0;
+  return {
+    midY: THREE.MathUtils.lerp(m.sliceMidY[i0], m.sliceMidY[i1], t),
+    halfTop: THREE.MathUtils.lerp(m.sliceHalfTop[i0], m.sliceHalfTop[i1], t),
+    halfBot: THREE.MathUtils.lerp(m.sliceHalfBot[i0], m.sliceHalfBot[i1], t),
+    halfW: THREE.MathUtils.lerp(m.sliceHalfW[i0], m.sliceHalfW[i1], t),
+  };
+}
+
+export function registerScultaArchetypeGeometry(
+  key: ScultaFaunaArchetypeKey,
+  geom: THREE.BufferGeometry
+): void {
+  const parsed = parseScultaBufferGeometry(geom);
+  if (parsed) {
+    scultaArchetypeCache.set(key, parsed);
+  }
+}
+
+export function getLoadedScultaArchetypeKeys(): ScultaFaunaArchetypeKey[] {
+  return Array.from(scultaArchetypeCache.keys());
+}
+
+export function onScultaFaunaReady(listener: () => void): () => void {
+  scultaReadyListeners.add(listener);
+  return () => {
+    scultaReadyListeners.delete(listener);
+  };
+}
+
+export function preloadScultaFaunaArchetypes(): Promise<void> {
+  if (scultaLoadPromise) return scultaLoadPromise;
+
+  if (typeof window === 'undefined' || typeof fetch === 'undefined') {
+    scultaLoadPromise = Promise.resolve();
+    return scultaLoadPromise;
+  }
+
+  const loader = new GLTFLoader();
+  scultaLoadPromise = Promise.all(
+    SCULTA_GLB_FILES.map(async (entry) => {
+      try {
+        const gltf = await loader.loadAsync(entry.url);
+        gltf.scene.updateMatrixWorld(true);
+        gltf.scene.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh || !mesh.geometry) return;
+          const baked = mesh.geometry.clone();
+          if (!mesh.matrixWorld.equals(new THREE.Matrix4())) {
+            baked.applyMatrix4(mesh.matrixWorld);
+          }
+          if (entry.key) {
+            registerScultaArchetypeGeometry(entry.key, baked);
+          } else if (entry.parts) {
+            const mapped =
+              entry.parts[mesh.name] ??
+              entry.parts[mesh.parent?.name ?? ''];
+            if (mapped) {
+              registerScultaArchetypeGeometry(mapped, baked);
+            }
+          }
+          baked.dispose();
+        });
+      } catch {
+        // Keep seamless procedural watertight fallback if an individual GLB fails to fetch
+      }
+    })
+  ).then(() => {
+    rebuildCachedFaunaGeometries();
+    for (const cb of scultaReadyListeners) {
+      try {
+        cb();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  });
+
+  return scultaLoadPromise;
+}
+
+export function whenScultaFaunaReady(): Promise<void> {
+  return preloadScultaFaunaArchetypes();
 }
 
 const assetCache = new Map<string, SpeciesRenderAsset>();
@@ -120,6 +398,42 @@ class AnatomicalMeshBuilder {
 
   addRawTri(i0: number, i1: number, i2: number, desiredNormal?: THREE.Vector3): void {
     this.addTriChecked(i0, i1, i2, desiredNormal);
+  }
+
+  /**
+   * Stamps a pre-parsed watertight Sculta GLB sculpture into this anatomical creature mesh
+   * with exact species-proportional fitting, UV projection, vertex AO, and GPU animation weights.
+   */
+  addScultaMesh(
+    mesh: ScultaParsedMesh,
+    mapVertex: (
+      vx: number,
+      vy: number,
+      vz: number,
+      nx: number,
+      ny: number,
+      nz: number,
+      ao: number
+    ) => { x: number; y: number; z: number; u: number; v: number; meta: AnimMeta; shade: number }
+  ): void {
+    const baseVert = this.positions.length / 3;
+    const vCount = mesh.positions.length / 3;
+    for (let i = 0; i < vCount; i++) {
+      const res = mapVertex(
+        mesh.positions[i * 3],
+        mesh.positions[i * 3 + 1],
+        mesh.positions[i * 3 + 2],
+        mesh.normals[i * 3],
+        mesh.normals[i * 3 + 1],
+        mesh.normals[i * 3 + 2],
+        mesh.ao[i]
+      );
+      this.addVertex(res.x, res.y, res.z, res.u, res.v, res.meta, res.shade);
+    }
+    const idx = mesh.indices;
+    for (let t = 0; t < idx.length; t += 3) {
+      this.indices.push(baseVert + idx[t], baseVert + idx[t + 1], baseVert + idx[t + 2]);
+    }
   }
 
   private addVertex(
@@ -1024,14 +1338,6 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     });
   }
 
-  const flexExp = isEel ? 0.95 : 1.55;
-  b.addLoftedBody(stations, isEel ? 12 : 14, UV_FISH_BODY, (axial) => ({
-    axial: axial * bodyRatio * waveFreq,
-    flex: Math.pow(axial, flexExp) * 0.72,
-    appendage: 0,
-    mode: 0,
-  }));
-
   const sampleStation = (s: number): LoftStation => {
     const clamped = THREE.MathUtils.clamp(s, 0, 1);
     const idx = Math.min(numStations - 1, Math.floor(clamped * numStations));
@@ -1047,6 +1353,65 @@ function buildFishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
       axial: clamped,
     };
   };
+
+  const flexExp = isEel ? 0.95 : 1.55;
+  const fishArchetypeKey: ScultaFaunaArchetypeKey =
+    bodyProfile === 'angelfish' || bodyProfile === 'discus'
+      ? 'fish_disc'
+      : def.id.startsWith('betta_') || def.id.includes('guppy') || def.id === 'red_swordtail'
+        ? 'fish_betta'
+        : def.archetype === 'benthic_catfish' || def.archetype === 'eel_loach'
+          ? 'fish_benthic'
+          : isDiamond ||
+              bodyProfile === 'gourami' ||
+              bodyProfile === 'ram_cichlid' ||
+              bodyProfile === 'livebearer'
+            ? 'fish_deep'
+            : 'fish_torpedo';
+
+  const scultaFish = scultaArchetypeCache.get(fishArchetypeKey);
+  if (scultaFish) {
+    const spanZ = Math.max(1e-5, scultaFish.maxZ - scultaFish.minZ);
+    const zStart = stations[0].z;
+    const zEnd = stations[stations.length - 1].z;
+    b.addScultaMesh(scultaFish, (vx, vy, vz, _nx, _ny, _nz, ao) => {
+      const s = THREE.MathUtils.clamp((scultaFish.maxZ - vz) / spanZ, 0, 1);
+      const sl = sampleScultaSlice(scultaFish, s);
+      const st = sampleStation(s);
+      const nx = THREE.MathUtils.clamp(vx / Math.max(1e-4, sl.halfW), -1.18, 1.18);
+      const ny =
+        vy >= sl.midY
+          ? THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfTop), 0, 1.15)
+          : THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfBot), -1.15, 0);
+      const px = nx * st.rx;
+      const rawY = st.cy + (ny >= 0 ? ny * st.ryTop : ny * st.ryBot);
+      const py = isBenthicTorso ? Math.max(0.002, rawY) : rawY;
+      const pz = THREE.MathUtils.lerp(zStart, zEnd, s);
+      const u = UV_FISH_BODY.u0 + s * (UV_FISH_BODY.u1 - UV_FISH_BODY.u0);
+      const v = UV_FISH_BODY.v0 + (0.5 + 0.5 * THREE.MathUtils.clamp(ny, -1, 1)) * (UV_FISH_BODY.v1 - UV_FISH_BODY.v0);
+      return {
+        x: px,
+        y: py,
+        z: pz,
+        u,
+        v,
+        meta: {
+          axial: s * bodyRatio * waveFreq,
+          flex: Math.pow(s, flexExp) * 0.72,
+          appendage: 0,
+          mode: 0,
+        },
+        shade: ao,
+      };
+    });
+  } else {
+    b.addLoftedBody(stations, isEel ? 12 : 14, UV_FISH_BODY, (axial) => ({
+      axial: axial * bodyRatio * waveFreq,
+      flex: Math.pow(axial, flexExp) * 0.72,
+      appendage: 0,
+      mode: 0,
+    }));
+  }
 
   /* -------------------- Sensory Barbels & Bushy L144 Rostral Bristles (Opaque, Before Fins) -------------------- */
   if (mp.barbels === 'bristles') {
@@ -1865,47 +2230,92 @@ function buildShrimpGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry
     });
   }
 
-  b.addLoftedBody(stations, 12, UV_SHRIMP_BODY, (axial) => ({
-    axial,
-    flex: axial > 0.37 ? Math.pow((axial - 0.37) / 0.63, 1.35) : 0,
-    appendage: 0,
-    mode: 2,
-  }));
-
   const frontSt = stations[0];
   const orbitalSt = stations[1];
+  const scultaShrimp = scultaArchetypeCache.get('shrimp_caridean');
 
-  // 3) Crisp Triangular Serrated Rostrum Blade (额角) Seamless with Dorsal Carapace Crest!
-  const rRoots: THREE.Vector3[] = [];
-  const rTips: THREE.Vector3[] = [];
-  const rostrumSteps = 6;
-  for (let r = 0; r < rostrumSteps; r++) {
-    const rf = r / (rostrumSteps - 1);
-    const rz = THREE.MathUtils.lerp(zCaraFront - L * 0.055, zCaraFront + L * 0.145, rf);
-    const dorsalJoinY = THREE.MathUtils.lerp(
-      orbitalSt.cy + orbitalSt.ryTop * 0.72,
-      frontSt.cy + frontSt.ryTop * 0.62 + L * 0.014,
-      Math.min(1, rf * 1.15)
+  if (scultaShrimp) {
+    // Unified C1 smooth-blended Sculta Caridean cephalothorax + dorsal rostrum crest + pleated 6-somite abdomen!
+    const zFrontUnit = 0.35;
+    const zBackUnit = -0.405;
+    const bodySpanUnit = zFrontUnit - zBackUnit;
+    const rostrumSpanUnit = Math.max(0.05, scultaShrimp.maxZ - zFrontUnit);
+    const totalSpanZ = Math.max(1e-5, scultaShrimp.maxZ - scultaShrimp.minZ);
+    b.addScultaMesh(scultaShrimp, (vx, vy, vz, _nx, _ny, _nz, ao) => {
+      const sFull = THREE.MathUtils.clamp((scultaShrimp.maxZ - vz) / totalSpanZ, 0, 1);
+      const sl = sampleScultaSlice(scultaShrimp, sFull);
+      const ny =
+        vy >= sl.midY
+          ? THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfTop), 0, 1)
+          : THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfBot), -1, 0);
+      let u: number;
+      let v: number;
+      let axial: number;
+      if (vz > zFrontUnit) {
+        const rf = THREE.MathUtils.clamp((vz - zFrontUnit) / rostrumSpanUnit, 0, 1);
+        u = 0.02 + rf * 0.11;
+        v = 0.68 + 0.29 * THREE.MathUtils.clamp(0.5 + 0.5 * ny, 0, 1);
+        axial = 0.02;
+      } else {
+        axial = THREE.MathUtils.clamp((zFrontUnit - vz) / bodySpanUnit, 0, 1);
+        u = UV_SHRIMP_BODY.u0 + axial * (UV_SHRIMP_BODY.u1 - UV_SHRIMP_BODY.u0);
+        v = UV_SHRIMP_BODY.v0 + (0.5 + 0.5 * ny) * (UV_SHRIMP_BODY.v1 - UV_SHRIMP_BODY.v0);
+      }
+      return {
+        x: vx * L,
+        y: vy * L,
+        z: vz * L,
+        u,
+        v,
+        meta: {
+          axial,
+          flex: axial > 0.37 ? Math.pow((axial - 0.37) / 0.63, 1.35) : 0,
+          appendage: 0,
+          mode: 2,
+        },
+        shade: ao,
+      };
+    });
+  } else {
+    b.addLoftedBody(stations, 12, UV_SHRIMP_BODY, (axial) => ({
+      axial,
+      flex: axial > 0.37 ? Math.pow((axial - 0.37) / 0.63, 1.35) : 0,
+      appendage: 0,
+      mode: 2,
+    }));
+
+    // 3) Crisp Triangular Serrated Rostrum Blade (额角) Seamless with Dorsal Carapace Crest!
+    const rRoots: THREE.Vector3[] = [];
+    const rTips: THREE.Vector3[] = [];
+    const rostrumSteps = 6;
+    for (let r = 0; r < rostrumSteps; r++) {
+      const rf = r / (rostrumSteps - 1);
+      const rz = THREE.MathUtils.lerp(zCaraFront - L * 0.055, zCaraFront + L * 0.145, rf);
+      const dorsalJoinY = THREE.MathUtils.lerp(
+        orbitalSt.cy + orbitalSt.ryTop * 0.72,
+        frontSt.cy + frontSt.ryTop * 0.62 + L * 0.014,
+        Math.min(1, rf * 1.15)
+      );
+      const tipLift = Math.pow(rf, 1.8) * L * 0.014;
+      const serration = rf > 0.15 && rf < 0.9 ? 1 + 0.16 * Math.sin(rf * Math.PI * 9) : 1;
+      const bladeH = L * 0.032 * Math.pow(1 - rf, 0.78) * serration;
+      rRoots.push(new THREE.Vector3(0, dorsalJoinY + tipLift - bladeH * 0.38, rz));
+      rTips.push(new THREE.Vector3(0, dorsalJoinY + tipLift + bladeH * 0.62, rz + L * 0.008));
+    }
+    b.addSculptedFin(
+      rRoots,
+      rTips,
+      new THREE.Vector3(1, 0, 0),
+      L * 0.0024,
+      { u0: 0.02, u1: 0.13, v0: 0.62, v1: 0.97 },
+      false,
+      () => ({ axial: 0.02, flex: 0, appendage: 0, mode: 2 }),
+      1,
+      undefined,
+      7,
+      0.035
     );
-    const tipLift = Math.pow(rf, 1.8) * L * 0.014;
-    const serration = rf > 0.15 && rf < 0.9 ? 1 + 0.16 * Math.sin(rf * Math.PI * 9) : 1;
-    const bladeH = L * 0.032 * Math.pow(1 - rf, 0.78) * serration;
-    rRoots.push(new THREE.Vector3(0, dorsalJoinY + tipLift - bladeH * 0.38, rz));
-    rTips.push(new THREE.Vector3(0, dorsalJoinY + tipLift + bladeH * 0.62, rz + L * 0.008));
   }
-  b.addSculptedFin(
-    rRoots,
-    rTips,
-    new THREE.Vector3(1, 0, 0),
-    L * 0.0024,
-    { u0: 0.02, u1: 0.13, v0: 0.62, v1: 0.97 },
-    false,
-    () => ({ axial: 0.02, flex: 0, appendage: 0, mode: 2 }),
-    1,
-    undefined,
-    7,
-    0.035
-  );
 
   // 4) Prominent Glossy Stalked Compound Eyes (drawn BEFORE all translucent scales/antennae/limbs for clean intra-mesh depth order!)
   for (const side of [1, -1] as const) {
@@ -2278,14 +2688,43 @@ function buildCrabGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
     });
   }
 
-  // Top-down planar dorsal UV mapping fixes the 90° side-flank UV bug!
-  b.addLoftedBody(
-    stations,
-    14,
-    UV_CRAB_CARAPACE,
-    (axial) => ({ axial, flex: 0, appendage: 0, mode: 3 }),
-    caraW * 1.08
-  );
+  const scultaCrab = scultaArchetypeCache.get('crab_chili');
+  if (scultaCrab) {
+    const sx = caraW / Math.max(0.1, Math.max(Math.abs(scultaCrab.minX), Math.abs(scultaCrab.maxX)));
+    const sz = caraLen / Math.max(0.1, scultaCrab.maxZ - scultaCrab.minZ);
+    const sy = L * (isMicroSpider ? 0.68 : 1.0);
+    const yMid = (scultaCrab.minY + scultaCrab.maxY) * 0.5;
+    const zMid = (scultaCrab.minZ + scultaCrab.maxZ) * 0.5;
+    const spanZ = Math.max(1e-5, scultaCrab.maxZ - scultaCrab.minZ);
+    const maxHalfW = caraW * 1.08;
+    b.addScultaMesh(scultaCrab, (vx, vy, vz, _nx, _ny, _nz, ao) => {
+      const px = vx * sx;
+      const py = bodyLift + (vy - yMid) * sy;
+      const pz = (vz - zMid) * sz;
+      const axial = THREE.MathUtils.clamp((scultaCrab.maxZ - vz) / spanZ, 0, 1);
+      const u = UV_CRAB_CARAPACE.u0 + axial * (UV_CRAB_CARAPACE.u1 - UV_CRAB_CARAPACE.u0);
+      const normX = THREE.MathUtils.clamp(px / maxHalfW, -1, 1);
+      const v = UV_CRAB_CARAPACE.v0 + (0.5 + 0.5 * normX) * (UV_CRAB_CARAPACE.v1 - UV_CRAB_CARAPACE.v0);
+      return {
+        x: px,
+        y: py,
+        z: pz,
+        u,
+        v,
+        meta: { axial, flex: 0, appendage: 0, mode: 3 },
+        shade: ao,
+      };
+    });
+  } else {
+    // Top-down planar dorsal UV mapping fixes the 90° side-flank UV bug!
+    b.addLoftedBody(
+      stations,
+      14,
+      UV_CRAB_CARAPACE,
+      (axial) => ({ axial, flex: 0, appendage: 0, mode: 3 }),
+      caraW * 1.08
+    );
+  }
 
   // Stalked Orbital Compound Eyes (wide-set glowing neon-yellow corners on Geosesarma!)
   for (const side of [1, -1] as const) {
@@ -2452,12 +2891,41 @@ function buildDwarfCrayfishGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferG
     });
   }
 
-  b.addLoftedBody(stations, 10, UV_CRAB_CARAPACE, (axial) => ({
-    axial,
-    flex: axial > 0.5 ? Math.pow((axial - 0.5) / 0.5, 1.3) * 0.7 : 0,
-    appendage: 0,
-    mode: 2,
-  }));
+  const scultaCray = scultaArchetypeCache.get('crayfish_body');
+  if (scultaCray) {
+    const spanZ = Math.max(1e-5, scultaCray.maxZ - scultaCray.minZ);
+    b.addScultaMesh(scultaCray, (vx, vy, vz, _nx, _ny, _nz, ao) => {
+      const s = THREE.MathUtils.clamp((scultaCray.maxZ - vz) / spanZ, 0, 1);
+      const sl = sampleScultaSlice(scultaCray, s);
+      const ny =
+        vy >= sl.midY
+          ? THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfTop), 0, 1)
+          : THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfBot), -1, 0);
+      const u = UV_CRAB_CARAPACE.u0 + s * (UV_CRAB_CARAPACE.u1 - UV_CRAB_CARAPACE.u0);
+      const v = UV_CRAB_CARAPACE.v0 + (0.5 + 0.5 * ny) * (UV_CRAB_CARAPACE.v1 - UV_CRAB_CARAPACE.v0);
+      return {
+        x: vx * L,
+        y: vy * L,
+        z: vz * L,
+        u,
+        v,
+        meta: {
+          axial: s,
+          flex: s > 0.5 ? Math.pow((s - 0.5) / 0.5, 1.3) * 0.7 : 0,
+          appendage: 0,
+          mode: 2,
+        },
+        shade: ao,
+      };
+    });
+  } else {
+    b.addLoftedBody(stations, 10, UV_CRAB_CARAPACE, (axial) => ({
+      axial,
+      flex: axial > 0.5 ? Math.pow((axial - 0.5) / 0.5, 1.3) * 0.7 : 0,
+      appendage: 0,
+      mode: 2,
+    }));
+  }
 
   // Broad 5-blade Symmetric Sculpted Lobster Tail Fan (zero root twist, closed positive-volume blades!)
   const tail = stations[stations.length - 1];
@@ -2890,19 +3358,77 @@ function buildSnailGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry 
     }
   }
 
-  const ribStrength = variant === 'tower' ? 0.056 : variant === 'planorbid' ? 0.018 : 0.01;
-  const shoulderStep = variant === 'globose' ? 0.16 : 0.0;
-  b.addSpiralShellTube(
-    centers,
-    radiiU,
-    radiiV,
-    12,
-    UV_SNAIL_SHELL,
-    UV_SNAIL_THROAT,
-    shellMeta,
-    ribStrength,
-    shoulderStep
-  );
+  const scultaSnailKey: ScultaFaunaArchetypeKey | null =
+    variant === 'tower'
+      ? 'snail_trumpet'
+      : variant === 'dome' || variant === 'horned' || variant === 'globose'
+        ? 'snail_nerite'
+        : null;
+  const scultaSnail = scultaSnailKey ? scultaArchetypeCache.get(scultaSnailKey) : undefined;
+
+  if (scultaSnail && scultaSnailKey === 'snail_trumpet') {
+    const spanZ = Math.max(1e-5, scultaSnail.maxZ - scultaSnail.minZ);
+    const midY = (scultaSnail.minY + scultaSnail.maxY) * 0.5;
+    const halfY = Math.max(1e-4, (scultaSnail.maxY - scultaSnail.minY) * 0.5);
+    b.addScultaMesh(scultaSnail, (vx, vy, vz, nx, _ny, nz, ao) => {
+      const t = THREE.MathUtils.clamp((vz - scultaSnail.minZ) / spanZ, 0, 1);
+      const u = UV_SNAIL_SHELL.u0 + t * 2.45;
+      const vFrac = THREE.MathUtils.clamp(
+        0.5 + 0.30 * nx + 0.24 * THREE.MathUtils.clamp((vy - midY) / halfY, -1, 1),
+        0.04,
+        0.96
+      );
+      const v = UV_SNAIL_SHELL.v0 + vFrac * (UV_SNAIL_SHELL.v1 - UV_SNAIL_SHELL.v0);
+      const isAperture = vz > scultaSnail.maxZ - 0.095 && nz > 0.35 && Math.hypot(vx, vy - 0.14) < 0.085;
+      return {
+        x: vx * L,
+        y: Math.max(0.005, vy * L),
+        z: vz * L,
+        u,
+        v,
+        meta: shellMeta,
+        shade: isAperture ? 0.42 : ao,
+      };
+    });
+  } else if (scultaSnail && scultaSnailKey === 'snail_nerite') {
+    const isGlobose = variant === 'globose';
+    const scaleXZ = L * (isGlobose ? 1.06 : 1.0);
+    const scaleY = L * (isGlobose ? 1.15 : 0.96);
+    const spanY = Math.max(1e-5, scultaSnail.maxY - scultaSnail.minY);
+    const colX = -0.215, colY = -0.060, colZ = 0.303;
+    const colLen = Math.hypot(colX, colY, colZ);
+    const cx = colX / colLen, cy = colY / colLen, cz = colZ / colLen;
+    b.addScultaMesh(scultaSnail, (vx, vy, vz, _nx, ny, _nz, ao) => {
+      const axisProj = ((vx - 0.205) * cx + (vy - 0.255) * cy + (vz + 0.285) * cz) / colLen;
+      const u = UV_SNAIL_SHELL.u0 + axisProj * 1.65 + (vx * 1.15 + vz * 0.88);
+      const vFrac = THREE.MathUtils.clamp(0.10 + ((vy - scultaSnail.minY) / spanY) * 0.82, 0.04, 0.96);
+      const v = UV_SNAIL_SHELL.v0 + vFrac * (UV_SNAIL_SHELL.v1 - UV_SNAIL_SHELL.v0);
+      const isThroat = vy < scultaSnail.minY + 0.065 && ny < -0.52;
+      return {
+        x: vx * scaleXZ,
+        y: Math.max(0.005, vy * scaleY),
+        z: vz * scaleXZ,
+        u,
+        v,
+        meta: shellMeta,
+        shade: isThroat ? 0.44 : ao,
+      };
+    });
+  } else {
+    const ribStrength = variant === 'tower' ? 0.056 : variant === 'planorbid' ? 0.018 : 0.01;
+    const shoulderStep = variant === 'globose' ? 0.16 : 0.0;
+    b.addSpiralShellTube(
+      centers,
+      radiiU,
+      radiiV,
+      12,
+      UV_SNAIL_SHELL,
+      UV_SNAIL_THROAT,
+      shellMeta,
+      ribStrength,
+      shoulderStep
+    );
+  }
 
   // Slender backward-curved dark-tipped shoulder horn spikes on Clithon corona (蜜蜂角螺)
   for (const h of hornAnchors) {
@@ -2962,12 +3488,36 @@ function buildAquaticFrogGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeo
     });
   }
 
-  b.addLoftedBody(stations, 12, UV_FROG_BODY, (axial) => ({
-    axial,
-    flex: (1 - axial) * 0.35,
-    appendage: 0,
-    mode: 5,
-  }));
+  const scultaFrog = scultaArchetypeCache.get('frog_body');
+  if (scultaFrog) {
+    const spanZ = Math.max(1e-5, scultaFrog.maxZ - scultaFrog.minZ);
+    b.addScultaMesh(scultaFrog, (vx, vy, vz, _nx, _ny, _nz, ao) => {
+      const s = THREE.MathUtils.clamp((scultaFrog.maxZ - vz) / spanZ, 0, 1);
+      const sl = sampleScultaSlice(scultaFrog, s);
+      const ny =
+        vy >= sl.midY
+          ? THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfTop), 0, 1)
+          : THREE.MathUtils.clamp((vy - sl.midY) / Math.max(1e-4, sl.halfBot), -1, 0);
+      const u = UV_FROG_BODY.u0 + s * (UV_FROG_BODY.u1 - UV_FROG_BODY.u0);
+      const v = UV_FROG_BODY.v0 + (0.5 + 0.5 * ny) * (UV_FROG_BODY.v1 - UV_FROG_BODY.v0);
+      return {
+        x: vx * L,
+        y: Math.max(0.002, vy * L),
+        z: vz * L,
+        u,
+        v,
+        meta: { axial: s, flex: (1 - s) * 0.35, appendage: 0, mode: 5 },
+        shade: ao,
+      };
+    });
+  } else {
+    b.addLoftedBody(stations, 12, UV_FROG_BODY, (axial) => ({
+      axial,
+      flex: (1 - axial) * 0.35,
+      appendage: 0,
+      mode: 5,
+    }));
+  }
 
   for (const side of [1, -1] as const) {
     // Small upward-angled lidless Hymenochirus eyes on narrow head (zero vertical UV stretch!)
@@ -3238,6 +3788,33 @@ function getSharedFaunaDepthMaterial(): THREE.MeshDepthMaterial {
   return sharedDepthMaterial;
 }
 
+function buildSpeciesGeometry(def: ExtendedFaunaSpeciesDef): THREE.BufferGeometry {
+  switch (def.archetype) {
+    case 'caridean_shrimp':
+      return buildShrimpGeometry(def);
+    case 'freshwater_crab':
+      return buildCrabGeometry(def);
+    case 'dwarf_crayfish':
+      return buildDwarfCrayfishGeometry(def);
+    case 'spiral_snail':
+      return buildSnailGeometry(def);
+    case 'aquatic_frog':
+      return buildAquaticFrogGeometry(def);
+    default:
+      return buildFishGeometry(def);
+  }
+}
+
+export function rebuildCachedFaunaGeometries(): void {
+  for (const [speciesId, asset] of assetCache.entries()) {
+    const def = getFaunaSpeciesDef(speciesId);
+    if (!def) continue;
+    const oldGeom = asset.geometry;
+    asset.geometry = buildSpeciesGeometry(def);
+    oldGeom.dispose();
+  }
+}
+
 export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
   const def = getFaunaSpeciesDef(speciesId);
   if (!def) {
@@ -3247,27 +3824,12 @@ export function getSpeciesRenderAsset(speciesId: string): SpeciesRenderAsset {
   const cached = assetCache.get(def.id);
   if (cached) return cached;
 
-  let geometry: THREE.BufferGeometry;
-  switch (def.archetype) {
-    case 'caridean_shrimp':
-      geometry = buildShrimpGeometry(def);
-      break;
-    case 'freshwater_crab':
-      geometry = buildCrabGeometry(def);
-      break;
-    case 'dwarf_crayfish':
-      geometry = buildDwarfCrayfishGeometry(def);
-      break;
-    case 'spiral_snail':
-      geometry = buildSnailGeometry(def);
-      break;
-    case 'aquatic_frog':
-      geometry = buildAquaticFrogGeometry(def);
-      break;
-    default:
-      geometry = buildFishGeometry(def);
-      break;
+  // Kick off background Sculta GLB preload on first asset request (non-blocking, idempotent!)
+  if (!scultaLoadPromise) {
+    void preloadScultaFaunaArchetypes();
   }
+
+  const geometry = buildSpeciesGeometry(def);
 
   const tex = getSpeciesTextures(def.id);
   const mp = def.modelParams;

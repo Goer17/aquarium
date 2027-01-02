@@ -2085,7 +2085,8 @@ export class ViewportController {
         }
       }
 
-      const attachPoint = hit.point.clone().addScaledVector(smoothedNormal, 0.01);
+      // Seat flush (-0.002u micro-embed) directly on the smoothed rock/bark surface (zero hover gap!)
+      const attachPoint = hit.point.clone().addScaledVector(smoothedNormal, -0.002);
       const glueAnchor = this.computeGlueAnchor(hit.hardscapeUid, attachPoint, smoothedNormal);
       if (!glueAnchor) return;
 
@@ -2245,9 +2246,11 @@ export class ViewportController {
       const maturity = oldPlant.maturity;
       let currentUid = oldPlant.uid;
 
+      const flushPoint = hit.point.clone().addScaledVector(hit.normal, -0.002);
+      const flushAnchor = this.computeGlueAnchor(hit.hardscapeUid, flushPoint, hit.normal) ?? glueAnchor;
       plants.removePlant(currentUid);
-      const glued = plants.addPlant(speciesId, hit.point.clone(), {
-        glueAnchor,
+      const glued = plants.addPlant(speciesId, flushPoint, {
+        glueAnchor: flushAnchor,
         normal: hit.normal.clone(),
         rotationY: rotY,
         scale,

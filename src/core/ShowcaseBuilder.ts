@@ -243,7 +243,7 @@ function sampleSurfaceGlueSpot(
       if (siblingCollision) continue;
     }
 
-    const worldPoint = h.point.clone().addScaledVector(worldNormal, 0.008);
+    const worldPoint = h.point.clone().addScaledVector(worldNormal, -0.002);
     const localPosition = placed.mesh.worldToLocal(worldPoint.clone());
     const worldQuat = new THREE.Quaternion();
     placed.mesh.getWorldQuaternion(worldQuat);
